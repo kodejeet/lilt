@@ -1,0 +1,4 @@
+# Optional. Pass with --config .cargo/mold.toml on Linux with GCC >= 12.1.
+[target.'cfg(target_os = "linux")']
+linker = "gcc"
+rustflags = ["-C", "link-arg=-fuse-ld=mold", "-C", "link-arg=-Wl,--no-threads"]

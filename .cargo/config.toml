@@ -1,0 +1,3 @@
+[build]
+# Serialize crate builds to limit peak memory on the development laptop.
+jobs = 1
