@@ -1,7 +1,7 @@
 mod config;
 mod ui;
 
-use adw::{gdk, glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
 use lilt::catalog::APP_ID;
 
 fn main() -> glib::ExitCode {
@@ -40,7 +40,7 @@ fn main() -> glib::ExitCode {
     } else {
         gio::ApplicationFlags::empty()
     };
-    let app = adw::Application::builder()
+    let app = gtk::Application::builder()
         .application_id(id)
         .flags(flags)
         .build();

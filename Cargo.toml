@@ -7,17 +7,22 @@ publish = false
 
 [features]
 default = ["ui"]
-ui = ["dep:adw", "dep:gio-unix"]
+ui = ["dep:gtk", "dep:gio-unix"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
 gio = { version = "0.22", default-features = false, features = ["v2_66"] }
 gio-unix = { version = "0.22", default-features = false, optional = true }
-adw = { package = "libadwaita", version = "0.9", default-features = false, optional = true }
+gtk = { package = "gtk4", version = "0.11", default-features = false, optional = true }
 
 [[bin]]
 name = "lilt"
+path = "src/bin/lilt.rs"
+
+[[bin]]
+name = "lilt-ui"
+path = "src/main.rs"
 required-features = ["ui"]
 
 [profile.dev]

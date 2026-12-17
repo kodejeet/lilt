@@ -6,7 +6,7 @@ After=graphical-session-pre.target
 [Service]
 Type=dbus
 BusName=local.lilt.Launcher
-ExecStart=%h/.local/bin/lilt --resident
+ExecStart=%h/.local/bin/lilt-ui --resident
 
 [Install]
 WantedBy=graphical-session.target

@@ -21,7 +21,7 @@ case ${1:-} in
         # Reuse the release dependencies but keep the instrumented binary separate.
         CARGO_BUILD_BUILD_DIR="$PWD/target" cargo +stable build --locked --release \
             --features probe --target-dir target/probe \
-            --bin lilt --example activation
+            --bins --example activation
         # Timeout covers the entire process group, including the hidden probe.
         exec timeout --kill-after=5s "${TIMEOUT:-180s}" target/probe/release/examples/activation
         ;;
@@ -30,7 +30,7 @@ case ${1:-} in
         positive "$pid"
         duration=${IDLE_SECONDS:-15}
         positive "$duration"
-        [[ $(<"/proc/$pid/comm") == lilt ]] || { echo "Expected a lilt process" >&2; exit 2; }
+        [[ $(<"/proc/$pid/comm") == lilt* ]] || { echo "Expected a lilt process" >&2; exit 2; }
         hz=$(getconf CLK_TCK)
         start=$(cut -d' ' -f1 /proc/uptime)
         before=$(ticks "$pid")
@@ -44,12 +44,13 @@ case ${1:-} in
     size)
         source scripts/paths.sh
         stat -c 'release_bytes=%s' target/release/lilt
-        if [[ ! -f $binary || ! -f $desktop ]]; then
+        stat -c 'release_ui_bytes=%s' target/release/lilt-ui
+        if [[ ! -f $binary || ! -f $ui_binary || ! -f $desktop ]]; then
             echo "No per-user installation found. Installed footprint unavailable."
             exit 0
         fi
         check_ownership
-        files=("$binary" "$desktop")
+        files=("$binary" "$ui_binary" "$desktop")
         if [[ -f $settings ]]; then files+=("$settings"); fi
         if [[ -f $unit ]]; then files+=("$unit"); fi
         echo "Installed bytes (logical then allocated)"

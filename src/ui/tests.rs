@@ -16,7 +16,7 @@ fn wayland_launch() {
         Some(Path::new("/usr/bin/true"))
     );
 
-    let app = adw::Application::builder()
+    let app = gtk::Application::builder()
         .application_id("local.lilt.WindowTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();

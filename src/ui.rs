@@ -4,7 +4,7 @@ mod probe;
 mod tests;
 mod view;
 
-use adw::{gdk, glib, gtk, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use lilt::{
     catalog,
     search::{Hits, Index, MAX_RESULTS},
@@ -15,7 +15,7 @@ use std::{
 };
 
 pub struct Launcher {
-    pub window: adw::ApplicationWindow,
+    pub window: gtk::ApplicationWindow,
     view: view::View,
     resident: bool,
     monitor: gio::AppInfoMonitor,
@@ -30,12 +30,12 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub fn new(app: &adw::Application, resident: bool, rows: usize) -> Rc<Self> {
+    pub fn new(app: &gtk::Application, resident: bool, rows: usize) -> Rc<Self> {
         // Discover apps while GTK creates the widgets. GIO dispatches the
         // monitor notifications on this same main context once we yield.
         let monitor = gio::AppInfoMonitor::get();
         let initial = Self::scan();
-        let window = adw::ApplicationWindow::new(app);
+        let window = gtk::ApplicationWindow::new(app);
         window.set_title(Some("Lilt"));
         window.set_default_size(500, -1);
         window.set_resizable(false);

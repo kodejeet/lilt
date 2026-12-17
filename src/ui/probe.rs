@@ -1,7 +1,7 @@
 //! Only included in the instrumented executable. Use a tick followed by
 //! after-paint, so the frame already contains a completed search snapshot.
 use super::Launcher;
-use adw::{glib, prelude::*};
+use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     io::{self, Write},

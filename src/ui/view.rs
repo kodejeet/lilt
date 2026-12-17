@@ -1,4 +1,4 @@
-use adw::{gtk, prelude::*};
+use gtk::prelude::*;
 use lilt::catalog::App;
 
 pub struct View {
@@ -15,7 +15,7 @@ pub struct Row {
 }
 
 impl View {
-    pub fn new(window: &adw::ApplicationWindow, count: usize) -> Self {
+    pub fn new(window: &gtk::ApplicationWindow, count: usize) -> Self {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         inset(&header, 16, 10);
@@ -49,7 +49,7 @@ impl View {
         message.set_max_width_chars(48);
         inset(&message, 18, 18);
         panel.append(&message);
-        window.set_content(Some(&panel));
+        window.set_child(Some(&panel));
         Self {
             entry,
             list,

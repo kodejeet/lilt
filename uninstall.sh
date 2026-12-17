@@ -15,5 +15,5 @@ if [[ -f $unit ]] && cmp -s packaging/lilt.service "$unit"; then
 elif [[ -f $unit ]]; then
     echo "Keeping modified unit: $unit" >&2
 fi
-rm -f -- "$binary" "$desktop"
+rm -f -- "$binary" "$ui_binary" "$desktop"
 printf 'Retained your settings at %s. Remove the shortcut in GNOME Settings.\n' "$settings"

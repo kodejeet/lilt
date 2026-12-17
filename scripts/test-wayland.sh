@@ -12,6 +12,6 @@ fixture() {
 fixture SmokeTest LiltFixtureOne
 fixture SmokeTestTwo LiltFixtureTwo
 # Compile before starting the timeout. Keep only the test process under it.
-cargo +stable test --locked --bin lilt --no-run
-XDG_DATA_HOME="$root" timeout 20s cargo +stable test --locked --bin lilt \
+cargo +stable test --locked --bin lilt-ui --no-run
+XDG_DATA_HOME="$root" timeout 20s cargo +stable test --locked --bin lilt-ui \
     ui::tests::wayland_launch -- --exact --ignored --test-threads=1
