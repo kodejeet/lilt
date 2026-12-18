@@ -7,14 +7,15 @@ publish = false
 
 [features]
 default = ["ui"]
-ui = ["dep:gtk", "dep:gio-unix"]
+ui = ["dep:fontdue", "dep:smithay-client-toolkit", "dep:tiny-skia"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
-gio = { version = "0.22", default-features = false, features = ["v2_66"] }
-gio-unix = { version = "0.22", default-features = false, optional = true }
-gtk = { package = "gtk4", version = "0.11", default-features = false, optional = true }
+fontdue = { version = "0.9", optional = true }
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["png-format", "simd", "std"], optional = true }
+unicode-normalization = "0.1"
 
 [[bin]]
 name = "lilt"

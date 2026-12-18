@@ -1,6 +1,6 @@
 //! Normalize names once, then retain just the best visible rows.
 use crate::catalog::App;
-use gio::glib;
+use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_RESULTS: usize = 8;
 pub const MAX_QUERY: usize = 96;
@@ -35,6 +35,10 @@ impl Index {
 
     pub fn app(&self, index: usize) -> &App {
         &self.entries[index].1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn top(&self, input: &str, count: usize) -> Hits {
@@ -95,8 +99,7 @@ fn normalized(input: &str, mut emit: impl FnMut(char, bool)) {
     let text = if input.is_ascii() {
         input
     } else {
-        let mode = glib::NormalizeMode::AllCompose;
-        folded = glib::normalize(glib::casefold(glib::normalize(input, mode)), mode);
+        folded = fold(input);
         folded.as_str()
     };
     let mut start = true;
@@ -113,6 +116,21 @@ fn normalized(input: &str, mut emit: impl FnMut(char, bool)) {
             start = false;
         }
     }
+}
+
+/// Compatibility-normalize, case-fold, then recompose. This replaces GLib's
+/// normalization/casefold dependency while keeping the matcher headless.
+fn fold(input: &str) -> String {
+    let normalized: String = input.nfkc().collect();
+    let mut folded = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        match c {
+            'ß' | 'ẞ' => folded.push_str("ss"),
+            'ς' => folded.push('σ'),
+            _ => folded.extend(c.to_lowercase()),
+        }
+    }
+    folded.nfkc().collect()
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]

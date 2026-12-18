@@ -1,78 +1,56 @@
 # Measurement protocol
 
-Measurements were taken in the local Wayland session with the locked release and probe builds described in the [README](../README.md). Raw sample files are under `measurements/` (ignored by Git). Startup and activation targets are **not met**; search and idle CPU targets are met, and the installed binaries are compact.
+Measurements were taken in the local Wayland session with the locked pure-Rust release and probe builds described in the [README](../README.md). Raw samples are under `measurements/` (ignored by Git); current files are named `rust-*.txt`. Earlier GTK/GIO files are retained locally for comparison only.
 
-| Metric | Engineering target | Measured result |
-| --- | --- | --- |
-| Fresh process | Under 100 ms | **Not met.** One-shot `lilt` selects `GSK_RENDERER=cairo` when unset: final split run p50 381.8 ms, p95 565 ms (`split-activation.txt`); earlier isolated Cairo p50 258–289 ms. Default GTK p50 349–586 ms across runs. See `before.txt`, `new-gtk.txt`, `new-cairo.txt`, `final-activation.txt`. |
-| Resident activation | Under 16 ms | **Not met.** Final split warm p50 20.2 ms, p95 27.3 ms, max 27.5 ms; first presentation 296.6 ms (`split-activation.txt`). The installed dispatcher process alone measured p50 8.5 ms, p95 12.9 ms, before the UI frame. Earlier single-binary p50 was 52–67 ms; direct `gapplication launch` p50 58 ms. See `new-gtk.txt`, `new-cairo.txt`, `after-direct.txt`, `final-activation.txt`. |
-| Search, 1,000 apps | Under 1 ms | **Met.** Final split run: slowest query p50 57 µs, p95 67 µs, single maximum 91 µs (`split-search.txt`). Earlier optimized run: slowest query p50 32 µs, p95 56 µs, single maximum 246 µs (`search-optimized.txt`); the matcher is unchanged. |
-| Hidden idle CPU | Approximately 0% | **Met.** Installed service after presentation: 0 process ticks over 15 s, 0.0000% of one core (`installed-idle-shown.txt`). Probe run: 1 tick over 15 s, 0.0666% (`split-activation.txt`); earlier runs recorded 0 ticks. |
-| Resident memory | Ideally under 20 MB | **Not met.** Default GTK resident after presentation: PSS 35.2 MiB (RSS 118.3 MiB), from `installed-idle-shown.txt` and `split-activation.txt`. The hidden service before its first presentation used PSS 11.2 MiB (RSS 42.7 MiB); first presentation initializes renderer resources. A Cairo resident used PSS 19.9 MiB (RSS 60.4 MiB) but had 45.9 ms warm p50. |
-| Executable | Ideally 1–5 MB | 850,320 bytes total stripped: `lilt` 395,752 bytes and `lilt-ui` 454,568 bytes (0.81 MiB), below the preferred range and excluding shared libraries. |
-| Installed footprint | Measure | 850,999 logical bytes / 864,256 allocated across both binaries, the desktop entry, config and optional systemd unit (`size.txt`). |
-| Compilation | Measure | Final clean split release build: 115.18 s, 1,736,152 KiB largest-process peak RSS (`final-release-build.txt`). Earlier pre-split clean builds in this workspace: stable 72.58 s / 1,471,440 KiB; release 97.81 s / 1,741,692 KiB; Cranelift+mold 78.07 s / 1,460,696 KiB. |
-| Network | Zero launcher traffic | Runtime code contains no network calls. Code review only; no network-isolated launch experiment was run. |
+| Metric | Engineering target | Current measured result | Previous GTK baseline |
+| --- | --- | --- | --- |
+| Fresh process | Under 100 ms | **Typically met.** Probe one-shot (`rust-activation.txt`, n=30): p50 88.0 ms, p95 99.5 ms, max 125.4 ms. The worst sample exceeds 100 ms. | p50 381.8 ms, p95 565 ms (`split-activation.txt`). |
+| Resident activation | Under 16 ms | **Not met.** Probe warm (`rust-activation.txt`, n=30): p50 43.1 ms, p95 49.6 ms, max 155.5 ms; first resident presentation 59.1 ms. This boundary includes a fresh-toplevel configure round trip and a frame callback. | p50 20.2 ms, p95 27.3 ms, max 27.5 ms at a different GTK `after-paint` boundary (`split-activation.txt`). |
+| Search, 1,000 apps | Under 1 ms | **Met.** Current matcher (`rust-search.txt`): slowest query (`settnigs`) p50 59.9 µs, p95 91.3 µs, max 143.1 µs. | Slowest p50 57 µs, p95 67 µs (`split-search.txt`); matcher unchanged apart from pure-Rust normalization. |
+| Hidden idle CPU | Approximately 0% | **Met.** Installed service after one presentation: 0 process ticks over 15.02 s = 0.0000% of one core (`rust-installed-idle.txt`). Probe after warm series: 0 ticks over 15.02 s (`rust-activation.txt`). | Installed service 0 ticks over 15 s (`installed-idle-shown.txt`). |
+| Resident memory | Ideally under 20 MB | **Met.** Installed service after presentation: RSS 5,612 KiB (5.48 MiB), PSS 2,733 KiB (2.67 MiB) (`rust-installed-idle.txt`). Before first presentation: RSS 5,120 KiB, PSS 2,528 KiB. Probe after presentation: RSS 5,640 KiB (5.51 MiB), PSS 2,776 KiB (2.71 MiB) (`rust-activation.txt`). | Default GTK resident after presentation: RSS 118.3 MiB, PSS 35.2 MiB (`split-activation.txt`). That is roughly 95% less RSS and 92% less PSS. |
+| Executable | Ideally 1–5 MB | **Met.** Total 2,288,784 bytes (2.18 MiB) stripped: `lilt` 390,312 bytes, `lilt-ui` 1,898,472 bytes. | 850,320 bytes total (`size.txt`). |
+| Installed footprint | Measure | 2,289,463 logical bytes / 2,306,048 allocated bytes (2.18 / 2.20 MiB) across both binaries, desktop entry (357 B), config (62 B) and optional systemd unit (260 B) (`rust-size.txt`). | 850,999 logical / 864,256 allocated bytes (`size.txt`). |
+| Compilation | Measure | Clean locked release build (`rust-release-build.txt`): 70.67 s wall, 533,604 KiB largest-process peak RSS, 170 MiB scratch target. | 115.18 s, 1,736,152 KiB peak RSS (`final-release-build.txt`). |
+| Network | Zero launcher traffic | Runtime code contains no network calls. Code review only; no network-isolated launch experiment was run. | Same protocol; no network code. |
 
-The final split activation run (`split-activation.txt`, conditions in `split-run-conditions.txt`) ran with host load average about 5–6 from unrelated desktop processes and measured warm p50 20.2 ms, cold p50 381.8 ms. The earlier pre-split `final-activation.txt` had a 586 ms cold p50 and 67 ms warm p50 at lower load average (~2.3). Treat small differences between files as directional; measurements are single-host observations, not guarantees.
+The current activation run and installed-memory sample are from the same pure-Rust working tree and host session; the probe and installed-service figures differ by a few dozen KiB due to instrumentation, service-thread state and catalog/icon reachability. Small differences are single-host observations, not guarantees. The warm latency increase versus the GTK baseline is real for this boundary: every activation maps a new xdg toplevel (a configure round trip) and renders on CPU, trading latency for a resident footprint around 2.7 MiB PSS. The memory target is comfortably met; warm activation does not meet 16 ms.
 
-### Measured environment
+## Measured environment
 
-Recorded in `measurements/environment-final.txt`: Linux 7.0.0-48-generic x86_64, 13th Gen Intel Core i5-1334U, 12 logical CPUs, 15 GiB RAM, Ubuntu 26.04 GNOME 50.1 Wayland session, stable rustc 1.95.0 (LLVM 22.1.2), GTK 4.22.4, GLib 2.88.0, GTK default renderer for the resident and Cairo for one-shot launches, `Cargo.lock` SHA-256 `1a469617…b68fc942`. Libadwaita 1.9.1 is installed on the host but is no longer a dependency. Cranelift was installed on the existing nightly toolchain and mold was unpacked under `target/tools/mold` rather than installed system-wide. Earlier pre-split records are retained in `measurements/` for comparison.
+`measurements/rust-environment.txt` records Linux 7.0.0-48-generic x86_64, Ubuntu 26.04, GNOME Shell 50.1 Wayland, 1.25 fractional display scale, `prefer-dark`, Yaru-purple-dark icon theme, stable rustc 1.95.0 (LLVM 22.1.2), `libxkbcommon` 1.13.1, `rsvg-convert` 2.61.3, `Cargo.lock` SHA-256 `40ec0f6c…1d7e`, and crate versions `smithay-client-toolkit` 0.21.1, `tiny-skia` 0.12.0, `fontdue` 0.9.5 and `unicode-normalization` 0.1.26. The installed UI maps only `libxkbcommon.so.0`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` and the loader; no GTK/GIO/GLib/Cairo/Pango/GSK/GL libraries appear in `/proc/PID/maps`.
 
 ## Conditions
 
-Keep the same commit, lockfile, display scale, refresh rate, power profile, locale, desktop entries and background load for comparisons. Record whether running on battery, the CPU and graphics driver, OS, GTK, GLib, compiler, mold version where applicable and any environment overrides. Do not clear the system page cache. Run multiple batches and retain raw samples. The commands used for the measurements above follow.
+Keep the same commit, lockfile, display scale, refresh rate, power profile, locale, desktop entries and background load for comparisons. Do not clear the system page cache. Run multiple batches and retain raw samples. The commands used for the current measurements follow.
 
 ```sh
 mkdir -p measurements
-{
-    git rev-parse HEAD
-    sha256sum Cargo.lock
-    uname -srmo
-    rustc +stable -Vv
-    pkg-config --modversion gtk4 gio-2.0
-    printf 'Renderer override: %s\n' "${GSK_RENDERER:-default}"
-} > measurements/environment-final.txt
-./scripts/bench.sh search > measurements/split-search.txt
-SAMPLES=30 IDLE_SECONDS=15 ./scripts/bench.sh activation > measurements/split-activation.txt
-./scripts/bench.sh size > measurements/size.txt
-IDLE_SECONDS=15 ./scripts/bench.sh idle "$(systemctl --user show --property=MainPID --value lilt.service)" > measurements/installed-idle-shown.txt
+./scripts/bench.sh search > measurements/rust-search.txt
+SAMPLES=30 IDLE_SECONDS=15 ./scripts/bench.sh activation > measurements/rust-activation.txt
+./scripts/bench.sh size > measurements/rust-size.txt
+IDLE_SECONDS=15 ./scripts/bench.sh idle "$(systemctl --user show --property=MainPID --value lilt.service)" > measurements/rust-installed-idle.txt
+./scripts/bench.sh build release > measurements/rust-release-build.txt 2>&1
 ```
 
-The earlier comparison files were run with reduced sample counts (`SAMPLES=5..10`) and, for `new-cairo.txt`/`before-cairo.txt`, `GSK_RENDERER=cairo` scoped to that command. `LILT_DIRECT=1` selects `gapplication launch` for the warm series (`after-direct.txt`). Renderer comparisons also changed resident memory: Cairo reduced RSS from roughly 123 MiB to 67 MiB and PSS from roughly 37 MiB to 23 MiB, while its warm activation was slower; one-shot launches therefore select Cairo automatically unless the user set `GSK_RENDERER`, and resident mode keeps GTK's default renderer. A resident launched with a scoped `GSK_RENDERER=cairo` measured about 45.9 ms warm p50 and PSS 19.9 MiB.
-
-The search driver builds the headless library, constructs 1,000 deterministic application names outside the timed region and varies queries across 15 patterns. Each pattern has 50 warmups and 500 timed lookups. Results pass through `black_box`. The repeated stems exercise ties and full top lists. Synthetic results do not predict icon cost, UI latency or the exact name distribution on a real machine.
+The installed-service idle sample was taken after a presentation and Escape dismissal with the service hidden. `rust-size.txt` was taken after `./install.sh --with-service`. The build measurement allocated a fresh temporary target directory, disabled Cargo network access, and used `/usr/bin/time` and `du`; the scratch target was removed by the script afterward.
 
 ## Activation and memory
 
-The activation command builds instrumented `lilt` and `lilt-ui` binaries under `target/probe`. It shares the release [intermediate build directory](https://doc.rust-lang.org/cargo/reference/build-cache.html) to avoid recompiling GTK. It repeatedly opens and hides windows. The probe has a separate process-group-specific application ID, disables launching and suppresses focus-loss dismissal so it cannot accidentally open selected applications. Do not install an instrumented build. The driver times with the same monotonic clock across processes and uses a group timeout of 180 seconds by default. Override with `TIMEOUT=300s` for slower machines.
+The activation driver builds instrumented binaries under `target/probe` with the `probe` feature while sharing release intermediates. Probe binaries use a process-group-specific application ID, never launch applications and hide after the first frame callback so they cannot open chosen applications or modify the desktop session. Do not install an instrumented build.
 
-- **Cold** starts a fresh process for every sample. It includes process creation, the dispatcher's quick bus probe, the `exec` fallback to `lilt-ui` with Cairo auto-selected, initialization, GIO indexing and the first measured frame with a completed index. Page cache, icon caches and session services may already be warm. Report the first sample separately for context.
-- **Warm** starts one hidden probe `lilt --resident`, waits for its `ready` line and records the initial presentation separately. Each timed activation then starts a normal probe `lilt` process that sends the raw D-Bus `Activate` call to the resident. The default gap is 150 ms.
-- Both end at the GDK [after-paint signal](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) after registering a tick with a ready index. This is a GTK frame boundary. It excludes shortcut routing before process creation and cannot verify compositor presentation, physical scanout, complete icon decoding or actual focus. A frame interval alone can exceed the target.
-- After the warm series the script waits three seconds and samples the hidden resident. It accepts either `lilt` or `lilt-ui` as the process name, uses process user and kernel ticks from `/proc/PID/stat`, elapsed uptime, `CLK_TCK`, and RSS and PSS from `smaps_rollup`. A zero tick delta is bounded by timer resolution. Shared GTK pages make RSS and PSS differ. Neither metric captures all GPU memory.
+- **Cold** starts a fresh one-shot probe process for each sample. The measured interval includes process creation, the dispatcher's raw D-Bus probe, `exec` fallback to `lilt-ui`, Wayland connection/global setup, desktop-entry discovery and indexing, fresh-surface configure, rendering and the first frame callback. Page cache and session services may already be warm. The first sample can include extra caches; report it separately if needed.
+- **Warm** starts one hidden probe resident, waits for `ready`, and records the first presentation separately. Each timed activation starts a normal probe dispatcher, which sends raw D-Bus `Activate` to the resident. The resident refreshes the catalog cache, resets the query, creates a fresh xdg toplevel, waits for its configure event, renders and commits its buffer. The interval ends at the `wl_surface.frame` callback requested on that commit. A 150 ms gap separates samples.
+- The frame boundary is a Wayland compositor callback, not physical scanout. It includes process creation, D-Bus, fresh-surface configure round trip, CPU rendering and compositor frame scheduling; it does not prove keyboard focus, physical display or that a launched child presented a window. Live interaction was checked separately with synthetic keyboard events through `/dev/uinput` for focus, filtering, arrows, launch, dismissal and reset.
+- After the warm series the probe waits one second and samples hidden memory/CPU; it is alive but unmapped with no `memfd` mapping. `/proc/PID/stat` supplies user+kernel process ticks, `/proc/uptime` elapsed time and `getconf CLK_TCK` resolution; `/proc/PID/smaps_rollup` supplies RSS and PSS. Zero ticks over 15 s is bounded by timer resolution and means below roughly 0.07% of one core. Shared library pages count fully in RSS and proportionally in PSS.
+- Resident memory before first presentation was measured directly from the hidden systemd service (`Rss: 5120 kB`, `Pss: 2528 kB`) before any catalog discovery. After one open/Escape presentation it rose to about 5.5 MiB RSS / 2.7 MiB PSS and stayed there while hidden.
 
-For the installed resident running through systemd, repeat the idle measurement without probe instrumentation. Keep the launcher hidden throughout; the numbers above were sampled after one presentation so renderer resources were resident.
+The earlier GTK measurements remain in `measurements/` (`before*.txt`, `new-*.txt`, `split-*.txt`, `final-*.txt`, `installed-idle*.txt`, `size.txt`) for provenance. They used GTK's `after-paint` boundary and a different dependency stack, so the warm/cold latency figures are directional rather than identical clock boundaries.
 
-```sh
-IDLE_SECONDS=60 ./scripts/bench.sh idle "$(systemctl --user show --property=MainPID --value lilt.service)"
-```
+## Search benchmark
 
-The size command reports both release binaries' logical lengths. After per-user installation, it also measures both binaries, the desktop entry, existing config and optional user unit. It excludes shared libraries, generated caches, directory overhead and the repository. `size.txt` is the installed result on this host.
-
-If startup or memory exceeds budget, compare the toolkit default with a scoped `GSK_RENDERER=cairo ./scripts/bench.sh activation` on GTK versions supporting that renderer. The override applies only to the measurement command and its children and is honored by both the dispatcher and the resident. Do not force a renderer globally.
+`./scripts/bench.sh search` builds the headless library with `--no-default-features` and runs `examples/search.rs`. It constructs 1,000 deterministic application names outside the timed region and varies 15 query patterns. Each pattern runs 50 warmups and 500 timed lookups, uses `black_box`, and reports nanoseconds at p50 (sorted index 249), p95 (474) and max (499). The synthetic distribution exercises ties and full top lists but does not predict icon, font or compositor latency. Current raw samples in `rust-search.txt` show the slowest query p50 59,852 ns, p95 91,293 ns, max 143,073 ns, comfortably below the 1 ms target.
 
 ## Clean compilation
 
-Resolve and fetch dependencies in advance. A fresh temporary target is allocated for each measurement, Cargo network access is disabled for the build, and only that new target is removed afterward. Disable any compiler cache wrappers when comparing cold builds. Standard output and timing diagnostics use different streams, so capture both.
-
-```sh
-./scripts/bench.sh build stable > measurements/stable.txt 2>&1
-./scripts/bench.sh build release > measurements/final-release-build.txt 2>&1
-./scripts/bench.sh build cranelift > measurements/cranelift.txt 2>&1
-MOLD=1 ./scripts/bench.sh build cranelift > measurements/cranelift-mold.txt 2>&1
-SCOPE=1 ./scripts/bench.sh build release > measurements/release-scope.txt 2>&1
-```
-
-The final release build after splitting the binaries and dropping libadwaita took 115.18 s and 1,736,152 KiB largest-process peak RSS (`final-release-build.txt`). The earlier stable and Cranelift measurements in the table predate that split and are retained for build-tool comparison. The Cranelift and mold commands require the [optional tools](engineering.md#build-profiles-and-trade-offs). GNU time reports wall seconds and peak RSS in KiB. On Linux the [largest child's peak RSS](https://man7.org/linux/man-pages/man2/getrusage.2.html) does not sum concurrent compilers. `SCOPE=1` creates a transient foreground systemd user scope and reads cgroup v2 `memory.peak` where supported. This includes concurrent tools and charged filesystem cache. It is a different measure from RSS. For incremental iteration, time the same small source change on separately warmed backend directories and record the patch.
+Resolve and fetch dependencies first. `./scripts/bench.sh build release` creates a fresh temporary target directory, sets `CARGO_NET_OFFLINE=true`, runs `/usr/bin/time` around `scripts/release.sh` and reports the scratch target's disk use before deleting it. The recorded clean run took 70.67 s and 533,604 KiB largest-process peak RSS, with a 170 MiB scratch target (`rust-release-build.txt`). GNU `time` reports the largest child's peak RSS rather than the sum of concurrent compilers; Cargo's single-job configuration keeps concurrency low. Earlier GTK-era clean builds in `measurements/` are retained only for historical comparison.

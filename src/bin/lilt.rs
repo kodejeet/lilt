@@ -1,6 +1,6 @@
 //! Lightweight command dispatch. If a resident Lilt is already running, ask
-//! it to present over the session bus without loading GTK. Otherwise replace
-//! this process with the full UI binary.
+//! it to present over the session bus without loading the UI toolkit. Otherwise
+//! replace this process with the full UI binary.
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -45,12 +45,6 @@ fn exec_ui(args: &[std::ffi::OsString]) -> ! {
     };
     let mut command = Command::new(&binary);
     command.args(args);
-    // One-shot launches are dominated by startup, where the Cairo renderer is
-    // faster and lighter. A resident stays on GTK's default renderer so each
-    // activation paints quickly. Honor an explicit renderer override.
-    if args.is_empty() && env::var_os("GSK_RENDERER").is_none() {
-        command.env("GSK_RENDERER", "cairo");
-    }
     let error = command.exec();
     eprintln!("Lilt: could not run {}: {error}", binary.display());
     std::process::exit(1);

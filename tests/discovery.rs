@@ -1,10 +1,6 @@
-//! Exercise actual GIO resolution with private XDG roots in a fresh process.
-//! Even the fixtures' Exec lines are never run.
-use gio::glib;
-use std::{
-    cell::Cell, fs, os::unix::fs::DirBuilderExt, path::Path, process::Command, rc::Rc,
-    time::Duration,
-};
+//! Exercise XDG desktop-entry discovery with private XDG roots in a fresh
+//! process. Fixture Exec lines are never run.
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path, process::Command};
 
 fn desktop(dir: &Path, id: &str, name: &str, extra: &str) {
     let apps = dir.join("applications");
@@ -13,22 +9,6 @@ fn desktop(dir: &Path, id: &str, name: &str, extra: &str) {
         "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\nIcon=utilities-terminal\n{extra}\n"
     );
     fs::write(apps.join(format!("{id}.desktop")), contents).unwrap();
-}
-
-fn wait_for_change(events: &glib::MainLoop) {
-    let timed_out = Rc::new(Cell::new(false));
-    let flag = timed_out.clone();
-    let stop = events.clone();
-    let deadline = glib::timeout_add_local_once(Duration::from_secs(5), move || {
-        flag.set(true);
-        stop.quit();
-    });
-    events.run();
-    assert!(
-        !timed_out.get(),
-        "GIO did not report a desktop entry change"
-    );
-    deadline.remove();
 }
 
 #[test]
@@ -41,31 +21,43 @@ fn xdg_precedence_visibility_and_exports() {
             std::env::var_os("XDG_DATA_HOME").as_deref(),
             Some(user.as_os_str())
         );
-        let monitor = gio::AppInfoMonitor::get();
         let mut apps = lilt::catalog::discover();
         apps.sort_by(|a, b| a.id.cmp(&b.id));
         let names: Vec<_> = apps.iter().map(|app| app.name.as_ref()).collect();
         assert_eq!(names, ["Local", "Exported", "System"]);
         assert!(apps.iter().all(|app| app.icon.is_some()));
 
-        // Exercise both event delivery and re-arming, without polling.
-        let events = glib::MainLoop::new(None, false);
-        let wake = events.clone();
-        monitor.connect_changed(move |_| wake.quit());
+        // A resident Catalog stats entries on each activation and re-reads
+        // them only when the set or metadata changed, so additions and
+        // removals appear without a monitor daemon or reparsing every file.
+        let mut catalog = lilt::catalog::Catalog::new();
+        let initial: Vec<_> = catalog
+            .refresh()
+            .expect("first refresh loads the catalog")
+            .into_iter()
+            .map(|app| app.id)
+            .collect();
+        assert_eq!(initial.len(), 3);
+        assert!(catalog.refresh().is_none());
+
+        desktop(&user, "a", "Local Renamed", "OnlyShowIn=GNOME;");
+        let edited = catalog.refresh().expect("edit invalidates stamps");
+        assert!(
+            edited
+                .iter()
+                .any(|app| app.name.as_ref() == "Local Renamed")
+        );
+        assert!(catalog.refresh().is_none());
+
         desktop(&user, "temporary", "Temporary", "");
-        wait_for_change(&events);
-        assert!(
-            lilt::catalog::discover()
-                .iter()
-                .any(|app| &*app.id == "temporary.desktop")
-        );
+        let added = catalog.refresh().expect("addition invalidates stamps");
+        assert!(added.iter().any(|app| &*app.id == "temporary.desktop"));
+        assert!(catalog.refresh().is_none());
+
         fs::remove_file(user.join("applications/temporary.desktop")).unwrap();
-        wait_for_change(&events);
-        assert!(
-            !lilt::catalog::discover()
-                .iter()
-                .any(|app| &*app.id == "temporary.desktop")
-        );
+        let removed = catalog.refresh().expect("removal invalidates stamps");
+        assert!(!removed.iter().any(|app| &*app.id == "temporary.desktop"));
+        assert!(catalog.refresh().is_none());
         return;
     }
 

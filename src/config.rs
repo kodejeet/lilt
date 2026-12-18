@@ -1,10 +1,18 @@
 use lilt::search::MAX_RESULTS;
-use std::{fs, io};
+use std::{env, fs, io, path::PathBuf};
 
 const DEFAULT: usize = 7;
 
+fn config_dir() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_default()
+}
+
 pub fn row_count() -> usize {
-    let path = gio::glib::user_config_dir().join("lilt/config");
+    let path = config_dir().join("lilt/config");
     match fs::read_to_string(&path) {
         Ok(text) => {
             if let Some(count) = parse(&text) {

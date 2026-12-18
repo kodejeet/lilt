@@ -1,12 +1,17 @@
-//! Parent-side clock includes process creation and GApplication forwarding.
+//! Parent-side clock includes process creation and D-Bus dispatch.
 //! Run through scripts/bench.sh, which puts a timeout around the group.
-use gio::glib::monotonic_time;
 use std::{
     io::{BufRead, BufReader},
     process::{Child, ChildStdout, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_micros() as i64)
+}
 
 fn command() -> Command {
     let mut cmd = Command::new("target/probe/release/lilt");
@@ -74,7 +79,7 @@ fn main() {
     assert!((1..=1000).contains(&n));
     let mut cold = Vec::with_capacity(n);
     for _ in 0..n {
-        let start = monotonic_time();
+        let start = now_micros();
         let mut session = Session::new(false);
         let elapsed = session.frame(start);
         assert!(session.0.wait().unwrap().success());
@@ -85,23 +90,11 @@ fn main() {
 
     let mut session = Session::new(true);
     assert_eq!(session.line(), "ready");
-    let direct = std::env::var_os("LILT_DIRECT").is_some();
-    let id = format!("{}.Probe.p{}", lilt::catalog::APP_ID, std::process::id());
-    println!(
-        "activation_command={}",
-        if direct { "gapplication" } else { "lilt" }
-    );
     let mut warm = Vec::with_capacity(n);
     for i in 0..=n {
         thread::sleep(Duration::from_millis(150));
-        let start = monotonic_time();
-        let mut activate = if direct {
-            let mut cmd = Command::new("gapplication");
-            cmd.args(["launch", &id]);
-            cmd
-        } else {
-            command()
-        };
+        let start = now_micros();
+        let mut activate = command();
         assert!(activate.status().unwrap().success());
         let elapsed = session.frame(start);
         if i == 0 {
@@ -112,8 +105,9 @@ fn main() {
         }
     }
     report("resident-warm", warm);
-    // Give GIO time to retire idle pool threads before sampling.
-    thread::sleep(Duration::from_secs(3));
+    // Give the probe time to retire any pending Wayland events before
+    // sampling its hidden idle footprint.
+    thread::sleep(Duration::from_secs(1));
     let status = Command::new("scripts/bench.sh")
         .arg("idle")
         .arg(session.0.id().to_string())

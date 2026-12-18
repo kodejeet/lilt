@@ -1,0 +1,637 @@
+//! Software-rendered Adwaita-dark launcher panel. Everything is drawn into a
+//! small shared-memory pixmap with tiny-skia and a single cached UI font.
+use super::icons;
+use fontdue::{Font, FontSettings, Metrics};
+use lilt::search::Index;
+use std::{collections::HashMap, fs, path::PathBuf};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect,
+    Stroke, Transform,
+};
+
+pub const WIDTH: u32 = 500;
+pub const HEADER: u32 = 55;
+pub const ROW: u32 = 39;
+pub const LIST_PAD: u32 = 5;
+pub const MESSAGE_HEIGHT: u32 = 70;
+
+const BG: (u8, u8, u8) = (45, 45, 45);
+const HEADER_BG: (u8, u8, u8) = (53, 53, 53);
+const FIELD_BG: (u8, u8, u8) = (58, 58, 58);
+const ACCENT: (u8, u8, u8) = (53, 132, 228);
+const SEPARATOR: (u8, u8, u8) = (40, 40, 40);
+const ROW_SELECTED: (u8, u8, u8) = (32, 32, 32);
+const TEXT: (u8, u8, u8) = (255, 255, 255);
+const ROW_TEXT: (u8, u8, u8) = (222, 222, 222);
+const DIM: (u8, u8, u8) = (166, 166, 166);
+const ICON_FALLBACK: (u8, u8, u8) = (95, 95, 95);
+const ICON_GLYPH: (u8, u8, u8) = (220, 220, 220);
+const PLACEHOLDER: &str = "Search applications";
+
+pub struct Frame<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub query: &'a str,
+    pub hits: &'a [Option<usize>; lilt::search::MAX_RESULTS],
+    pub index: &'a Index,
+    pub selected: usize,
+    pub message: &'a str,
+}
+
+struct Glyph {
+    metrics: Metrics,
+    bitmap: Vec<u8>,
+}
+
+pub struct Renderer {
+    font: Font,
+    glyphs: HashMap<(char, u32), Glyph>,
+}
+
+impl Renderer {
+    pub fn new() -> Result<Self, String> {
+        let mut candidates = Vec::new();
+        if let Some(path) = std::env::var_os("LILT_FONT") {
+            candidates.push(PathBuf::from(path));
+        }
+        candidates.extend([
+            PathBuf::from("/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf"),
+            PathBuf::from("/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ]);
+        let mut last_error = "no UI font found".to_owned();
+        for path in candidates {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            match Font::from_bytes(
+                bytes,
+                FontSettings {
+                    scale: 24.0,
+                    load_substitutions: false,
+                    ..FontSettings::default()
+                },
+            ) {
+                Ok(font) => {
+                    return Ok(Self {
+                        font,
+                        glyphs: HashMap::new(),
+                    });
+                }
+                Err(error) => last_error = format!("{}: {error}", path.display()),
+            }
+        }
+        Err(format!("could not load a UI font ({last_error})"))
+    }
+
+    fn line_metrics(&self, px: f32) -> (f32, f32) {
+        match self.font.horizontal_line_metrics(px) {
+            Some(metrics) => (metrics.ascent, metrics.descent),
+            None => (px * 0.8, -px * 0.2),
+        }
+    }
+
+    fn baseline(&self, center: f32, px: f32) -> f32 {
+        let (ascent, descent) = self.line_metrics(px);
+        center + (ascent + descent) * 0.5
+    }
+
+    fn ensure_glyph(&mut self, c: char, px: f32) {
+        let key = (c, px.to_bits());
+        if self.glyphs.contains_key(&key) {
+            return;
+        }
+        // Keep the warm cache useful for the default panel and queries while
+        // preventing arbitrary query text from growing it without bound.
+        if self.glyphs.len() >= 512 {
+            self.glyphs.clear();
+        }
+        let (metrics, bitmap) = self.font.rasterize(c, px);
+        self.glyphs.insert(key, Glyph { metrics, bitmap });
+    }
+
+    fn glyph_width(&mut self, c: char, px: f32) -> f32 {
+        self.ensure_glyph(c, px);
+        self.glyphs[&(c, px.to_bits())].metrics.advance_width
+    }
+
+    fn text_width(&mut self, text: &str, px: f32) -> f32 {
+        text.chars().map(|c| self.glyph_width(c, px)).sum()
+    }
+
+    fn fit_text(&mut self, text: &str, px: f32, max_width: f32) -> String {
+        if self.text_width(text, px) <= max_width {
+            return text.to_owned();
+        }
+        let ellipsis = '…';
+        let ellipsis_width = self.glyph_width(ellipsis, px);
+        let budget = (max_width - ellipsis_width).max(0.0);
+        let mut out = String::new();
+        let mut used = 0.0;
+        for c in text.chars() {
+            let advance = self.glyph_width(c, px);
+            if used + advance > budget {
+                break;
+            }
+            out.push(c);
+            used += advance;
+        }
+        out.push(ellipsis);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        px: f32,
+        color: (u8, u8, u8),
+        max_width: f32,
+        align: Align,
+    ) -> f32 {
+        let text = self.fit_text(text, px, max_width);
+        let width = self.text_width(&text, px);
+        let mut cursor = match align {
+            Align::Left => x,
+            Align::Right => x + max_width - width,
+        };
+        let pixel_width = pixmap.width() as i32;
+        let pixel_height = pixmap.height() as i32;
+        let data = pixmap.data_mut();
+        for c in text.chars() {
+            self.ensure_glyph(c, px);
+            let glyph = &self.glyphs[&(c, px.to_bits())];
+            let metrics = &glyph.metrics;
+            let glyph_x = (cursor + metrics.xmin as f32).round() as i32;
+            let glyph_y = (baseline - metrics.ymin as f32 - metrics.height as f32).round() as i32;
+            for row in 0..metrics.height {
+                let py = glyph_y + row as i32;
+                if py < 0 || py >= pixel_height {
+                    continue;
+                }
+                let coverage_row = row * metrics.width;
+                for col in 0..metrics.width {
+                    let coverage = glyph.bitmap[coverage_row + col] as u32;
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let px_x = glyph_x + col as i32;
+                    if px_x < 0 || px_x >= pixel_width {
+                        continue;
+                    }
+                    let index = ((py as u32 * pixel_width as u32 + px_x as u32) * 4) as usize;
+                    let alpha = coverage;
+                    let inverse = 255 - alpha;
+                    for (dst, channel) in data[index..index + 4]
+                        .iter_mut()
+                        .zip([color.0, color.1, color.2, 255])
+                    {
+                        *dst = ((channel as u32 * alpha + *dst as u32 * inverse + 127) / 255) as u8;
+                    }
+                }
+            }
+            cursor += metrics.advance_width;
+        }
+        width
+    }
+
+    pub fn render(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        frame: &Frame<'_>,
+        icons: &mut icons::Cache,
+    ) {
+        #[cfg(feature = "probe")]
+        let render_start = std::time::Instant::now();
+        let s = frame.scale;
+        let pixel_width = (frame.width as f32 * s).round() as u32;
+        let pixel_height = (frame.height as f32 * s).round() as u32;
+        debug_assert_eq!(pixmap.width(), pixel_width);
+        debug_assert_eq!(pixmap.height(), pixel_height);
+        let header_px = (HEADER as f32 * s).round() as u32;
+        let separator_px = s.round().max(1.0) as u32;
+        paint_panel(pixmap, header_px, separator_px, 12.0 * s);
+
+        // Search field.
+        let field_x = 16.0 * s;
+        let field_y = 10.0 * s;
+        let field_h = 34.0 * s;
+        let field_w = pixel_width as f32 - 16.0 * s - 44.0 * s;
+        if let Some(path) = rounded_rect(field_x, field_y, field_w, field_h, 8.0 * s) {
+            pixmap.fill_path(
+                &path,
+                &solid(FIELD_BG, true),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            let stroke = Stroke {
+                width: 1.25 * s,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &path,
+                &solid(ACCENT, true),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Magnifier icon.
+        let cx = 28.0 * s;
+        let cy = 27.0 * s;
+        if let Some(circle) = PathBuilder::from_circle(cx, cy, 5.2 * s) {
+            let stroke = Stroke {
+                width: 1.5 * s,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &circle,
+                &solid((205, 205, 205), true),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+        let mut handle = PathBuilder::new();
+        handle.move_to(cx + 4.1 * s, cy + 4.1 * s);
+        handle.line_to(cx + 8.0 * s, cy + 8.0 * s);
+        if let Some(path) = handle.finish() {
+            let stroke = Stroke {
+                width: 1.6 * s,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &path,
+                &solid((205, 205, 205), true),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let query_px = 17.0 * s;
+        let text_x = 44.0 * s;
+        let text_right = field_x + field_w - 10.0 * s;
+        let baseline = self.baseline((field_y + field_h * 0.5).round(), query_px);
+        let entry = if frame.query.is_empty() {
+            self.draw_text(
+                pixmap,
+                PLACEHOLDER,
+                text_x,
+                baseline,
+                query_px,
+                DIM,
+                text_right - text_x,
+                Align::Left,
+            );
+            0.0
+        } else {
+            self.draw_text(
+                pixmap,
+                frame.query,
+                text_x,
+                baseline,
+                query_px,
+                TEXT,
+                text_right - text_x,
+                Align::Left,
+            )
+        };
+        // Static caret while the search field owns keyboard focus.
+        if !frame.query.is_empty() {
+            let caret_x = text_x + entry;
+            if caret_x + 1.5 * s < text_right {
+                fill_rect(
+                    pixmap,
+                    caret_x + 1.0 * s,
+                    (field_y + 8.0 * s).round(),
+                    1.5 * s,
+                    field_h - 16.0 * s,
+                    TEXT,
+                );
+            }
+        }
+        let esc_px = 12.0 * s;
+        let esc_baseline = self.baseline((field_y + field_h * 0.5).round(), esc_px);
+        self.draw_text(
+            pixmap,
+            "Esc",
+            pixel_width as f32 - 42.0 * s,
+            esc_baseline,
+            esc_px,
+            DIM,
+            30.0 * s,
+            Align::Right,
+        );
+
+        let visible: Vec<usize> = frame.hits.iter().flatten().copied().collect();
+        if visible.is_empty() {
+            let message_px = 15.0 * s;
+            let center = (HEADER as f32 + 1.0 + MESSAGE_HEIGHT as f32 * 0.5) * s;
+            let message_baseline = self.baseline(center, message_px);
+            let message = if frame.message.is_empty() {
+                "No matching applications"
+            } else {
+                frame.message
+            };
+            self.draw_text(
+                pixmap,
+                message,
+                18.0 * s,
+                message_baseline,
+                message_px,
+                DIM,
+                pixel_width as f32 - 36.0 * s,
+                Align::Left,
+            );
+            return;
+        }
+
+        #[cfg(feature = "probe")]
+        if std::env::var_os("LILT_TIMING").is_some() {
+            eprintln!(
+                "timing draw_header_us={}",
+                render_start.elapsed().as_micros()
+            );
+        }
+        let row_px = 15.0 * s;
+        let icon_size = (28.0 * s).round().max(1.0) as u32;
+        for (position, app_index) in visible.iter().enumerate() {
+            let app = frame.index.app(*app_index);
+            let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
+            if position == frame.selected
+                && let Some(path) = rounded_rect(
+                    8.0 * s,
+                    y + 1.0 * s,
+                    pixel_width as f32 - 16.0 * s,
+                    (ROW as f32 - 2.0) * s,
+                    8.0 * s,
+                )
+            {
+                pixmap.fill_path(
+                    &path,
+                    &solid(ROW_SELECTED, true),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let icon_x = (16.0 * s).round() as i32;
+            let icon_y = (y + ((ROW as f32 - 28.0) * 0.5 * s).round()) as i32;
+            #[cfg(feature = "probe")]
+            let icon_start = std::time::Instant::now();
+            if let Some(icon) = icons.get(app.icon.as_deref(), icon_size) {
+                blit_icon(pixmap, icon, icon_x, icon_y);
+            } else {
+                draw_fallback_icon(pixmap, icon_x, icon_y, icon_size as f32);
+            }
+            #[cfg(feature = "probe")]
+            if std::env::var_os("LILT_TIMING").is_some() {
+                eprintln!("timing icon_us={}", icon_start.elapsed().as_micros());
+            }
+            let label_x = 56.0 * s;
+            let label_width = pixel_width as f32 - label_x - 14.0 * s;
+            let label_baseline = self.baseline(y + ROW as f32 * 0.5 * s, row_px);
+            self.draw_text(
+                pixmap,
+                &app.name,
+                label_x,
+                label_baseline,
+                row_px,
+                if position == frame.selected {
+                    TEXT
+                } else {
+                    ROW_TEXT
+                },
+                label_width,
+                Align::Left,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Right,
+}
+
+fn rgb((r, g, b): (u8, u8, u8)) -> Color {
+    Color::from_rgba8(r, g, b, 255)
+}
+
+fn solid(color: (u8, u8, u8), anti_alias: bool) -> Paint<'static> {
+    let mut paint = Paint {
+        anti_alias,
+        ..Paint::default()
+    };
+    paint.set_color(rgb(color));
+    paint
+}
+
+fn fill_rect(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: (u8, u8, u8),
+) {
+    if let Some(rect) = Rect::from_xywh(x, y, width, height) {
+        pixmap.fill_rect(rect, &solid(color, false), Transform::identity(), None);
+    }
+}
+
+fn rounded_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Option<tiny_skia::Path> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let r = radius.min(width * 0.5).min(height * 0.5);
+    let k = 0.552_284_8;
+    let (l, t, right, bottom) = (x, y, x + width, y + height);
+    let mut path = PathBuilder::new();
+    path.move_to(l + r, t);
+    path.line_to(right - r, t);
+    path.cubic_to(right - r + r * k, t, right, t + r - r * k, right, t + r);
+    path.line_to(right, bottom - r);
+    path.cubic_to(
+        right,
+        bottom - r + r * k,
+        right - r + r * k,
+        bottom,
+        right - r,
+        bottom,
+    );
+    path.line_to(l + r, bottom);
+    path.cubic_to(l + r - r * k, bottom, l, bottom - r + r * k, l, bottom - r);
+    path.line_to(l, t + r);
+    path.cubic_to(l, t + r - r * k, l + r - r * k, t, l + r, t);
+    path.close();
+    path.finish()
+}
+
+fn paint_panel(pixmap: &mut PixmapMut<'_>, header_px: u32, separator_px: u32, radius: f32) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    if width == 0 || height == 0 {
+        return;
+    }
+    let pixels = pixmap.pixels_mut();
+    let stride = width as usize;
+    let header_end = header_px.saturating_add(separator_px);
+    for y in 0..height {
+        let color = if y < header_px {
+            HEADER_BG
+        } else if y < header_end {
+            SEPARATOR
+        } else {
+            BG
+        };
+        let start = y as usize * stride;
+        fill_row(&mut pixels[start..start + stride], color);
+    }
+
+    // Only the four corner boxes need circle coverage. Everywhere else flat
+    // opaque row fills are far cheaper than an anti-aliased path over the
+    // entire buffer.
+    let radius = radius.min(width as f32 * 0.5).min(height as f32 * 0.5);
+    if radius <= 0.0 {
+        return;
+    }
+    let side = (radius.ceil() as u32 + 1).min(width).min(height);
+    for y in 0..side {
+        for x in 0..side {
+            let coverage = corner_coverage(x, y, radius);
+            let top_color = if y < header_px { HEADER_BG } else { BG };
+            let bottom_y = height - 1 - y;
+            let bottom_color = if bottom_y < header_px { HEADER_BG } else { BG };
+            put_coverage(
+                pixels,
+                y as usize * width as usize + x as usize,
+                top_color,
+                coverage,
+            );
+            put_coverage(
+                pixels,
+                y as usize * width as usize + (width - 1 - x) as usize,
+                top_color,
+                coverage,
+            );
+            put_coverage(
+                pixels,
+                bottom_y as usize * width as usize + x as usize,
+                bottom_color,
+                coverage,
+            );
+            put_coverage(
+                pixels,
+                bottom_y as usize * width as usize + (width - 1 - x) as usize,
+                bottom_color,
+                coverage,
+            );
+        }
+    }
+}
+
+fn fill_row(row: &mut [PremultipliedColorU8], color: (u8, u8, u8)) {
+    row.fill(premultiplied(color, 255));
+}
+
+fn premultiplied(color: (u8, u8, u8), coverage: u8) -> PremultipliedColorU8 {
+    let alpha = coverage as u32;
+    let scale = |channel: u8| ((channel as u32 * alpha + 127) / 255) as u8;
+    PremultipliedColorU8::from_rgba(scale(color.0), scale(color.1), scale(color.2), coverage)
+        .expect("coverage bounds every premultiplied channel")
+}
+
+fn corner_coverage(x: u32, y: u32, radius: f32) -> u8 {
+    const STEPS: u32 = 4;
+    let mut inside = 0u32;
+    for sy in 0..STEPS {
+        let py = y as f32 + (sy as f32 + 0.5) / STEPS as f32;
+        let dy = py - radius;
+        for sx in 0..STEPS {
+            let px = x as f32 + (sx as f32 + 0.5) / STEPS as f32;
+            let dx = px - radius;
+            if dx * dx + dy * dy <= radius * radius {
+                inside += 1;
+            }
+        }
+    }
+    ((inside * 255 + STEPS * STEPS / 2) / (STEPS * STEPS)) as u8
+}
+
+fn put_coverage(pixels: &mut [PremultipliedColorU8], at: usize, color: (u8, u8, u8), coverage: u8) {
+    pixels[at] = premultiplied(color, coverage);
+}
+
+fn blit_icon(pixmap: &mut PixmapMut<'_>, icon: &icons::Icon, x: i32, y: i32) {
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+    for row in 0..icon.height as i32 {
+        let py = y + row;
+        if py < 0 || py >= height {
+            continue;
+        }
+        for col in 0..icon.width as i32 {
+            let px = x + col;
+            if px < 0 || px >= width {
+                continue;
+            }
+            let source_index = ((row as u32 * icon.width + col as u32) * 4) as usize;
+            let alpha = icon.pixels[source_index + 3] as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let target_index = ((py as u32 * width as u32 + px as u32) * 4) as usize;
+            let inverse = 255 - alpha;
+            for channel in 0..4 {
+                data[target_index + channel] = (icon.pixels[source_index + channel] as u32
+                    + (data[target_index + channel] as u32 * inverse + 127) / 255)
+                    .min(255) as u8;
+            }
+        }
+    }
+}
+
+fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
+    if let Some(path) = rounded_rect(x as f32, y as f32, size, size, size * 0.22) {
+        pixmap.fill_path(
+            &path,
+            &solid(ICON_FALLBACK, true),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let inner = Rect::from_xywh(
+        x as f32 + size * 0.25,
+        y as f32 + size * 0.30,
+        size * 0.50,
+        size * 0.40,
+    );
+    if let Some(rect) = inner {
+        let stroke = Stroke {
+            width: (size * 0.08).max(1.0),
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        let path = PathBuilder::from_rect(rect);
+        pixmap.stroke_path(
+            &path,
+            &solid(ICON_GLYPH, true),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+}
