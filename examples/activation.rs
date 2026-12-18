@@ -66,14 +66,36 @@ fn report(label: &str, mut values: Vec<i64>) {
     );
 }
 
+// Separate memory sampling from the reported paint timestamp.
+fn report_resources(pid: u32, phase: &str) {
+    let base = format!("/proc/{pid}");
+    let stat = std::fs::read_to_string(format!("{base}/stat")).unwrap();
+    let fields: Vec<_> = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    let ticks = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+    let fds = std::fs::read_dir(format!("{base}/fd")).unwrap().count();
+    let maps = std::fs::read_to_string(format!("{base}/maps")).unwrap();
+    let buffers = maps.lines().filter(|line| line.contains("memfd:")).count();
+    println!("{phase} ticks={ticks} fds={fds} memfd={buffers}");
+}
+
 fn main() {
     let n: usize = std::env::var("SAMPLES")
         .unwrap_or_else(|_| "30".into())
         .parse()
         .unwrap();
     assert!((1..=1000).contains(&n));
-    let mut cold = Vec::with_capacity(n);
-    for _ in 0..n {
+    let cold_count = if std::env::var_os("LILT_WARM_ONLY").is_some() {
+        0
+    } else {
+        n
+    };
+    let mut cold = Vec::with_capacity(cold_count);
+    for _ in 0..cold_count {
         let start = monotonic_time();
         let mut session = Session::new(false);
         let elapsed = session.frame(start);
@@ -81,7 +103,9 @@ fn main() {
         println!("cold_us {elapsed}");
         cold.push(elapsed);
     }
-    report("process-cold", cold);
+    if cold_count > 0 {
+        report("process-cold", cold);
+    }
 
     let mut session = Session::new(true);
     assert_eq!(session.line(), "ready");
@@ -91,6 +115,7 @@ fn main() {
         "activation_command={}",
         if direct { "gapplication" } else { "lilt" }
     );
+    report_resources(session.0.id(), "ready");
     let mut warm = Vec::with_capacity(n);
     for i in 0..=n {
         thread::sleep(Duration::from_millis(150));
@@ -112,6 +137,7 @@ fn main() {
         }
     }
     report("resident-warm", warm);
+    report_resources(session.0.id(), "after-warm");
     // Give GIO time to retire idle pool threads before sampling.
     thread::sleep(Duration::from_secs(3));
     let status = Command::new("scripts/bench.sh")

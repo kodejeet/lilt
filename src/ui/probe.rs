@@ -42,6 +42,7 @@ impl Launcher {
             let weak = weak.clone();
             let id = clock.connect_after_paint(move |clock| {
                 let stamp = glib::monotonic_time();
+                lilt::sample_visible();
                 if let Some(id) = slot.take() {
                     clock.disconnect(id);
                 }

@@ -76,3 +76,37 @@ SCOPE=1 ./scripts/bench.sh build release > measurements/release-scope.txt 2>&1
 ```
 
 The final release build after splitting the binaries and dropping libadwaita took 115.18 s and 1,736,152 KiB largest-process peak RSS (`final-release-build.txt`). The earlier stable and Cranelift measurements in the table predate that split and are retained for build-tool comparison. The Cranelift and mold commands require the [optional tools](engineering.md#build-profiles-and-trade-offs). GNU time reports wall seconds and peak RSS in KiB. On Linux the [largest child's peak RSS](https://man7.org/linux/man-pages/man2/getrusage.2.html) does not sum concurrent compilers. `SCOPE=1` creates a transient foreground systemd user scope and reads cgroup v2 `memory.peak` where supported. This includes concurrent tools and charged filesystem cache. It is a different measure from RSS. For incremental iteration, time the same small source change on separately warmed backend directories and record the patch.
+
+## December 18, 2026 verification
+
+The comparison used the local GNOME Wayland session. Baseline was `68f238a`.
+Sizes include both stripped stable release executables. The probe used a private
+D-Bus name and sampled the GTK after-paint signal. Each run included 15 fresh
+processes, one resident first use (excluded from warm statistics), then 15 warm
+requests spaced 150 ms apart. Cold means a new process with filesystem caches
+available. With 15 samples the nearest-rank p95 is the maximum.
+
+| Metric | Baseline | After activation and launch fixes |
+| --- | ---: | ---: |
+| Release bytes | 850,320 | 854,176 |
+| Cold p50 / p95, ms | 267.03 / 308.57 | 274.73 / 314.44 |
+| Warm p50 / p95, ms | 24.39 / 42.60 | 21.51 / 42.64 |
+| Hidden RSS / PSS, KiB | 117,600 / 36,069 | 117,788 / 36,134 |
+| Hidden CPU ticks in 10.02 s at 100 Hz | 0 | 1 |
+| Search `settnigs` p50 / p95, µs | 78.25 / 125.27 | 71.27 / 106.22 |
+
+The revised probe measured 36,249 KiB PSS on the last visible frame. The
+resident consumed 32 CPU ticks between readiness and the last hide, including
+first use, sampling and GTK worker threads. Use `LILT_MEMORY=1` to sample
+`smaps_rollup` after each timestamp and `LILT_WARM_ONLY=1` to skip fresh
+processes. The matcher did not change. Treat small timing differences as run
+variation. The synthetic search fixture has 1,000 apps and 500 timed queries
+per input. Raw logs are local to `measurements/branches/main-*`.
+
+Default, headless and probe builds passed tests and Clippy with warnings denied.
+The private Wayland fixture checked focus, 500 filter/selection/reset cycles,
+empty results, launch of `/usr/bin/true`, dismissal and reopening. Isolated
+launch tests exercised renderer inheritance and stale entry rejection. GIO
+decoded the dispatcher's activation token in a unit test. Compositor focus
+policy, global shortcuts and third-party extensions were not changed or
+individually tested.
