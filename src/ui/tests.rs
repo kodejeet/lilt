@@ -32,14 +32,17 @@ fn wayland_launch() {
     assert!(focus == ui.view.entry || focus.is_ancestor(&ui.view.entry));
 
     let selected = || ui.view.list.selected_row().unwrap().index();
-    ui.view.entry.set_text("LiltFixture");
-    assert_eq!(selected(), 0);
-    ui.navigate(-1);
-    assert_eq!(selected(), 1);
-    ui.navigate(1);
-    assert_eq!(selected(), 0);
-    ui.view.entry.set_text("xyz-no-such-app-0987654321");
-    assert!(!ui.view.list.is_visible());
+    for _ in 0..500 {
+        ui.view.entry.set_text("LiltFixture");
+        assert_eq!(selected(), 0);
+        ui.navigate(-1);
+        assert_eq!(selected(), 1);
+        ui.navigate(1);
+        assert_eq!(selected(), 0);
+        ui.view.entry.set_text("xyz-no-such-app-0987654321");
+        assert!(!ui.view.list.is_visible());
+        assert!(ui.hits.get().iter().all(Option::is_none));
+    }
     ui.view.entry.emit_activate();
     assert!(ui.window.is_visible());
 

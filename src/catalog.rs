@@ -58,6 +58,13 @@ pub fn launch(
         ));
         return;
     };
+    // Only Lilt's one-shot renderer override is private to the launcher.
+    if std::env::var("LILT_INTERNAL_CAIRO").as_deref() == Ok("1") {
+        context.unsetenv("LILT_INTERNAL_CAIRO");
+        if std::env::var("GSK_RENDERER").as_deref() == Ok("cairo") {
+            context.unsetenv("GSK_RENDERER");
+        }
+    }
     info.launch_uris_async(
         &[],
         Some(context),

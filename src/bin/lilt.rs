@@ -49,7 +49,9 @@ fn exec_ui(args: &[std::ffi::OsString]) -> ! {
     // faster and lighter. A resident stays on GTK's default renderer so each
     // activation paints quickly. Honor an explicit renderer override.
     if args.is_empty() && env::var_os("GSK_RENDERER").is_none() {
-        command.env("GSK_RENDERER", "cairo");
+        command
+            .env("GSK_RENDERER", "cairo")
+            .env("LILT_INTERNAL_CAIRO", "1");
     }
     let error = command.exec();
     eprintln!("Lilt: could not run {}: {error}", binary.display());
@@ -229,7 +231,16 @@ fn hello_message() -> Vec<u8> {
     )
 }
 
-fn activation_message(id: &str) -> Vec<u8> {
+fn activation_message(id: &str, token: Option<&str>) -> Vec<u8> {
+    // The a{sv} length excludes padding before the first eight-byte-aligned entry.
+    let mut body = vec![0; 8];
+    if let Some(value) = token.filter(|s| !s.is_empty()) {
+        push_string(&mut body, "activation-token");
+        push_signature(&mut body, "s");
+        push_string(&mut body, value);
+        let len = (body.len() - 8) as u32;
+        body[..4].copy_from_slice(&len.to_le_bytes());
+    }
     let path = format!("/{}", id.replace('.', "/"));
     message(
         2,
@@ -240,7 +251,7 @@ fn activation_message(id: &str) -> Vec<u8> {
             (3, "s", "Activate"),
         ],
         Some("a{sv}"),
-        &[0; 8],
+        &body,
     )
 }
 
@@ -390,7 +401,10 @@ fn call_resident(id: &str) -> io::Result<Result<(), String>> {
             ),
         ));
     }
-    stream.write_all(&activation_message(id))?;
+    stream.write_all(&activation_message(
+        id,
+        env::var("XDG_ACTIVATION_TOKEN").ok().as_deref(),
+    ))?;
     let reply = wait_for_reply(&mut stream, 2)?;
     match reply.kind {
         2 => Ok(Ok(())),
@@ -433,5 +447,41 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(_) => exec_ui(&args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_token_reaches_the_resident() {
+        for token in [None, Some(""), Some("test-only"), Some("app-Σ")] {
+            let raw = activation_message(APP_ID, token);
+            let message =
+                gio::DBusMessage::from_blob(&raw, gio::DBusCapabilityFlags::empty()).unwrap();
+            let dict = gio::glib::VariantDict::new(Some(&message.body().unwrap().child_value(0)));
+            assert_eq!(
+                dict.lookup::<String>("activation-token").unwrap(),
+                token.filter(|s| !s.is_empty()).map(str::to_owned)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_headers_fail_without_reading_a_payload() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let mut header = [0_u8; 16];
+        header[..4].copy_from_slice(&[b'l', 2, 0, 1]);
+        header[12..].copy_from_slice(&u32::MAX.to_le_bytes());
+        tx.write_all(&header).unwrap();
+        drop(tx);
+        assert_eq!(
+            read_message(&mut rx).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for n in 1..=128 {
+            assert!(parse_reply(&vec![0xff; n]).is_err());
+        }
     }
 }
