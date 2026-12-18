@@ -1,13 +1,13 @@
 //! Software-rendered Adwaita-dark launcher panel. Everything is drawn into a
 //! small shared-memory pixmap with tiny-skia and a single cached UI font.
 use super::icons;
-use fontdue::{Font, FontSettings, Metrics};
 use lilt::search::Index;
 use std::{collections::HashMap, fs, path::PathBuf};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect,
-    Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut,
+    PremultipliedColorU8, Rect, Stroke, Transform,
 };
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
 pub const WIDTH: u32 = 500;
 pub const HEADER: u32 = 55;
@@ -39,13 +39,152 @@ pub struct Frame<'a> {
     pub message: &'a str,
 }
 
+struct Metrics {
+    xmin: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    advance_width: f32,
+}
+
+impl Metrics {
+    fn zero(advance_width: f32) -> Self {
+        Self {
+            xmin: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            advance_width,
+        }
+    }
+}
+
 struct Glyph {
     metrics: Metrics,
     bitmap: Vec<u8>,
 }
 
+struct OutlinePath {
+    builder: PathBuilder,
+    scale: f32,
+}
+
+impl OutlinePath {
+    fn new(scale: f32) -> Self {
+        Self {
+            builder: PathBuilder::new(),
+            scale,
+        }
+    }
+
+    fn point(&self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.scale, -y * self.scale)
+    }
+}
+
+impl OutlineBuilder for OutlinePath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.point(x, y);
+        self.builder.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.point(x, y);
+        self.builder.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x1, y1) = self.point(x1, y1);
+        let (x, y) = self.point(x, y);
+        self.builder.quad_to(x1, y1, x, y);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (x1, y1) = self.point(x1, y1);
+        let (x2, y2) = self.point(x2, y2);
+        let (x, y) = self.point(x, y);
+        self.builder.cubic_to(x1, y1, x2, y2, x, y);
+    }
+
+    fn close(&mut self) {
+        self.builder.close();
+    }
+}
+
+fn rasterize_glyph(face: &Face<'_>, character: char, px: f32) -> (Metrics, Vec<u8>) {
+    let scale = px / face.units_per_em() as f32;
+    let glyph_id = face.glyph_index(character).unwrap_or(GlyphId(0));
+    let advance_width = face.glyph_hor_advance(glyph_id).unwrap_or(0) as f32 * scale;
+
+    let mut outline = OutlinePath::new(scale);
+    if face.outline_glyph(glyph_id, &mut outline).is_none() {
+        return (Metrics::zero(advance_width), Vec::new());
+    }
+    let Some(path) = outline.builder.finish() else {
+        return (Metrics::zero(advance_width), Vec::new());
+    };
+
+    let bounds = path.bounds();
+    let left = bounds.left().floor() as i32 - 1;
+    let top = bounds.top().floor() as i32 - 1;
+    let right = bounds.right().ceil() as i32 + 1;
+    let bottom = bounds.bottom().ceil() as i32 + 1;
+    let width = (right - left).max(0) as u32;
+    let height = (bottom - top).max(0) as u32;
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return (Metrics::zero(advance_width), Vec::new());
+    }
+
+    let Some(mut glyph_pixmap) = Pixmap::new(width, height) else {
+        return (Metrics::zero(advance_width), Vec::new());
+    };
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(Color::WHITE);
+    glyph_pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::from_translate(-left as f32, -top as f32),
+        None,
+    );
+    let bitmap: Vec<u8> = glyph_pixmap
+        .data()
+        .chunks_exact(4)
+        .map(|pixel| pixel[3])
+        .collect();
+    (
+        Metrics {
+            xmin: left,
+            top,
+            width: width as usize,
+            height: height as usize,
+            advance_width,
+        },
+        bitmap,
+    )
+}
+
+fn font_draws(data: &[u8]) -> bool {
+    let Ok(face) = Face::parse(data, 0) else {
+        return false;
+    };
+    ['A', 'g'].into_iter().all(|character| {
+        let (metrics, bitmap) = rasterize_glyph(&face, character, 18.0);
+        metrics.advance_width > 0.0
+            && metrics.width > 0
+            && metrics.height > 0
+            && bitmap.iter().any(|&coverage| coverage != 0)
+    })
+}
+
 pub struct Renderer {
-    font: Font,
+    font: Vec<u8>,
+    units_per_em: f32,
+    ascender: f32,
+    descender: f32,
     glyphs: HashMap<(char, u32), Glyph>,
 }
 
@@ -66,19 +205,21 @@ impl Renderer {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            match Font::from_bytes(
-                bytes,
-                FontSettings {
-                    scale: 24.0,
-                    load_substitutions: false,
-                    ..FontSettings::default()
-                },
-            ) {
-                Ok(font) => {
-                    return Ok(Self {
-                        font,
-                        glyphs: HashMap::new(),
-                    });
+            match Face::parse(&bytes, 0) {
+                Ok(face) => {
+                    if font_draws(&bytes) {
+                        let units_per_em = face.units_per_em() as f32;
+                        let ascender = face.ascender() as f32;
+                        let descender = face.descender() as f32;
+                        return Ok(Self {
+                            font: bytes,
+                            units_per_em,
+                            ascender,
+                            descender,
+                            glyphs: HashMap::new(),
+                        });
+                    }
+                    last_error = format!("{}: font has no visible glyph outlines", path.display());
                 }
                 Err(error) => last_error = format!("{}: {error}", path.display()),
             }
@@ -87,10 +228,8 @@ impl Renderer {
     }
 
     fn line_metrics(&self, px: f32) -> (f32, f32) {
-        match self.font.horizontal_line_metrics(px) {
-            Some(metrics) => (metrics.ascent, metrics.descent),
-            None => (px * 0.8, -px * 0.2),
-        }
+        let scale = px / self.units_per_em;
+        (self.ascender * scale, self.descender * scale)
     }
 
     fn baseline(&self, center: f32, px: f32) -> f32 {
@@ -108,7 +247,10 @@ impl Renderer {
         if self.glyphs.len() >= 512 {
             self.glyphs.clear();
         }
-        let (metrics, bitmap) = self.font.rasterize(c, px);
+        let Ok(face) = Face::parse(&self.font, 0) else {
+            return;
+        };
+        let (metrics, bitmap) = rasterize_glyph(&face, c, px);
         self.glyphs.insert(key, Glyph { metrics, bitmap });
     }
 
@@ -168,7 +310,7 @@ impl Renderer {
             let glyph = &self.glyphs[&(c, px.to_bits())];
             let metrics = &glyph.metrics;
             let glyph_x = (cursor + metrics.xmin as f32).round() as i32;
-            let glyph_y = (baseline - metrics.ymin as f32 - metrics.height as f32).round() as i32;
+            let glyph_y = (baseline + metrics.top as f32).round() as i32;
             for row in 0..metrics.height {
                 let py = glyph_y + row as i32;
                 if py < 0 || py >= pixel_height {
@@ -633,5 +775,18 @@ fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
             Transform::identity(),
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_loads_a_font_with_visible_glyphs() {
+        let Ok(renderer) = Renderer::new() else {
+            return;
+        };
+        assert!(font_draws(&renderer.font));
     }
 }
