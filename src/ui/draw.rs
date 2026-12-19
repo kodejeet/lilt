@@ -782,11 +782,97 @@ fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
 mod tests {
     use super::*;
 
+    fn render_frames(scale: f32, rows: usize, repeats: usize) {
+        use lilt::catalog::App;
+        let index = Index::new(
+            (0..8)
+                .map(|i| App {
+                    id: format!("test-{i}.desktop").into(),
+                    name: format!("Editor Café {i}").into(),
+                    icon: None,
+                })
+                .collect(),
+        );
+        let hits = index.top("ed", rows);
+        let height = super::super::layout_height(&hits);
+        let mut pixmap = Pixmap::new(
+            (WIDTH as f32 * scale).round() as u32,
+            (height as f32 * scale).round() as u32,
+        )
+        .unwrap();
+        let mut renderer = Renderer::new().expect("visible system font");
+        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let mut icons = icons::Cache::new(sender);
+        let mut frame = Frame {
+            width: WIDTH,
+            height,
+            scale,
+            hits: &hits,
+            index: &index,
+            query: "ed",
+            selected: 0,
+            message: "",
+        };
+        let mut times = Vec::with_capacity(repeats);
+        for i in 0..=repeats {
+            frame.selected = i % rows;
+            let start = std::time::Instant::now();
+            renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
+            if i > 0 {
+                times.push(start.elapsed().as_nanos());
+            }
+            let left = (300.0 * scale) as u32;
+            for j in 0..rows {
+                let y = ((HEADER + 1 + LIST_PAD + j as u32 * ROW + ROW / 2) as f32 * scale) as u32;
+                let c = if j == frame.selected {
+                    ROW_SELECTED
+                } else {
+                    BG
+                };
+                assert_eq!(pixmap.pixel(left, y).unwrap(), premultiplied(c, 255));
+            }
+        }
+        // Bright text pixels in the label box, away from the fallback icon.
+        let w = pixmap.width() as usize;
+        assert!(
+            pixmap
+                .pixels()
+                .chunks_exact(w)
+                .skip(((HEADER + 1) as f32 * scale) as usize)
+                .any(|row| row[(56.0 * scale) as usize..]
+                    .iter()
+                    .any(|p| p.green() > 190))
+        );
+        if repeats >= 100 {
+            times.sort_unstable();
+            println!(
+                "render rows={rows} scale={scale} frames={repeats} p50_ns={} p95_ns={}",
+                times[repeats / 2 - 1],
+                times[repeats * 95 / 100 - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn selection_and_labels_at_integer_and_fractional_scales() {
+        for rows in 6..=8 {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                render_frames(scale, rows, 1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run explicitly with the release profile"]
+    fn render_soak() {
+        for scale in [1.0, 1.5, 2.0] {
+            render_frames(scale, 7, 500);
+        }
+    }
+
     #[test]
     fn renderer_loads_a_font_with_visible_glyphs() {
-        let Ok(renderer) = Renderer::new() else {
-            return;
-        };
+        let renderer = Renderer::new().expect("visible system font");
         assert!(font_draws(&renderer.font));
     }
 }

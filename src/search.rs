@@ -190,19 +190,30 @@ impl Key {
             _ => 0,
         };
         // A collision can only admit extra work, never reject a real match.
-        let missing = (mask & !self.mask).count_ones() as usize;
-        if missing > budget || m > n + budget {
+        let missing = mask & !self.mask;
+        if m > n + budget
+            || (missing != 0 && (budget == 0 || missing.count_ones() as usize > budget))
+        {
             return None;
         }
         if missing == 0 {
             if self.text.as_ref() == query {
                 return Some(Rank(Kind::Exact, 0, 0, n));
             }
+            if cutoff == Kind::Exact {
+                return None;
+            }
             if let Some((start, _)) = self.words().find(|(_, word)| *word == query) {
                 return Some(Rank(Kind::Word, 0, start, n));
             }
+            if cutoff == Kind::Word {
+                return None;
+            }
             if self.text.starts_with(query) {
                 return Some(Rank(Kind::Prefix, 0, 0, n));
+            }
+            if cutoff == Kind::Prefix {
+                return None;
             }
             if m >= 2
                 && m <= self.starts.len()
@@ -266,6 +277,35 @@ fn distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > limit {
         return None;
     }
+    // At the first differing scalar a single edit must delete, insert,
+    // substitute, or transpose the next pair. Compare the remaining suffix
+    // directly. Only ambiguous two-edit candidates need the distance matrix.
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (left, right) = (&a[prefix..], &b[prefix..]);
+    if left.is_empty() || right.is_empty() {
+        return Some(left.len() + right.len());
+    }
+    let single = match left.len().cmp(&right.len()) {
+        std::cmp::Ordering::Less => left == &right[1..],
+        std::cmp::Ordering::Greater => &left[1..] == right,
+        std::cmp::Ordering::Equal => {
+            left[1..] == right[1..]
+                || (left.len() > 1
+                    && left[0] == right[1]
+                    && left[1] == right[0]
+                    && left[2..] == right[2..])
+        }
+    };
+    if single {
+        return Some(1);
+    }
+    if limit == 1 {
+        return None;
+    }
+    banded_distance(a, b, limit)
+}
+
+fn banded_distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
     const FAR: u8 = 99;
     let mut rows = [[FAR; EDIT_LEN + 3]; 4];
     for (j, cell) in rows[0][..=limit].iter_mut().enumerate() {
@@ -309,6 +349,29 @@ fn distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_edits_match_banded_distance() {
+        let words: Vec<Vec<char>> = (1..256u16)
+            .map(|value| {
+                (0..value.ilog2())
+                    .map(|i| if value & (1 << i) == 0 { 'a' } else { 'β' })
+                    .collect()
+            })
+            .collect();
+        for a in &words {
+            for b in &words {
+                for limit in [1, 2] {
+                    let expected = if a.len().abs_diff(b.len()) > limit {
+                        None
+                    } else {
+                        banded_distance(a, b, limit)
+                    };
+                    assert_eq!(distance(a, b, limit), expected, "{a:?} -> {b:?}, {limit}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bounded_distance_including_overlapping_edits() {
