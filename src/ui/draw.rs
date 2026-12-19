@@ -19,6 +19,7 @@ const BG: (u8, u8, u8) = (40, 33, 44);
 const HEADER_BG: (u8, u8, u8) = (37, 30, 41);
 const FIELD_BG: (u8, u8, u8) = (34, 28, 38);
 const FIELD_BORDER: (u8, u8, u8) = (144, 126, 155);
+const SELECTION: (u8, u8, u8) = (76, 57, 94);
 const ACCENT: (u8, u8, u8) = (194, 137, 234);
 const PINK: (u8, u8, u8) = (245, 127, 207);
 const SEPARATOR: (u8, u8, u8) = (92, 81, 105);
@@ -34,6 +35,7 @@ pub struct Frame<'a> {
     pub height: u32,
     pub scale: f32,
     pub query: &'a str,
+    pub query_selected: bool,
     pub hits: &'a [Option<usize>; lilt::search::MAX_RESULTS],
     pub index: &'a Index,
     pub selected: usize,
@@ -433,6 +435,24 @@ impl Renderer {
             );
             0.0
         } else {
+            if frame.query_selected {
+                let width = self.fit_text(frame.query, query_px, text_right - text_x).1;
+                if let Some(path) = rounded_rect(
+                    text_x - 2.0 * s,
+                    field_y + 5.0 * s,
+                    width + 4.0 * s,
+                    field_h - 10.0 * s,
+                    4.0 * s,
+                ) {
+                    pixmap.fill_path(
+                        &path,
+                        &solid(SELECTION, true),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
             self.draw_text(
                 pixmap,
                 frame.query,
@@ -445,7 +465,7 @@ impl Renderer {
             )
         };
         // Static caret while the search field owns keyboard focus.
-        if !frame.query.is_empty() {
+        if !frame.query.is_empty() && !frame.query_selected {
             let caret_x = text_x + entry;
             if caret_x + 1.5 * s < text_right {
                 fill_rect(
@@ -501,7 +521,7 @@ impl Renderer {
             );
         }
         let row_px = 14.0 * s;
-        let icon_size = (28.0 * s).round().max(1.0) as u32;
+        let icon_size = (30.0 * s).round().max(1.0) as u32;
         let icon_x = (38.0 * s).round() as i32;
         let label_x = 72.0 * s;
         let label_width = pixel_width as f32 - label_x - 44.0 * s;
@@ -509,7 +529,7 @@ impl Renderer {
             let app = frame.index.app(*app_index);
             let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
             let center_y = y + ROW as f32 * 0.5 * s;
-            let icon_y = (y + (ROW as f32 - 28.0) * 0.5 * s).round() as i32;
+            let icon_y = (y + (ROW as f32 - 30.0) * 0.5 * s).round() as i32;
             #[cfg(feature = "probe")]
             let icon_start = std::time::Instant::now();
             if let Some(icon) = icons.get(app.icon.as_deref(), icon_size) {
@@ -857,6 +877,7 @@ mod tests {
             hits: &hits,
             index: &index,
             query: "ed",
+            query_selected: false,
             selected: 0,
             message: "",
         };

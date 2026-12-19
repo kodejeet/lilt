@@ -95,6 +95,16 @@ fn layout_height(hits: &Hits) -> u32 {
     }
 }
 
+fn delete_last_word(query: &mut String) {
+    let end = query.trim_end().len();
+    let boundary = query[..end]
+        .char_indices()
+        .rev()
+        .find(|&(_, character)| character.is_whitespace())
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    query.truncate(boundary);
+}
+
 fn shm_format(shm: &Shm) -> (wl_shm::Format, bool) {
     if shm.formats().contains(&wl_shm::Format::Abgr8888) {
         // tiny-skia stores premultiplied RGBA bytes, which is ABGR8888 in
@@ -233,6 +243,7 @@ struct State {
     renderer: Option<Renderer>,
     icons: icons::Cache,
     query: String,
+    query_selected: bool,
     hits: Hits,
     selected: usize,
     failed: bool,
@@ -259,6 +270,7 @@ impl State {
         #[cfg(not(feature = "probe"))]
         self.cancel_launch_listener();
         self.query.clear();
+        self.query_selected = false;
         self.failed = false;
         self.refresh_hits();
     }
@@ -506,8 +518,56 @@ impl State {
             }
             return;
         }
-        if keysym == Keysym::BackSpace {
-            if self.query.pop().is_some() {
+        let ctrl = self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo;
+        if ctrl {
+            if keysym == Keysym::j || keysym == Keysym::J {
+                self.navigate(1);
+                return;
+            }
+            if keysym == Keysym::k || keysym == Keysym::K {
+                self.navigate(-1);
+                return;
+            }
+            if keysym == Keysym::a || keysym == Keysym::A {
+                if !self.query.is_empty() && !self.query_selected {
+                    self.query_selected = true;
+                    if let Err(error) = self.draw_surface() {
+                        self.fail(error);
+                    }
+                }
+                return;
+            }
+            if keysym == Keysym::u || keysym == Keysym::U {
+                self.query_selected = false;
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.edited();
+                }
+                return;
+            }
+            if keysym == Keysym::w || keysym == Keysym::W {
+                let length = self.query.len();
+                if self.query_selected {
+                    self.query.clear();
+                } else {
+                    delete_last_word(&mut self.query);
+                }
+                self.query_selected = false;
+                if self.query.len() != length {
+                    self.edited();
+                }
+                return;
+            }
+        }
+        if keysym == Keysym::BackSpace || keysym == Keysym::Delete {
+            if self.query_selected {
+                let had_query = !self.query.is_empty();
+                self.query_selected = false;
+                if had_query {
+                    self.query.clear();
+                    self.edited();
+                }
+            } else if keysym == Keysym::BackSpace && self.query.pop().is_some() {
                 self.edited();
             }
             return;
@@ -520,9 +580,16 @@ impl State {
             return;
         }
         let mut changed = false;
+        let mut replace_selection = self.query_selected;
         for character in text.chars() {
             if character.is_control() {
                 continue;
+            }
+            if replace_selection {
+                self.query.clear();
+                self.query_selected = false;
+                replace_selection = false;
+                changed = true;
             }
             if self.query.chars().count() >= lilt::search::MAX_QUERY {
                 break;
@@ -553,6 +620,7 @@ impl State {
             icons,
             index,
             query,
+            query_selected,
             hits,
             selected,
             failed: _,
@@ -628,6 +696,7 @@ impl State {
             height,
             scale,
             query,
+            query_selected: *query_selected,
             hits,
             index: &*index,
             selected: *selected,
@@ -1113,6 +1182,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         renderer: None,
         icons: icons::Cache::new(icon_sender),
         query: String::new(),
+        query_selected: false,
         hits: [None; MAX_RESULTS],
         selected: 0,
         failed: false,
@@ -1273,6 +1343,12 @@ mod tests {
         ui.modifiers.alt = false;
         key(&mut ui, Keysym::Down, None, true);
         assert_eq!(ui.selected, 0);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::j, None, false);
+        assert_eq!(ui.selected, 1);
+        key(&mut ui, Keysym::k, None, false);
+        assert_eq!(ui.selected, 0);
+        ui.modifiers.ctrl = false;
         key(&mut ui, Keysym::e, Some("e"), false);
         ui.present().unwrap();
         assert_eq!(ui.query, "e");
@@ -1285,6 +1361,63 @@ mod tests {
         assert_eq!(ui.query, "Α");
         key(&mut ui, Keysym::BackSpace, None, true);
         assert!(ui.query.is_empty());
+        key(&mut ui, Keysym::t, Some("visual studio code"), false);
+        assert_eq!(ui.query, "visual studio code");
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::w, None, false);
+        assert_eq!(ui.query, "visual studio ");
+        key(&mut ui, Keysym::w, None, false);
+        assert_eq!(ui.query, "visual ");
+        key(&mut ui, Keysym::U, None, false);
+        assert!(ui.query.is_empty());
+        key(&mut ui, Keysym::j, None, false);
+        assert_eq!(ui.selected, 1);
+        key(&mut ui, Keysym::K, None, false);
+        assert_eq!(ui.selected, 0);
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::e, Some("editor"), false);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::a, Some("a"), false);
+        assert_eq!(ui.query, "editor");
+        assert!(ui.query_selected);
+        key(&mut ui, Keysym::w, None, false);
+        assert!(ui.query.is_empty() && !ui.query_selected);
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::e, Some("editor"), false);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::A, Some("A"), false);
+        assert!(ui.query_selected);
+        key(&mut ui, Keysym::BackSpace, None, false);
+        assert!(ui.query.is_empty() && !ui.query_selected);
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::e, Some("editor"), false);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::a, Some("a"), false);
+        assert!(ui.query_selected);
+        key(&mut ui, Keysym::Delete, None, false);
+        assert!(ui.query.is_empty() && !ui.query_selected);
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::e, Some("editor"), false);
+        key(&mut ui, Keysym::Delete, None, false);
+        assert_eq!(ui.query, "editor");
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::a, Some("a"), false);
+        assert!(ui.query_selected);
+        key(&mut ui, Keysym::u, None, false);
+        assert!(ui.query.is_empty() && !ui.query_selected);
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::e, Some("editor"), false);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::a, Some("a"), false);
+        assert!(ui.query_selected);
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::t, Some("t"), false);
+        assert_eq!(ui.query, "t");
+        assert!(!ui.query_selected);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::u, None, false);
+        assert!(ui.query.is_empty());
+        ui.modifiers.ctrl = false;
         key(&mut ui, Keysym::x, Some(&"x".repeat(200)), false);
         assert_eq!(ui.query.len(), lilt::search::MAX_QUERY);
         key(&mut ui, Keysym::Return, None, false);
@@ -1295,7 +1428,7 @@ mod tests {
         // A dismissal releases ownership immediately, without a debounce delay.
         ui.present().unwrap();
         assert!(ui.presented.is_some());
-        assert!(ui.query.is_empty());
+        assert!(ui.query.is_empty() && !ui.query_selected);
         key(&mut ui, Keysym::Return, None, true);
         assert!(ui.pending_launch.is_none());
         key(&mut ui, Keysym::Return, None, false);
@@ -1318,6 +1451,24 @@ mod tests {
         assert!(claim_panel(&id).unwrap().is_none());
         assert!(claim_panel(&format!("{id}.Probe")).unwrap().is_some());
         drop(owner);
+    }
+
+    #[test]
+    fn word_delete_matches_readline() {
+        for (before, after) in [
+            ("foo bar", "foo "),
+            ("foo bar   ", "foo "),
+            ("foo   bar", "foo   "),
+            ("foo", ""),
+            (" foo", " "),
+            ("   ", ""),
+            ("", ""),
+            ("café déjà", "café "),
+        ] {
+            let mut query = before.to_owned();
+            delete_last_word(&mut query);
+            assert_eq!(query, after, "from {before:?}");
+        }
     }
 
     #[test]
