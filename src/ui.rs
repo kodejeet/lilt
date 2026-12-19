@@ -170,12 +170,41 @@ fn tick(stage: &str) {
     }
 }
 
+/// Own the name only while a window is opening or visible. Linux releases
+/// abstract socket names on close (including crashes). No messages are sent.
+/// The dispatcher can fall back to a one-shot even without a session bus.
+fn claim_panel(app_id: &str) -> Result<Option<std::os::unix::net::UnixDatagram>, String> {
+    use std::{
+        env,
+        hash::{DefaultHasher, Hash, Hasher},
+        io::ErrorKind,
+        os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        },
+        path::PathBuf,
+    };
+
+    let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+    let path = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()).join(display);
+    // A display can be an absolute path longer than a Unix socket name.
+    let mut scope = DefaultHasher::new();
+    path.hash(&mut scope);
+    let name = format!("{app_id}.panel.{:016x}", scope.finish());
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| e.to_string())?;
+    match UnixDatagram::bind_addr(&address) {
+        Ok(owner) => Ok(Some(owner)),
+        Err(e) if e.kind() == ErrorKind::AddrInUse => Ok(None),
+        Err(e) => Err(format!("could not reserve launcher window: {e}")),
+    }
+}
+
 struct Presented {
     window: Window,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
     configured: bool,
-    wanted: bool,
+    _owner: std::os::unix::net::UnixDatagram,
     mapped: bool,
     scale_120: u32,
     pool: Option<SlotPool>,
@@ -264,34 +293,22 @@ impl State {
     }
 
     fn present(&mut self) -> Result<(), String> {
-        #[cfg(feature = "probe")]
-        tick("present");
-        #[cfg(feature = "probe")]
-        {
-            self.probe_frame_pending = true;
+        // The shortcut is an open request, including while awaiting configure.
+        if self.presented.is_some() {
+            return Ok(());
         }
-        let configured = if let Some(presented) = self.presented.as_mut() {
-            presented.wanted = true;
-            presented.configured
-        } else {
-            self.show_surface()?;
-            // Let the compositor configure the window while we scan XDG files.
-            self.conn
-                .flush()
-                .map_err(|e| format!("could not flush Wayland requests: {e}"))?;
-            false
-        };
-        self.reload_catalog();
-        self.reset_for_presentation();
-        if configured {
-            self.draw_surface()?;
+        if let Some(owner) = claim_panel(&self.app_id)? {
+            self.show_surface(owner)?;
         }
-        self.conn
-            .flush()
-            .map_err(|error| format!("could not flush Wayland requests: {error}"))
+        Ok(())
     }
 
-    fn show_surface(&mut self) -> Result<(), String> {
+    fn show_surface(&mut self, owner: std::os::unix::net::UnixDatagram) -> Result<(), String> {
+        #[cfg(feature = "probe")]
+        {
+            tick("present");
+            self.probe_frame_pending = true;
+        }
         let surface = self.compositor.create_surface(&self.qh);
         let (fractional_scale, viewport) = if let (Some(manager), Some(viewporter)) =
             (&self.fractional_manager, &self.viewporter)
@@ -318,7 +335,7 @@ impl State {
             fractional_scale,
             viewport,
             configured: false,
-            wanted: true,
+            _owner: owner,
             mapped: false,
             scale_120: 120,
             pool: None,
@@ -326,6 +343,12 @@ impl State {
         });
         #[cfg(feature = "probe")]
         tick("surface_created");
+        // Let the compositor configure the window while we scan XDG files.
+        self.conn
+            .flush()
+            .map_err(|e| format!("could not flush Wayland requests: {e}"))?;
+        self.reload_catalog();
+        self.reset_for_presentation();
         Ok(())
     }
 
@@ -816,7 +839,7 @@ impl WindowHandler for State {
         }
         let draw = if let Some(presented) = self.presented.as_mut() {
             presented.configured = true;
-            presented.wanted && !presented.mapped
+            !presented.mapped
         } else {
             false
         };
@@ -1050,9 +1073,10 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         .insert_source(icon_channel, |event, _, state: &mut State| {
             if let Event::Msg(event) = event {
                 let redraw = state.icons.complete(event);
-                let visible = state.presented.as_ref().is_some_and(|presented| {
-                    presented.wanted && presented.mapped && presented.configured
-                });
+                let visible = state
+                    .presented
+                    .as_ref()
+                    .is_some_and(|presented| presented.mapped && presented.configured);
                 // The probe hides on its first frame callback, so a late icon
                 // must not replace that frame with a second buffer.
                 #[cfg(feature = "probe")]
@@ -1130,6 +1154,15 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
 }
 
 pub fn run(resident: bool, rows: usize) -> Result<(), String> {
+    // Arbitrate before connecting to Wayland, even when several launches race.
+    let owner = if resident {
+        None
+    } else {
+        let Some(owner) = claim_panel(&application_id())? else {
+            return Ok(());
+        };
+        Some(owner)
+    };
     let (mut state, mut event_loop) = setup(resident, rows)?;
     #[cfg(feature = "probe")]
     if resident {
@@ -1137,8 +1170,8 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
         let _ = io::stdout().flush();
     }
 
-    if !resident {
-        state.present()?;
+    if let Some(owner) = owner {
+        state.show_surface(owner)?;
     }
 
     while !state.exit {
@@ -1190,6 +1223,14 @@ mod tests {
         ui.app_id = "local.lilt.KeyTest".into();
         ui.resident = true;
         ui.present().unwrap();
+        let original = ui.presented.as_ref().unwrap().window.wl_surface().clone();
+        assert!(claim_panel(&ui.app_id).unwrap().is_none());
+        // Repeat before the compositor sends the initial configure.
+        ui.present().unwrap();
+        assert_eq!(
+            ui.presented.as_ref().unwrap().window.wl_surface(),
+            &original
+        );
         let mut wait = |ui: &mut State, ready: fn(&State) -> bool| {
             for _ in 0..200 {
                 if ready(ui) {
@@ -1219,8 +1260,23 @@ mod tests {
         assert_eq!(ui.hits.iter().flatten().count(), 2);
         key(&mut ui, Keysym::Up, None, false);
         assert_eq!(ui.selected, 1);
+        // A repeated shortcut must not reset selection or clear a query.
+        ui.modifiers.alt = true;
+        for _ in 0..20 {
+            ui.present().unwrap();
+            assert_eq!(
+                ui.presented.as_ref().unwrap().window.wl_surface(),
+                &original
+            );
+            assert_eq!(ui.selected, 1);
+        }
+        ui.modifiers.alt = false;
         key(&mut ui, Keysym::Down, None, true);
         assert_eq!(ui.selected, 0);
+        key(&mut ui, Keysym::e, Some("e"), false);
+        ui.present().unwrap();
+        assert_eq!(ui.query, "e");
+        key(&mut ui, Keysym::BackSpace, None, false);
         ui.modifiers.ctrl = true;
         key(&mut ui, Keysym::a, Some("a"), false);
         assert!(ui.query.is_empty());
@@ -1236,7 +1292,9 @@ mod tests {
         ui.modifiers.alt = true;
         key(&mut ui, Keysym::Escape, None, false);
         assert!(ui.presented.is_none() && !ui.modifiers.alt);
+        // A dismissal releases ownership immediately, without a debounce delay.
         ui.present().unwrap();
+        assert!(ui.presented.is_some());
         assert!(ui.query.is_empty());
         key(&mut ui, Keysym::Return, None, true);
         assert!(ui.pending_launch.is_none());
@@ -1251,6 +1309,15 @@ mod tests {
         key(&mut ui, Keysym::KP_Enter, None, false);
         wait(&mut ui, |s| s.pending_launch.is_none());
         assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+    }
+
+    #[test]
+    fn duplicate_panel_is_rejected_but_probes_are_independent() {
+        let id = format!("local.lilt.Test.p{}", std::process::id());
+        let owner = claim_panel(&id).unwrap().unwrap();
+        assert!(claim_panel(&id).unwrap().is_none());
+        assert!(claim_panel(&format!("{id}.Probe")).unwrap().is_some());
+        drop(owner);
     }
 
     #[test]
