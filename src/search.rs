@@ -1,6 +1,6 @@
 //! Normalize names once, then retain just the best visible rows.
 use crate::catalog::App;
-use gio::glib;
+use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_RESULTS: usize = 8;
 pub const MAX_QUERY: usize = 96;
@@ -10,6 +10,7 @@ struct Key {
     text: Box<[char]>,
     starts: Box<[usize]>,
     mask: u64,
+    short: u64,
 }
 
 pub struct Index {
@@ -35,6 +36,10 @@ impl Index {
 
     pub fn app(&self, index: usize) -> &App {
         &self.entries[index].1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn top(&self, input: &str, count: usize) -> Hits {
@@ -66,9 +71,19 @@ impl Index {
         }
 
         let query = &buffer[..len];
+        // Short searches cannot contain edits or non-contiguous subsequences.
+        // A collision in this filter merely sends another name to the scorer.
+        let required = match query {
+            [c] => bit(*c),
+            [a, b] => pair_bit(*a, *b),
+            _ => 0,
+        };
         let mut ranks = [Rank::WORST; MAX_RESULTS];
         for (i, (key, _)) in self.entries.iter().enumerate() {
-            let Some(rank) = key.rank(query, mask, ranks[limit - 1].0) else {
+            if required & !key.short != 0 {
+                continue;
+            }
+            let Some(rank) = key.rank(query, mask, ranks[limit - 1]) else {
                 continue;
             };
             if rank >= ranks[limit - 1] {
@@ -88,6 +103,10 @@ fn bit(c: char) -> u64 {
     1 << (c as u32 & 63)
 }
 
+fn pair_bit(a: char, b: char) -> u64 {
+    1 << (((a as u32 * 31) ^ b as u32) & 63)
+}
+
 /// Emit case-folded scalars and word starts. Keep symbols such as C++ and C#.
 /// The common ASCII path needs no normalization buffers.
 fn normalized(input: &str, mut emit: impl FnMut(char, bool)) {
@@ -95,8 +114,7 @@ fn normalized(input: &str, mut emit: impl FnMut(char, bool)) {
     let text = if input.is_ascii() {
         input
     } else {
-        let mode = glib::NormalizeMode::AllCompose;
-        folded = glib::normalize(glib::casefold(glib::normalize(input, mode)), mode);
+        folded = fold(input);
         folded.as_str()
     };
     let mut start = true;
@@ -113,6 +131,21 @@ fn normalized(input: &str, mut emit: impl FnMut(char, bool)) {
             start = false;
         }
     }
+}
+
+/// Compatibility-normalize, case-fold, then recompose. This replaces GLib's
+/// normalization/casefold dependency while keeping the matcher headless.
+fn fold(input: &str) -> String {
+    let normalized: String = input.nfkc().collect();
+    let mut folded = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        match c {
+            'ß' | 'ẞ' => folded.push_str("ss"),
+            'ς' => folded.push('σ'),
+            _ => folded.extend(c.to_lowercase()),
+        }
+    }
+    folded.nfkc().collect()
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -147,7 +180,17 @@ impl Key {
             text.push(c);
             mask |= bit(c);
         });
+        // Include all adjacent pairs (also across separators) and the
+        // first two initials. One-character matches must start a word.
+        let mut short = starts.iter().fold(0, |bits, &i| bits | bit(text[i]));
+        for pair in text.windows(2) {
+            short |= pair_bit(pair[0], pair[1]);
+        }
+        if let [first, second, ..] = starts.as_slice() {
+            short |= pair_bit(text[*first], text[*second]);
+        }
         Self {
+            short,
             text: text.into(),
             starts: starts.into(),
             mask,
@@ -161,30 +204,55 @@ impl Key {
         })
     }
 
-    fn rank(&self, query: &[char], mask: u64, cutoff: Kind) -> Option<Rank> {
+    fn rank(&self, query: &[char], mask: u64, worst: Rank) -> Option<Rank> {
+        let cutoff = worst.0;
         let n = self.text.len();
         let m = query.len();
-        // A filled list of literal matches cannot be improved by a typo.
+        // A typo costs at least one edit. Once the visible list is full,
+        // cap the work at the best cost that can still enter it. Ties lose
+        // to earlier names because the index is already in stable order.
         let budget = match m {
-            _ if cutoff < Kind::Typo => 0,
+            _ if Rank(Kind::Typo, 1, 0, n) >= worst => 0,
             4..=7 => 1,
+            8..=EDIT_LEN if cutoff == Kind::Typo => worst.1.min(2),
             8..=EDIT_LEN => 2,
             _ => 0,
         };
         // A collision can only admit extra work, never reject a real match.
-        let missing = (mask & !self.mask).count_ones() as usize;
-        if missing > budget || m > n + budget {
+        let missing = mask & !self.mask;
+        if m > n + budget
+            || (missing != 0 && (budget == 0 || missing.count_ones() as usize > budget))
+        {
             return None;
         }
         if missing == 0 {
             if self.text.as_ref() == query {
                 return Some(Rank(Kind::Exact, 0, 0, n));
             }
-            if let Some((start, _)) = self.words().find(|(_, word)| *word == query) {
-                return Some(Rank(Kind::Word, 0, start, n));
+            if cutoff == Kind::Exact {
+                return None;
+            }
+            let mut word_prefix = None;
+            for (start, word) in self.words() {
+                if word.len() == m {
+                    if word == query {
+                        return Some(Rank(Kind::Word, 0, start, n));
+                    }
+                } else if cutoff >= Kind::WordPrefix
+                    && word_prefix.is_none()
+                    && word.starts_with(query)
+                {
+                    word_prefix = Some(start);
+                }
+            }
+            if cutoff == Kind::Word {
+                return None;
             }
             if self.text.starts_with(query) {
                 return Some(Rank(Kind::Prefix, 0, 0, n));
+            }
+            if cutoff == Kind::Prefix {
+                return None;
             }
             if m >= 2
                 && m <= self.starts.len()
@@ -196,7 +264,7 @@ impl Key {
             {
                 return Some(Rank(Kind::Initials, self.starts.len() - m, 0, n));
             }
-            if let Some((start, _)) = self.words().find(|(_, word)| word.starts_with(query)) {
+            if let Some(start) = word_prefix {
                 return Some(Rank(Kind::WordPrefix, 0, start, n));
             }
             if m >= 2
@@ -248,6 +316,35 @@ fn distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > limit {
         return None;
     }
+    // At the first differing scalar a single edit must delete, insert,
+    // substitute, or transpose the next pair. Compare the remaining suffix
+    // directly. Only ambiguous two-edit candidates need the distance matrix.
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (left, right) = (&a[prefix..], &b[prefix..]);
+    if left.is_empty() || right.is_empty() {
+        return Some(left.len() + right.len());
+    }
+    let single = match left.len().cmp(&right.len()) {
+        std::cmp::Ordering::Less => left == &right[1..],
+        std::cmp::Ordering::Greater => &left[1..] == right,
+        std::cmp::Ordering::Equal => {
+            left[1..] == right[1..]
+                || (left.len() > 1
+                    && left[0] == right[1]
+                    && left[1] == right[0]
+                    && left[2..] == right[2..])
+        }
+    };
+    if single {
+        return Some(1);
+    }
+    if limit == 1 {
+        return None;
+    }
+    banded_distance(a, b, limit)
+}
+
+fn banded_distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
     const FAR: u8 = 99;
     let mut rows = [[FAR; EDIT_LEN + 3]; 4];
     for (j, cell) in rows[0][..=limit].iter_mut().enumerate() {
@@ -291,6 +388,95 @@ fn distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruned_results_match_full_ranking() {
+        let names = [
+            "Terminal",
+            "Text Editor",
+            "Code Editor",
+            "Settings",
+            "Settings Panel",
+            "System Settings",
+            "Testing",
+            "Settinfs",
+            "Settings Tool",
+            "Settnigs",
+            "Café",
+            "System Storage",
+        ];
+        let index = Index::new(
+            (0..300)
+                .map(|i| App {
+                    id: format!("{i}.desktop").into(),
+                    icon: None,
+                    name: format!("{} {}", names[i % names.len()], i / names.len()).into(),
+                })
+                .collect(),
+        );
+        for input in [
+            "t",
+            "te",
+            "s",
+            "term",
+            "trem",
+            "ed",
+            "se",
+            "setings",
+            "settnigs",
+            "settingx",
+            "settings",
+            "settingspanel",
+            "ss",
+            "teed",
+            "café",
+            "absent",
+        ] {
+            let key = Key::new(input);
+            let mut all: Vec<_> = index
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (k, _))| {
+                    k.rank(&key.text, key.mask, Rank::WORST)
+                        .map(|rank| (rank, i))
+                })
+                .collect();
+            all.sort_unstable();
+            for limit in 1..=MAX_RESULTS {
+                let expected: Hits =
+                    std::array::from_fn(|i| all.get(i).filter(|_| i < limit).map(|(_, idx)| *idx));
+                assert_eq!(
+                    index.top(input, limit),
+                    expected,
+                    "input {input}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_edits_match_banded_distance() {
+        let words: Vec<Vec<char>> = (1..256u16)
+            .map(|value| {
+                (0..value.ilog2())
+                    .map(|i| if value & (1 << i) == 0 { 'a' } else { 'β' })
+                    .collect()
+            })
+            .collect();
+        for a in &words {
+            for b in &words {
+                for limit in [1, 2] {
+                    let expected = if a.len().abs_diff(b.len()) > limit {
+                        None
+                    } else {
+                        banded_distance(a, b, limit)
+                    };
+                    assert_eq!(distance(a, b, limit), expected, "{a:?} -> {b:?}, {limit}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bounded_distance_including_overlapping_edits() {

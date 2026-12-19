@@ -7,14 +7,15 @@ publish = false
 
 [features]
 default = ["ui"]
-ui = ["dep:gtk", "dep:gio-unix"]
+ui = ["dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
-gio = { version = "0.22", default-features = false, features = ["v2_66"] }
-gio-unix = { version = "0.22", default-features = false, optional = true }
-gtk = { package = "gtk4", version = "0.11", default-features = false, optional = true }
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["png-format", "simd", "std"], optional = true }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
+unicode-normalization = "0.1"
 
 [[bin]]
 name = "lilt"
@@ -31,11 +32,23 @@ incremental = true
 codegen-units = 16
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+panic = "abort"
 codegen-units = 1
 strip = "symbols"
 incremental = false
+
+# Use a smaller code size for dependencies, retaining loop vectorization in Lilt.
+[profile.release.package."*"]
+opt-level = "z"
+
+# Drawing and font outlines are on the first-frame path.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.ttf-parser]
+opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"

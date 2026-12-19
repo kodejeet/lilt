@@ -1,6 +1,6 @@
 //! Lightweight command dispatch. If a resident Lilt is already running, ask
-//! it to present over the session bus without loading GTK. Otherwise replace
-//! this process with the full UI binary.
+//! it to present over the session bus without loading the UI toolkit. Otherwise
+//! replace this process with the full UI binary.
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -45,14 +45,6 @@ fn exec_ui(args: &[std::ffi::OsString]) -> ! {
     };
     let mut command = Command::new(&binary);
     command.args(args);
-    // One-shot launches are dominated by startup, where the Cairo renderer is
-    // faster and lighter. A resident stays on GTK's default renderer so each
-    // activation paints quickly. Honor an explicit renderer override.
-    if args.is_empty() && env::var_os("GSK_RENDERER").is_none() {
-        command
-            .env("GSK_RENDERER", "cairo")
-            .env("LILT_INTERNAL_CAIRO", "1");
-    }
     let error = command.exec();
     eprintln!("Lilt: could not run {}: {error}", binary.display());
     std::process::exit(1);
@@ -455,16 +447,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activation_token_reaches_the_resident() {
+    fn activation_platform_data_is_aligned() {
         for token in [None, Some(""), Some("test-only"), Some("app-Σ")] {
             let raw = activation_message(APP_ID, token);
-            let message =
-                gio::DBusMessage::from_blob(&raw, gio::DBusCapabilityFlags::empty()).unwrap();
-            let dict = gio::glib::VariantDict::new(Some(&message.body().unwrap().child_value(0)));
-            assert_eq!(
-                dict.lookup::<String>("activation-token").unwrap(),
-                token.filter(|s| !s.is_empty()).map(str::to_owned)
-            );
+            let offset = (16 + read_u32(&raw, 12).unwrap() as usize).next_multiple_of(8);
+            let body = &raw[offset..];
+            assert_eq!(read_u32(&raw, 4).unwrap() as usize, body.len());
+            assert_eq!(read_u32(body, 0).unwrap() as usize, body.len() - 8);
+            if let Some(value) = token.filter(|s| !s.is_empty()) {
+                assert_eq!(&body[12..29], b"activation-token\0");
+                assert_eq!(&body[29..32], b"\x01s\0");
+                assert_eq!(read_u32(body, 32).unwrap() as usize, value.len());
+                assert_eq!(&body[36..body.len() - 1], value.as_bytes());
+            } else {
+                assert_eq!(body, [0; 8]);
+            }
         }
     }
 

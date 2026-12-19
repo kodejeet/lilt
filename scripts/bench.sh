@@ -18,7 +18,7 @@ case ${1:-} in
         exec target/release/examples/search
         ;;
     activation)
-        # Reuse the release dependencies but keep the instrumented binary separate.
+        # Reuse the release intermediates while keeping instrumented binaries separate.
         CARGO_BUILD_BUILD_DIR="$PWD/target" cargo +stable build --locked --release \
             --features probe --target-dir target/probe \
             --bins --example activation

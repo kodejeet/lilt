@@ -1,41 +1,62 @@
 # Lilt
 
-A keyboard-driven application launcher for GNOME on Wayland. Type an application name or abbreviation, choose a result with **↑** or **↓**, and press **Enter**. **Esc** dismisses the popup. Losing focus also dismisses it. No query history is written.
+A keyboard-driven application launcher for GNOME on Wayland, written in Rust.
 
-**Verified in this working tree.** Dependencies are locked in `Cargo.lock` and fetched locally. On the development host (Ubuntu 26.04, GNOME 50.1 Wayland, stable Rust 1.95.0), the locked headless and UI tests, Clippy, formatting check, probe build, desktop-entry validation, X11-only rejection and the ignored Wayland UI test all passed. The installer, desktop entry and optional resident unit were installed and enabled for the current user, with **Alt+Space** added as a new GNOME custom shortcut without changing existing shortcuts. The live Wayland shortcut was exercised for warm and cold activation, filtering, arrow navigation, launch, dismissal, focus-loss dismissal and reactivation reset. `blur-my-shell@aunetx` remained enabled and active with unchanged settings. Current results and unmet targets are in [Measurement protocol and results](docs/benchmarks.md); raw samples are kept locally under `measurements/`.
+![Lilt showing the search field and seven applications with Additional Drivers selected](./docs/screenshot.png)
+
+Type an app name or abbreviation, use **↑** and **↓** to move through results, and press **Enter** to launch. **Esc** or switching focus closes the panel. Lilt keeps no query history.
+
+## How it works
+
+- **On demand** runs only while the panel is open. The optional resident keeps the search index and bounded caches in memory, then releases the Wayland surface and pixel buffer on dismissal.
+- **Search** gives exact matches priority and handles word prefixes, initials, Unicode and small spelling mistakes. Choose six, seven or eight visible results.
+- **Native Wayland** uses software rendering and supports fractional scaling. GNOME controls placement and focus. No Shell extension is required.
+
+In the [Wayland benchmarks](docs/benchmarks.md), the resident used about 3.15 MiB of proportional memory while hidden and 3.66 MiB while visible. It recorded zero idle CPU ticks over 12 seconds. Both release executables together are about 1.77 MB. The measurements include startup trade-offs and the earlier GTK comparison.
+
+## Quick start
+
+With stable Rust and the [build prerequisites](#build-and-test) installed, run these commands from the repository root.
+
+```sh
+./scripts/release.sh
+./target/release/lilt
+```
+
+For a global hotkey, follow [per-user installation and Alt+Space](#per-user-installation-and-altspace). See [planned features](todos.md) for deferred work.
 
 ## Build and test
 
-Cargo schedules one build job at a time. Development builds are incremental with debug symbols disabled. For quick iterations on discovery and matching, `./scripts/dev.sh stable --no-default-features --lib` skips the GTK bindings. See the [optional Cranelift and mold settings](docs/engineering.md#build-profiles-and-trade-offs).
+Cargo schedules one build job at a time. Development builds are incremental with debug symbols disabled. See [build profiles and trade-offs](docs/engineering.md#build-profiles-and-trade-offs).
 
-The target is Ubuntu 26.04 on x86-64 with GNOME 50.1. The inspected machine has GTK 4.22.4 and GLib 2.88 development files; libadwaita is not used. Other Linux systems need compatible development headers, pkg-config, a C linker driver, a current stable Rust toolchain and a Wayland session with a user bus. The commands assume rustup and Cargo's normal `target/` directory.
+The target is Ubuntu 26.04 on x86-64 with GNOME 50.1 Wayland and stable Rust. The x86-64 GNU/Linux release uses packed relative relocations and needs a compatible linker and loader (glibc 2.36 or newer). Other Linux systems need a C toolchain and linker, `libxkbcommon` development files, a Wayland session and a user bus. GTK, GLib, GIO and Cairo development headers are **not** build dependencies of Lilt. The launcher calls `/usr/bin/gio launch` only when you choose an application, and calls `rsvg-convert` on demand for SVG icons. The commands assume rustup and Cargo's normal `target/` directory.
 
-Only if prerequisites are missing, these Ubuntu packages cover the native build dependencies and the measurement and desktop validation tools.
+Only if prerequisites are missing, these Ubuntu packages cover the build, optional SVG conversion and validation tools.
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libglib2.0-dev desktop-file-utils time
+sudo apt install build-essential pkg-config libxkbcommon-dev librsvg2-bin libglib2.0-bin desktop-file-utils time
 ```
 
 Run from the repository root. Resolve dependencies once and keep the generated lockfile under version control after review. The initial fetch needs access to the Rust package registry.
 
 ```sh
 cd "$HOME/projects/extension/gnome/launcher"
-cargo +stable generate-lockfile
 cargo +stable fetch --locked
 cargo +stable test --locked --no-default-features
 ./scripts/dev.sh stable
 cargo +stable test --locked --all-targets
+cargo +stable clippy --locked --all-targets -- -D warnings
+cargo +stable clippy --locked --all-targets --features probe -- -D warnings
 cargo +stable check --locked --all-targets --features probe
-cargo +stable clippy --locked --all-targets
 cargo +stable fmt --all -- --check
 ./scripts/release.sh
 desktop-file-validate packaging/local.lilt.Launcher.desktop
 ./scripts/test-wayland.sh
 ```
 
-The first test command omits GTK and the launch path. It covers ranking, Unicode, edit limits and actual GIO discovery in a separate process with private XDG directories. The full suite also builds the UI and checks configuration parsing. `scripts/test-wayland.sh` compiles first, then runs the ignored UI test in a real Wayland session with a private desktop fixture whose `Exec` is `/usr/bin/true`; it checks entry focus, wrapping selection, empty results, dismissal, reset on reactivation and GIO launch completion. The [verification checklist](docs/engineering.md#first-run-checklist) covers the remaining manual and installation checks.
+The first test command omits the Wayland UI and launch dependencies. It covers ranking, Unicode normalization, edit limits, XDG precedence, visibility filters and resident catalog refresh in a separate process with private XDG directories. The full suite also builds the UI and covers configuration parsing, panel geometry, inherited icon themes and SVG rasterization to stdout. `scripts/test-wayland.sh` builds the instrumented probe binaries, runs a hidden resident through two warm presentations (checking the frame callback and that shared-memory buffers are unmapped while hidden), then checks one-shot presentation, duplicate bus ownership and the keyboard handler against private desktop entries and helper stubs in the live Wayland session. The [verification checklist](docs/engineering.md#first-run-checklist) covers the remaining manual checks.
 
-The release builds two small binaries. Run `./target/release/lilt` directly in a GNOME Wayland session to try it before installing; `lilt` is the lightweight dispatcher and `lilt-ui` is the GTK4 UI it starts.
+The release builds two small binaries. Run `./target/release/lilt` directly in a GNOME Wayland session to try it before installing; `lilt` is the lightweight dispatcher and `lilt-ui` is the pure-Rust software-rendered Wayland UI it starts when no resident is running.
 
 ## Per-user installation and Alt+Space
 
@@ -50,13 +71,13 @@ The installer copies an existing release to `~/.local/bin/lilt` and `~/.local/bi
 3. Under **Custom Shortcuts**, add **Lilt**. Use the absolute command printed by the installer. On this host it is `/home/kode/.local/bin/lilt`. Quote the full path if it contains spaces.
 4. Assign **Alt+Space**. Keep the command the same in both modes.
 
-See [GNOME’s shortcut instructions](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html). Lilt has no global keyboard listener. GNOME decides the final window placement and whether to give it focus. The entry requests focus immediately. The [Wayland design notes](docs/engineering.md#window-management) explain why exact centering and focus cannot be promised.
+See [GNOME's shortcut instructions](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html). Lilt has no global keyboard listener. GNOME decides the final window placement and whether to give it focus. Each presentation creates a fresh xdg toplevel so Mutter treats it as a new window; the [Wayland design notes](docs/engineering.md#window-management) explain why exact centering and guaranteed activation cannot be promised.
 
 ## Optional resident mode
 
-The default command exits on dismissal or after a successful launch request finishes. For an occasional warm session, run `~/.local/bin/lilt --resident` in a terminal and leave it open. Start with no existing Lilt instance. The resident starts hidden and accepts normal `lilt` invocations on the session bus. Stop a foreground resident with Ctrl+C.
+Without a resident, each `lilt` invocation exits when the UI is dismissed or after launching an application. For a warm session, either run `~/.local/bin/lilt --resident` in a terminal and leave it open, or install the optional unit. Start with no existing Lilt UI instance. The resident starts hidden and accepts normal `lilt` invocations on the session bus. Stop a foreground resident with Ctrl+C.
 
-To opt in at login instead, install the optional unit and enable it explicitly.
+To opt in at login, install the optional unit and enable it explicitly.
 
 ```sh
 ./install.sh --with-service
@@ -65,9 +86,9 @@ systemctl --user enable --now lilt.service
 systemctl --user status lilt.service
 ```
 
-The installed unit runs `~/.local/bin/lilt-ui --resident`. The graphical user manager needs the session's Wayland display, desktop, and XDG data directories. If Flatpaks appear on demand but disappear in resident mode, compare `systemctl --user show-environment | grep -E '^(WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_DATA_DIRS)='` with the login session. Log out and back in after changing Flatpak integration. No custom D-Bus activation service is installed.
+The installed unit runs `~/.local/bin/lilt-ui --resident`. The graphical user manager needs the session's Wayland display, desktop, and XDG data directories. If Flatpaks appear on demand but disappear in resident mode, compare `systemctl --user show-environment | grep -E '^(WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_DATA_DIRS)='` with the login session. Log out and back in after changing Flatpak integration. No separate custom D-Bus activation service is installed; the resident itself owns `local.lilt.Launcher` and implements `org.freedesktop.Application.Activate` with a small raw D-Bus thread.
 
-The dispatcher keeps the warm path tiny: it authenticates to the session bus, sends the `org.freedesktop.Application.Activate` call directly without loading GIO or GTK, and exits when the resident accepts it. If no resident is listening, it `exec`s the sibling `lilt-ui` one-shot with GTK's Cairo renderer unless `GSK_RENDERER` is already set; resident mode stays on GTK's default renderer so each presentation paints quickly.
+The dispatcher keeps the warm path small: it authenticates to the session bus and sends the `org.freedesktop.Application.Activate` call directly without loading GIO, GTK or the UI, then exits when the resident accepts it. If no resident is listening, it `exec`s the sibling `lilt-ui` as a one-shot process. The resident does not read application desktop files until its first presentation; hiding destroys its Wayland surface, viewport and shared-memory buffer while keeping the sorted application index, font and bounded icon caches.
 
 To return to on-demand use, run `systemctl --user disable --now lilt.service`. To remove Lilt, stop any resident first and then run the following.
 
@@ -80,10 +101,11 @@ Remove the custom shortcut in GNOME Settings and restore the window menu binding
 
 ## Architecture
 
-- [Dispatcher](src/bin/lilt.rs) is the tiny `lilt` command. It speaks the session-bus authentication and `org.freedesktop.Application.Activate` protocol directly, links only the C runtime, and falls back to `exec`ing `lilt-ui` when no resident owns the application name.
-- [Catalog](src/catalog.rs) uses GIO’s visibility rules, localized names, XDG overrides and desktop IDs. APT and exported Flatpak apps use the same path. GIO handles launching through a GDK launch context without a shell command assembled by Lilt.
-- [Search](src/search.rs) normalizes each name during indexing. Exact, word, prefix, acronym, substring, bounded spelling corrections and compact subsequences compete for a fixed set of up to eight slots. Equal scores follow normalized name and desktop ID.
-- [UI](src/ui.rs) uses a single pure GTK4 window with the system Adwaita theme, without a libadwaita dependency. A GIO change monitor schedules fresh snapshots on the shared I/O pool. The main loop owns all widgets. Only visible rows need icons. The enabled blur-my-shell extension is left untouched.
-- [Build choices, native alternatives, limitations and Debian packaging](docs/engineering.md) describe the trade-offs. [Measurement commands and definitions](docs/benchmarks.md) cover startup, search, memory, idle CPU, disk use and build costs.
+- [Dispatcher](src/bin/lilt.rs) is the tiny `lilt` command. It speaks the session-bus authentication and `org.freedesktop.Application.Activate` protocol directly, links only the C runtime and Rust support libraries, and falls back to `exec`ing `lilt-ui` when no resident owns the application name.
+- [Catalog](src/catalog.rs) discovers XDG desktop entries with pure standard-library code, matching the visibility and precedence rules users expect from GIO: user overrides, hidden tombstones, `NoDisplay`, `OnlyShowIn`/`NotShowIn`, `TryExec`, localized names and Flatpak exports already in `XDG_DATA_DIRS`. A resident checks directory mtimes and per-entry metadata on each presentation and refreshes the catalog when it detects changes. A worker revalidates the selection, runs `gio launch` and checks its exit status. Query text never reaches a shell.
+- [Search](src/search.rs) normalizes names during indexing with compatibility composition and case folding. Exact, word, prefix, acronym, substring, bounded spelling corrections and compact subsequences compete for a fixed set of up to eight slots. Equal scores follow normalized name length and desktop ID.
+- [UI](src/ui.rs) is a pure-Rust Wayland client built on `smithay-client-toolkit`, using `tiny-skia` for software rendering and `ttf-parser` to rasterize glyph outlines lazily on demand into cached alpha bitmaps. It has no GTK, GDK, GSK, Cairo, Pango or GLib dependency. It draws a dark Adwaita-like panel with fractional-scale/viewport support, direct shared-memory pixel fills, a validated system font, a bounded glyph cache and a bounded icon cache. SVG icons are rasterized asynchronously through the system `rsvg-convert` only when first needed.
+- [Service](src/ui/service.rs) owns the D-Bus name and forwards activation commands to the Wayland event loop through a channel, without a GLib main loop. [Draw](src/ui/draw.rs) and [icons](src/ui/icons.rs) contain the software renderer and icon resolver.
+- [Build choices, native alternatives, limitations and packaging notes](docs/engineering.md) describe the trade-offs. [Measurement commands and definitions](docs/benchmarks.md) cover startup, search, memory, idle CPU, disk use and build costs.
 
-The runtime contains no remote search, telemetry, database, shell extension or persistent service by default. Applications that you choose to launch have their own behavior.
+The runtime contains no remote search, telemetry, database, shell extension or persistent service unless you enable the optional user unit. Applications that you choose to launch have their own behavior.
