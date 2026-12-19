@@ -10,6 +10,7 @@ struct Key {
     text: Box<[char]>,
     starts: Box<[usize]>,
     mask: u64,
+    short: u64,
 }
 
 pub struct Index {
@@ -70,9 +71,19 @@ impl Index {
         }
 
         let query = &buffer[..len];
+        // Short searches cannot contain edits or non-contiguous subsequences.
+        // A collision in this filter merely sends another name to the scorer.
+        let required = match query {
+            [c] => bit(*c),
+            [a, b] => pair_bit(*a, *b),
+            _ => 0,
+        };
         let mut ranks = [Rank::WORST; MAX_RESULTS];
         for (i, (key, _)) in self.entries.iter().enumerate() {
-            let Some(rank) = key.rank(query, mask, ranks[limit - 1].0) else {
+            if required & !key.short != 0 {
+                continue;
+            }
+            let Some(rank) = key.rank(query, mask, ranks[limit - 1]) else {
                 continue;
             };
             if rank >= ranks[limit - 1] {
@@ -90,6 +101,10 @@ impl Index {
 
 fn bit(c: char) -> u64 {
     1 << (c as u32 & 63)
+}
+
+fn pair_bit(a: char, b: char) -> u64 {
+    1 << (((a as u32 * 31) ^ b as u32) & 63)
 }
 
 /// Emit case-folded scalars and word starts. Keep symbols such as C++ and C#.
@@ -165,7 +180,17 @@ impl Key {
             text.push(c);
             mask |= bit(c);
         });
+        // Include all adjacent pairs (also across separators) and the
+        // first two initials. One-character matches must start a word.
+        let mut short = starts.iter().fold(0, |bits, &i| bits | bit(text[i]));
+        for pair in text.windows(2) {
+            short |= pair_bit(pair[0], pair[1]);
+        }
+        if let [first, second, ..] = starts.as_slice() {
+            short |= pair_bit(text[*first], text[*second]);
+        }
         Self {
+            short,
             text: text.into(),
             starts: starts.into(),
             mask,
@@ -179,13 +204,17 @@ impl Key {
         })
     }
 
-    fn rank(&self, query: &[char], mask: u64, cutoff: Kind) -> Option<Rank> {
+    fn rank(&self, query: &[char], mask: u64, worst: Rank) -> Option<Rank> {
+        let cutoff = worst.0;
         let n = self.text.len();
         let m = query.len();
-        // A filled list of literal matches cannot be improved by a typo.
+        // A typo costs at least one edit. Once the visible list is full,
+        // cap the work at the best cost that can still enter it. Ties lose
+        // to earlier names because the index is already in stable order.
         let budget = match m {
-            _ if cutoff < Kind::Typo => 0,
+            _ if Rank(Kind::Typo, 1, 0, n) >= worst => 0,
             4..=7 => 1,
+            8..=EDIT_LEN if cutoff == Kind::Typo => worst.1.min(2),
             8..=EDIT_LEN => 2,
             _ => 0,
         };
@@ -203,8 +232,18 @@ impl Key {
             if cutoff == Kind::Exact {
                 return None;
             }
-            if let Some((start, _)) = self.words().find(|(_, word)| *word == query) {
-                return Some(Rank(Kind::Word, 0, start, n));
+            let mut word_prefix = None;
+            for (start, word) in self.words() {
+                if word.len() == m {
+                    if word == query {
+                        return Some(Rank(Kind::Word, 0, start, n));
+                    }
+                } else if cutoff >= Kind::WordPrefix
+                    && word_prefix.is_none()
+                    && word.starts_with(query)
+                {
+                    word_prefix = Some(start);
+                }
             }
             if cutoff == Kind::Word {
                 return None;
@@ -225,7 +264,7 @@ impl Key {
             {
                 return Some(Rank(Kind::Initials, self.starts.len() - m, 0, n));
             }
-            if let Some((start, _)) = self.words().find(|(_, word)| word.starts_with(query)) {
+            if let Some(start) = word_prefix {
                 return Some(Rank(Kind::WordPrefix, 0, start, n));
             }
             if m >= 2
@@ -349,6 +388,72 @@ fn banded_distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruned_results_match_full_ranking() {
+        let names = [
+            "Terminal",
+            "Text Editor",
+            "Code Editor",
+            "Settings",
+            "Settings Panel",
+            "System Settings",
+            "Testing",
+            "Settinfs",
+            "Settings Tool",
+            "Settnigs",
+            "Café",
+            "System Storage",
+        ];
+        let index = Index::new(
+            (0..300)
+                .map(|i| App {
+                    id: format!("{i}.desktop").into(),
+                    icon: None,
+                    name: format!("{} {}", names[i % names.len()], i / names.len()).into(),
+                })
+                .collect(),
+        );
+        for input in [
+            "t",
+            "te",
+            "s",
+            "term",
+            "trem",
+            "ed",
+            "se",
+            "setings",
+            "settnigs",
+            "settingx",
+            "settings",
+            "settingspanel",
+            "ss",
+            "teed",
+            "café",
+            "absent",
+        ] {
+            let key = Key::new(input);
+            let mut all: Vec<_> = index
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (k, _))| {
+                    k.rank(&key.text, key.mask, Rank::WORST)
+                        .map(|rank| (rank, i))
+                })
+                .collect();
+            all.sort_unstable();
+            for limit in 1..=MAX_RESULTS {
+                let expected: Hits =
+                    std::array::from_fn(|i| all.get(i).filter(|_| i < limit).map(|(_, idx)| *idx));
+                assert_eq!(
+                    index.top(input, limit),
+                    expected,
+                    "input {input}, limit {limit}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn fast_edits_match_banded_distance() {
