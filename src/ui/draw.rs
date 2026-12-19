@@ -501,7 +501,7 @@ impl Renderer {
             );
         }
         let row_px = 14.0 * s;
-        let icon_size = (22.0 * s).round().max(1.0) as u32;
+        let icon_size = (28.0 * s).round().max(1.0) as u32;
         let icon_x = (38.0 * s).round() as i32;
         let label_x = 72.0 * s;
         let label_width = pixel_width as f32 - label_x - 44.0 * s;
@@ -509,7 +509,7 @@ impl Renderer {
             let app = frame.index.app(*app_index);
             let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
             let center_y = y + ROW as f32 * 0.5 * s;
-            let icon_y = (y + (ROW as f32 - 22.0) * 0.5 * s).round() as i32;
+            let icon_y = (y + (ROW as f32 - 28.0) * 0.5 * s).round() as i32;
             #[cfg(feature = "probe")]
             let icon_start = std::time::Instant::now();
             if let Some(icon) = icons.get(app.icon.as_deref(), icon_size) {
