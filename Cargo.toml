@@ -32,11 +32,23 @@ incremental = true
 codegen-units = 16
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+panic = "abort"
 codegen-units = 1
 strip = "symbols"
 incremental = false
+
+# Use a smaller code size for dependencies, retaining loop vectorization in Lilt.
+[profile.release.package."*"]
+opt-level = "z"
+
+# Drawing and font outlines are on the first-frame path.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.ttf-parser]
+opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"
