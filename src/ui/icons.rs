@@ -150,7 +150,7 @@ impl Cache {
 }
 
 const SIZES: &[&str] = &[
-    "48x48", "64x64", "32x32@2x", "48x48@2x", "128x128", "96x96", "256x256", "32x32", "24x24@2x",
+    "32x32@2x", "64x64", "48x48", "48x48@2x", "96x96", "128x128", "256x256", "32x32", "24x24@2x",
     "22x22@2x", "scalable",
 ];
 const CONTEXTS: &[&str] = &[
@@ -330,6 +330,8 @@ fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
 }
 
 fn resize(source: Pixmap, size: u32) -> Icon {
+    // Downscaling integrates over each output pixel's source footprint in
+    // premultiplied RGBA, avoiding the aliasing of point-sampled bilinear.
     let width = source.width().max(1);
     let height = source.height().max(1);
     if width == size && height == size {
@@ -339,46 +341,83 @@ fn resize(source: Pixmap, size: u32) -> Icon {
             pixels: source.take(),
         };
     }
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
     let data = source.data();
-    for y in 0..size {
-        let sy =
-            ((y as f32 + 0.5) * height as f32 / size as f32 - 0.5).clamp(0.0, (height - 1) as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(height - 1);
-        let fy = sy - y0 as f32;
-        for x in 0..size {
-            let sx = ((x as f32 + 0.5) * width as f32 / size as f32 - 0.5)
-                .clamp(0.0, (width - 1) as f32);
-            let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(width - 1);
-            let fx = sx - x0 as f32;
-            let at = |px: u32, py: u32| {
-                let index = ((py * width + px) * 4) as usize;
-                [
-                    data[index] as f32,
-                    data[index + 1] as f32,
-                    data[index + 2] as f32,
-                    data[index + 3] as f32,
-                ]
-            };
-            let a = at(x0, y0);
-            let b = at(x1, y0);
-            let c = at(x0, y1);
-            let d = at(x1, y1);
-            let out = (y * size + x) * 4;
-            for channel in 0..4 {
-                let top = a[channel] + (b[channel] - a[channel]) * fx;
-                let bottom = c[channel] + (d[channel] - c[channel]) * fx;
-                pixels[out as usize + channel] =
-                    (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8;
-            }
+    let src_row = width as usize * 4;
+    let dst_row = size as usize * 4;
+    let mut horizontal = vec![0u8; height as usize * dst_row];
+    for y in 0..height as usize {
+        resize_line(
+            &data[y * src_row..][..src_row],
+            width,
+            size,
+            &mut horizontal[y * dst_row..][..dst_row],
+        );
+    }
+    let mut pixels = vec![0u8; size as usize * dst_row];
+    let mut column = vec![0u8; height as usize * 4];
+    let mut filtered = vec![0u8; size as usize * 4];
+    for x in 0..size as usize {
+        for y in 0..height as usize {
+            let at = y * dst_row + x * 4;
+            column[y * 4..][..4].copy_from_slice(&horizontal[at..][..4]);
+        }
+        resize_line(&column, height, size, &mut filtered);
+        for y in 0..size as usize {
+            let at = y * dst_row + x * 4;
+            pixels[at..][..4].copy_from_slice(&filtered[y * 4..][..4]);
         }
     }
     Icon {
         width: size,
         height: size,
         pixels,
+    }
+}
+
+fn resize_line(source: &[u8], src_len: u32, dst_len: u32, output: &mut [u8]) {
+    if src_len == dst_len {
+        output.copy_from_slice(source);
+        return;
+    }
+    if src_len > dst_len {
+        let step = src_len as f32 / dst_len as f32;
+        let normalize = 1.0 / step;
+        for (x, pixel) in output.chunks_exact_mut(4).enumerate() {
+            let start = x as f32 * step;
+            let end = start + step;
+            let first = start.floor() as usize;
+            let last = (end.ceil() as usize).min(src_len as usize);
+            let mut sum = [0.0f32; 4];
+            for sx in first..last {
+                let overlap = end.min((sx + 1) as f32) - start.max(sx as f32);
+                if overlap <= 0.0 {
+                    continue;
+                }
+                let sample = &source[sx * 4..][..4];
+                for (total, value) in sum.iter_mut().zip(sample) {
+                    *total += *value as f32 * overlap;
+                }
+            }
+            for (value, total) in pixel.iter_mut().zip(sum) {
+                *value = (total * normalize).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    } else {
+        let last = (src_len - 1) as f32;
+        for (x, pixel) in output.chunks_exact_mut(4).enumerate() {
+            let sx = ((x as f32 + 0.5) * src_len as f32 / dst_len as f32 - 0.5).clamp(0.0, last);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_len as usize - 1);
+            let fx = sx - x0 as f32;
+            let left = &source[x0 * 4..][..4];
+            let right = &source[x1 * 4..][..4];
+            for (channel, value) in pixel.iter_mut().enumerate() {
+                let a = left[channel] as f32;
+                *value = (a + (right[channel] as f32 - a) * fx)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
     }
 }
 
@@ -408,6 +447,41 @@ mod tests {
         assert_eq!((icon.width, icon.height), (32, 32));
         assert_eq!(icon.pixels.len(), 32 * 32 * 4);
         assert!(icon.pixels[0] > 200 && icon.pixels[1] < 40 && icon.pixels[3] == 255);
+    }
+
+    #[test]
+    fn resize_averages_downscaled_footprints_and_upscales_at_edges() {
+        let mut row = Vec::new();
+        for shade in [0u8, 255, 0] {
+            row.extend_from_slice(&[shade, shade, shade, 255]);
+        }
+        let mut reduced = vec![0u8; 8];
+        resize_line(&row, 3, 2, &mut reduced);
+        assert_eq!(reduced, [85, 85, 85, 255, 85, 85, 85, 255]);
+
+        let image = Pixmap::from_vec(
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+            tiny_skia::IntSize::from_wh(2, 2).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resize(image, 1).pixels, [128, 128, 128, 255]);
+
+        let image = Pixmap::from_vec(
+            vec![255, 0, 0, 255, 0, 0, 255, 255],
+            tiny_skia::IntSize::from_wh(2, 1).unwrap(),
+        )
+        .unwrap();
+        let scaled = resize(image, 3);
+        assert_eq!((scaled.width, scaled.height), (3, 3));
+        let pixel = |x: usize, y: usize| {
+            let at = (y * 3 + x) * 4;
+            scaled.pixels[at..at + 4].to_vec()
+        };
+        assert_eq!(pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(2, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel(1, 1), [128, 0, 128, 255]);
     }
 
     #[test]

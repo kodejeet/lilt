@@ -1,4 +1,4 @@
-//! Software-rendered Adwaita-dark launcher panel. Everything is drawn into a
+//! Software-rendered midnight launcher panel. Everything is drawn into a
 //! small shared-memory pixmap with tiny-skia and a single cached UI font.
 use super::icons;
 use lilt::search::Index;
@@ -9,23 +9,25 @@ use tiny_skia::{
 };
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-pub const WIDTH: u32 = 500;
-pub const HEADER: u32 = 55;
-pub const ROW: u32 = 39;
+pub const WIDTH: u32 = 460;
+pub const HEADER: u32 = 44;
+pub const ROW: u32 = 34;
 pub const LIST_PAD: u32 = 5;
 pub const MESSAGE_HEIGHT: u32 = 70;
 
-const BG: (u8, u8, u8) = (45, 45, 45);
-const HEADER_BG: (u8, u8, u8) = (53, 53, 53);
-const FIELD_BG: (u8, u8, u8) = (58, 58, 58);
-const ACCENT: (u8, u8, u8) = (53, 132, 228);
-const SEPARATOR: (u8, u8, u8) = (40, 40, 40);
-const ROW_SELECTED: (u8, u8, u8) = (32, 32, 32);
-const TEXT: (u8, u8, u8) = (255, 255, 255);
-const ROW_TEXT: (u8, u8, u8) = (222, 222, 222);
-const DIM: (u8, u8, u8) = (166, 166, 166);
-const ICON_FALLBACK: (u8, u8, u8) = (95, 95, 95);
-const ICON_GLYPH: (u8, u8, u8) = (220, 220, 220);
+const BG: (u8, u8, u8) = (40, 33, 44);
+const HEADER_BG: (u8, u8, u8) = (37, 30, 41);
+const FIELD_BG: (u8, u8, u8) = (34, 28, 38);
+const FIELD_BORDER: (u8, u8, u8) = (144, 126, 155);
+const SELECTION: (u8, u8, u8) = (76, 57, 94);
+const ACCENT: (u8, u8, u8) = (194, 137, 234);
+const PINK: (u8, u8, u8) = (245, 127, 207);
+const SEPARATOR: (u8, u8, u8) = (92, 81, 105);
+const TEXT: (u8, u8, u8) = (252, 250, 255);
+const ROW_TEXT: (u8, u8, u8) = (216, 209, 226);
+const DIM: (u8, u8, u8) = (176, 168, 190);
+const ICON_FALLBACK: (u8, u8, u8) = (74, 64, 88);
+const ICON_GLYPH: (u8, u8, u8) = (214, 206, 228);
 const PLACEHOLDER: &str = "Search applications";
 
 pub struct Frame<'a> {
@@ -33,6 +35,7 @@ pub struct Frame<'a> {
     pub height: u32,
     pub scale: f32,
     pub query: &'a str,
+    pub query_selected: bool,
     pub hits: &'a [Option<usize>; lilt::search::MAX_RESULTS],
     pub index: &'a Index,
     pub selected: usize,
@@ -356,10 +359,10 @@ impl Renderer {
         paint_panel(pixmap, header_px, separator_px, 12.0 * s);
 
         // Search field.
-        let field_x = 16.0 * s;
-        let field_y = 10.0 * s;
-        let field_h = 34.0 * s;
-        let field_w = pixel_width as f32 - 16.0 * s - 44.0 * s;
+        let field_x = 10.0 * s;
+        let field_y = 6.0 * s;
+        let field_h = 32.0 * s;
+        let field_w = pixel_width as f32 - 20.0 * s;
         if let Some(path) = rounded_rect(field_x, field_y, field_w, field_h, 8.0 * s) {
             pixmap.fill_path(
                 &path,
@@ -369,7 +372,41 @@ impl Renderer {
                 None,
             );
             let stroke = Stroke {
-                width: 1.25 * s,
+                width: 1.0 * s,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &path,
+                &solid(FIELD_BORDER, true),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Magnifier icon.
+        let cx = 26.0 * s;
+        let cy = 22.0 * s;
+        if let Some(circle) = PathBuilder::from_circle(cx, cy, 4.6 * s) {
+            let stroke = Stroke {
+                width: 1.4 * s,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &circle,
+                &solid(ACCENT, true),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+        let mut handle = PathBuilder::new();
+        handle.move_to(cx + 3.6 * s, cy + 3.6 * s);
+        handle.line_to(cx + 7.2 * s, cy + 7.2 * s);
+        if let Some(path) = handle.finish() {
+            let stroke = Stroke {
+                width: 1.5 * s,
+                line_cap: LineCap::Round,
                 ..Stroke::default()
             };
             pixmap.stroke_path(
@@ -381,43 +418,9 @@ impl Renderer {
             );
         }
 
-        // Magnifier icon.
-        let cx = 28.0 * s;
-        let cy = 27.0 * s;
-        if let Some(circle) = PathBuilder::from_circle(cx, cy, 5.2 * s) {
-            let stroke = Stroke {
-                width: 1.5 * s,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(
-                &circle,
-                &solid((205, 205, 205), true),
-                &stroke,
-                Transform::identity(),
-                None,
-            );
-        }
-        let mut handle = PathBuilder::new();
-        handle.move_to(cx + 4.1 * s, cy + 4.1 * s);
-        handle.line_to(cx + 8.0 * s, cy + 8.0 * s);
-        if let Some(path) = handle.finish() {
-            let stroke = Stroke {
-                width: 1.6 * s,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(
-                &path,
-                &solid((205, 205, 205), true),
-                &stroke,
-                Transform::identity(),
-                None,
-            );
-        }
-
-        let query_px = 17.0 * s;
-        let text_x = 44.0 * s;
-        let text_right = field_x + field_w - 10.0 * s;
+        let query_px = 15.0 * s;
+        let text_x = 42.0 * s;
+        let text_right = field_x + field_w - 44.0 * s;
         let baseline = self.baseline((field_y + field_h * 0.5).round(), query_px);
         let entry = if frame.query.is_empty() {
             self.draw_text(
@@ -432,6 +435,24 @@ impl Renderer {
             );
             0.0
         } else {
+            if frame.query_selected {
+                let width = self.fit_text(frame.query, query_px, text_right - text_x).1;
+                if let Some(path) = rounded_rect(
+                    text_x - 2.0 * s,
+                    field_y + 5.0 * s,
+                    width + 4.0 * s,
+                    field_h - 10.0 * s,
+                    4.0 * s,
+                ) {
+                    pixmap.fill_path(
+                        &path,
+                        &solid(SELECTION, true),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
             self.draw_text(
                 pixmap,
                 frame.query,
@@ -444,34 +465,34 @@ impl Renderer {
             )
         };
         // Static caret while the search field owns keyboard focus.
-        if !frame.query.is_empty() {
+        if !frame.query.is_empty() && !frame.query_selected {
             let caret_x = text_x + entry;
             if caret_x + 1.5 * s < text_right {
                 fill_rect(
                     pixmap,
                     caret_x + 1.0 * s,
-                    (field_y + 8.0 * s).round(),
+                    (field_y + 7.0 * s).round(),
                     1.5 * s,
-                    field_h - 16.0 * s,
+                    field_h - 14.0 * s,
                     TEXT,
                 );
             }
         }
-        let esc_px = 12.0 * s;
+        let esc_px = 11.5 * s;
         let esc_baseline = self.baseline((field_y + field_h * 0.5).round(), esc_px);
         self.draw_text(
             pixmap,
             "Esc",
-            pixel_width as f32 - 42.0 * s,
+            field_x + field_w - 40.0 * s,
             esc_baseline,
             esc_px,
             DIM,
-            30.0 * s,
+            28.0 * s,
             Align::Right,
         );
 
         if frame.hits[0].is_none() {
-            let message_px = 15.0 * s;
+            let message_px = 14.0 * s;
             let center = (HEADER as f32 + 1.0 + MESSAGE_HEIGHT as f32 * 0.5) * s;
             let message_baseline = self.baseline(center, message_px);
             let message = if frame.message.is_empty() {
@@ -482,11 +503,11 @@ impl Renderer {
             self.draw_text(
                 pixmap,
                 message,
-                18.0 * s,
+                20.0 * s,
                 message_baseline,
                 message_px,
                 DIM,
-                pixel_width as f32 - 36.0 * s,
+                pixel_width as f32 - 40.0 * s,
                 Align::Left,
             );
             return;
@@ -499,30 +520,16 @@ impl Renderer {
                 render_start.elapsed().as_micros()
             );
         }
-        let row_px = 15.0 * s;
-        let icon_size = (28.0 * s).round().max(1.0) as u32;
+        let row_px = 14.0 * s;
+        let icon_size = (30.0 * s).round().max(1.0) as u32;
+        let icon_x = (38.0 * s).round() as i32;
+        let label_x = 72.0 * s;
+        let label_width = pixel_width as f32 - label_x - 44.0 * s;
         for (position, app_index) in frame.hits.iter().flatten().enumerate() {
             let app = frame.index.app(*app_index);
             let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
-            if position == frame.selected
-                && let Some(path) = rounded_rect(
-                    8.0 * s,
-                    y + 1.0 * s,
-                    pixel_width as f32 - 16.0 * s,
-                    (ROW as f32 - 2.0) * s,
-                    8.0 * s,
-                )
-            {
-                pixmap.fill_path(
-                    &path,
-                    &solid(ROW_SELECTED, true),
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-            }
-            let icon_x = (16.0 * s).round() as i32;
-            let icon_y = (y + ((ROW as f32 - 28.0) * 0.5 * s).round()) as i32;
+            let center_y = y + ROW as f32 * 0.5 * s;
+            let icon_y = (y + (ROW as f32 - 30.0) * 0.5 * s).round() as i32;
             #[cfg(feature = "probe")]
             let icon_start = std::time::Instant::now();
             if let Some(icon) = icons.get(app.icon.as_deref(), icon_size) {
@@ -534,23 +541,62 @@ impl Renderer {
             if std::env::var_os("LILT_TIMING").is_some() {
                 eprintln!("timing icon_us={}", icon_start.elapsed().as_micros());
             }
-            let label_x = 56.0 * s;
-            let label_width = pixel_width as f32 - label_x - 14.0 * s;
-            let label_baseline = self.baseline(y + ROW as f32 * 0.5 * s, row_px);
+            let selected = position == frame.selected;
+            let label_baseline = self.baseline(center_y, row_px);
             self.draw_text(
                 pixmap,
                 &app.name,
                 label_x,
                 label_baseline,
                 row_px,
-                if position == frame.selected {
-                    TEXT
-                } else {
-                    ROW_TEXT
-                },
+                if selected { TEXT } else { ROW_TEXT },
                 label_width,
                 Align::Left,
             );
+            if selected {
+                let half = 0.95 * s;
+                let chevron_x = 18.0 * s;
+                let arrow_right = (WIDTH as f32 - 22.0) * s;
+                let arrow_tip = (WIDTH as f32 - 34.0) * s;
+                let arrow_bottom = center_y + 4.0 * s;
+                let mut markers = PathBuilder::new();
+                // Chevron: two filled diagonal bars meeting at a point.
+                let (nx, ny) = (-0.6312 * s, 0.7100 * s);
+                markers.move_to(chevron_x + nx, center_y - 4.0 * s + ny);
+                markers.line_to(chevron_x + 4.5 * s + nx, center_y + ny);
+                markers.line_to(chevron_x + 4.5 * s - nx, center_y - ny);
+                markers.line_to(chevron_x - nx, center_y - 4.0 * s - ny);
+                markers.close();
+                markers.move_to(chevron_x + 4.5 * s - nx, center_y + ny);
+                markers.line_to(chevron_x - nx, center_y + 4.0 * s + ny);
+                markers.line_to(chevron_x + nx, center_y + 4.0 * s - ny);
+                markers.line_to(chevron_x + 4.5 * s + nx, center_y - ny);
+                markers.close();
+                // Return arrow: vertical rung, horizontal arm and left head.
+                markers.move_to(arrow_right - half, center_y - 5.0 * s - half);
+                markers.line_to(arrow_right + half, center_y - 5.0 * s - half);
+                markers.line_to(arrow_right + half, arrow_bottom + half);
+                markers.line_to(arrow_right - half, arrow_bottom + half);
+                markers.close();
+                markers.move_to(arrow_tip, arrow_bottom - half);
+                markers.line_to(arrow_right + half, arrow_bottom - half);
+                markers.line_to(arrow_right + half, arrow_bottom + half);
+                markers.line_to(arrow_tip, arrow_bottom + half);
+                markers.close();
+                markers.move_to(arrow_tip, arrow_bottom);
+                markers.line_to(arrow_tip + 4.5 * s, arrow_bottom - 4.0 * s);
+                markers.line_to(arrow_tip + 4.5 * s, arrow_bottom + 4.0 * s);
+                markers.close();
+                if let Some(path) = markers.finish() {
+                    pixmap.fill_path(
+                        &path,
+                        &solid(PINK, true),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
         }
     }
 }
@@ -831,6 +877,7 @@ mod tests {
             hits: &hits,
             index: &index,
             query: "ed",
+            query_selected: false,
             selected: 0,
             message: "",
         };
@@ -842,16 +889,27 @@ mod tests {
             if i > 0 {
                 times.push(start.elapsed().as_nanos());
             }
-            let left = (300.0 * scale) as u32;
+            let left = (10.0 * scale) as u32;
+            let mut selected_indicators = 0;
             for j in 0..rows {
                 let y = ((HEADER + 1 + LIST_PAD + j as u32 * ROW + ROW / 2) as f32 * scale) as u32;
-                let c = if j == frame.selected {
-                    ROW_SELECTED
-                } else {
-                    BG
-                };
-                assert_eq!(pixmap.pixel(left, y).unwrap(), premultiplied(c, 255));
+                assert_eq!(pixmap.pixel(left, y).unwrap(), premultiplied(BG, 255));
+                let row_pixels = pixmap
+                    .pixels()
+                    .chunks_exact(pixmap.width() as usize)
+                    .nth(y as usize)
+                    .unwrap();
+                if j == frame.selected
+                    && row_pixels.iter().any(|p| {
+                        p.red() > 150
+                            && p.red() as u16 > p.green() as u16 + 50
+                            && p.blue() as u16 > p.green() as u16 + 20
+                    })
+                {
+                    selected_indicators += 1;
+                }
             }
+            assert_eq!(selected_indicators, 1);
         }
         // Bright text pixels in the label box, away from the fallback icon.
         let w = pixmap.width() as usize;
@@ -860,7 +918,7 @@ mod tests {
                 .pixels()
                 .chunks_exact(w)
                 .skip(((HEADER + 1) as f32 * scale) as usize)
-                .any(|row| row[(56.0 * scale) as usize..]
+                .any(|row| row[(72.0 * scale) as usize..]
                     .iter()
                     .any(|p| p.green() > 190))
         );

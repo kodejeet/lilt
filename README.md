@@ -4,7 +4,7 @@ A keyboard-driven application launcher for GNOME on Wayland, written in Rust.
 
 ![Lilt showing the search field and seven applications with Additional Drivers selected](./docs/screenshot.png)
 
-Type an app name or abbreviation, use **↑** and **↓** to move through results, and press **Enter** to launch. **Esc** or switching focus closes the panel. Lilt keeps no query history.
+Type an app name or abbreviation, use **↑** and **↓** (or **Ctrl+K** and **Ctrl+J**) to move through results, and press **Enter** to launch. **Ctrl+A** selects the query; typing, **Backspace** and **Delete** edit or replace it, while **Ctrl+U** and **Ctrl+W** discard the line or the previous word. **Esc** or switching focus closes the panel. Lilt keeps no query history.
 
 ## Compatibility
 
