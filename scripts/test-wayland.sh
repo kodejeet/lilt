@@ -48,6 +48,11 @@ pid=$!
 wait_for "$root/resident.out" '^ready$' || fail "resident never became ready"
 kill -0 "$pid" 2>/dev/null || fail "resident exited before activation"
 
+if timeout 5s "$ui" --resident >"$root/duplicate.out" 2>"$root/duplicate.err"; then
+    fail "duplicate resident unexpectedly succeeded"
+fi
+grep -q 'already owned' "$root/duplicate.err" || fail "duplicate resident did not reject the bus name"
+
 # First presentation covers one-shot initialization in the resident. The
 # second proves a warm resident creates and maps a fresh surface after hiding.
 for cycle in 1 2; do
@@ -68,5 +73,18 @@ pid=
 timeout 10s "$ui" >"$root/one-shot.out" 2>"$root/one-shot.err" ||
     fail "one-shot presentation failed"
 grep -q '^frame ' "$root/one-shot.out" || fail "one-shot produced no frame"
+
+# Invoke Rust's key handler directly, without synthesizing global input.
+cargo +stable test --locked --bin lilt-ui --no-run
+mkdir -p "$root/applications" "$root/empty"
+for name in Editor Terminal; do
+    printf '[Desktop Entry]\nType=Application\nName=%s\nExec=/bin/true\n' "$name" \
+        > "$root/applications/$name.desktop"
+done
+ln -s /bin/false "$root/gio"
+# Let Cargo find the compiler while isolating PATH inside the test binary.
+LILT_KEY_FIXTURE="$root" XDG_DATA_HOME="$root" XDG_DATA_DIRS="$root/empty" \
+    timeout 20s cargo +stable test --locked --bin lilt-ui ui::tests::wayland_keyboard \
+    -- --exact --ignored --test-threads=1
 
 echo "Wayland test passed: resident activations 2, one-shot 1"

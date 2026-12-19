@@ -248,24 +248,21 @@ fn icon_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<PathBuf> {
 
 fn resolve(description: &str, size: u32, dirs: &[PathBuf], roots: &[PathBuf]) -> Resolved {
     if description.starts_with('/') {
-        return inspect(Path::new(description), size);
+        let path = Path::new(description);
+        return if path.is_file() {
+            inspect(path, size)
+        } else {
+            Resolved::None
+        };
     }
     let name = description;
     // Prefer any pre-rendered PNG over an SVG: resolving the SVG later would
     // launch rsvg-convert when an inherited theme already has a bitmap.
     for extension in ["png", "svg", "svgz"] {
-        for base in dirs {
-            let path = base.join(format!("{name}.{extension}"));
-            if path.is_file() {
-                match inspect(&path, size) {
-                    Resolved::None => continue,
-                    found => return found,
-                }
-            }
-        }
-        // A few applications install a flat bitmap under pixmaps or icons.
-        for root in roots {
-            let path = root.join(format!("{name}.{extension}"));
+        let file = format!("{name}.{extension}");
+        // Also search flat pixmap directories after themed candidates.
+        for base in dirs.iter().chain(roots) {
+            let path = base.join(&file);
             if path.is_file() {
                 match inspect(&path, size) {
                     Resolved::None => continue,
@@ -285,11 +282,7 @@ fn inspect(path: &Path, size: u32) -> Resolved {
             extension.eq_ignore_ascii_case("svg") || extension.eq_ignore_ascii_case("svgz")
         });
     if is_svg {
-        return if path.is_file() {
-            Resolved::Svg(path.to_owned())
-        } else {
-            Resolved::None
-        };
+        return Resolved::Svg(path.to_owned());
     }
     match load_png(path, size) {
         Some(icon) => Resolved::Icon(icon),
@@ -316,13 +309,13 @@ fn icon_roots() -> Vec<PathBuf> {
 fn load_png(path: &Path, size: u32) -> Option<Icon> {
     let bytes = fs::read(path).ok()?;
     let pixmap = Pixmap::decode_png(&bytes).ok()?;
-    Some(resize(&pixmap, size))
+    Some(resize(pixmap, size))
 }
 
 fn rasterize_svg(path: &Path, size: u32) -> Option<Icon> {
     let bytes = svg_png(path, size)?;
     let pixmap = Pixmap::decode_png(&bytes).ok()?;
-    Some(resize(&pixmap, size))
+    Some(resize(pixmap, size))
 }
 
 fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
@@ -336,14 +329,14 @@ fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-fn resize(source: &Pixmap, size: u32) -> Icon {
+fn resize(source: Pixmap, size: u32) -> Icon {
     let width = source.width().max(1);
     let height = source.height().max(1);
     if width == size && height == size {
         return Icon {
             width: size,
             height: size,
-            pixels: source.data().to_vec(),
+            pixels: source.take(),
         };
     }
     let mut pixels = vec![0u8; (size * size * 4) as usize];

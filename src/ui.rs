@@ -53,7 +53,7 @@ use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "probe")]
 use std::{env, io, io::Write};
-use tiny_skia::{Pixmap, PixmapMut};
+use tiny_skia::PixmapMut;
 
 mod draw;
 mod icons;
@@ -266,8 +266,6 @@ impl State {
     fn present(&mut self) -> Result<(), String> {
         #[cfg(feature = "probe")]
         tick("present");
-        self.reload_catalog();
-        self.reset_for_presentation();
         #[cfg(feature = "probe")]
         {
             self.probe_frame_pending = true;
@@ -277,8 +275,14 @@ impl State {
             presented.configured
         } else {
             self.show_surface()?;
+            // Let the compositor configure the window while we scan XDG files.
+            self.conn
+                .flush()
+                .map_err(|e| format!("could not flush Wayland requests: {e}"))?;
             false
         };
+        self.reload_catalog();
+        self.reset_for_presentation();
         if configured {
             self.draw_surface()?;
         }
@@ -551,15 +555,33 @@ impl State {
             .and_then(|value| value.checked_mul(4))
             .ok_or_else(|| "window is too large".to_owned())?;
 
-        // A fresh pool avoids retaining a large buffer after the panel shrinks.
-        presented.buffer = None;
-        presented.pool = None;
+        // A compositor-owned buffer is never writable. Reuse a released
+        // same-size buffer, otherwise drop the mapping before allocating.
         let (format, direct) = shm_format(shm);
-        let mut pool = SlotPool::new(pool_len, shm)
-            .map_err(|error| format!("could not allocate shared memory: {error}"))?;
-        let (buffer, canvas) = pool
-            .create_buffer(width, pixel_height_i, stride, format)
-            .map_err(|error| format!("could not create buffer: {error}"))?;
+        let reusable = match (&presented.buffer, &mut presented.pool) {
+            (Some(buffer), Some(pool)) => {
+                buffer.height() == pixel_height_i
+                    && buffer.stride() == stride
+                    && buffer.canvas(pool).is_some()
+            }
+            _ => false,
+        };
+        if !reusable {
+            presented.buffer = None;
+            presented.pool = None;
+            let mut pool = SlotPool::new(pool_len, shm)
+                .map_err(|error| format!("could not allocate shared memory: {error}"))?;
+            let (buffer, _) = pool
+                .create_buffer(width, pixel_height_i, stride, format)
+                .map_err(|error| format!("could not create buffer: {error}"))?;
+            presented.buffer = Some(buffer);
+            presented.pool = Some(pool);
+        }
+        let buffer = presented.buffer.as_ref().expect("frame buffer allocated");
+        let pool = presented.pool.as_mut().expect("frame pool allocated");
+        let canvas = buffer
+            .canvas(pool)
+            .ok_or_else(|| "frame buffer is still in use".to_owned())?;
 
         #[cfg(feature = "probe")]
         {
@@ -591,26 +613,13 @@ impl State {
 
         #[cfg(feature = "probe")]
         let draw_start = Instant::now();
-        if direct {
-            let mut pixmap = PixmapMut::from_bytes(canvas, pixel_width, pixel_height)
-                .ok_or_else(|| "invalid tiny-skia buffer".to_owned())?;
-            renderer.render(&mut pixmap, &frame, icons);
-        } else {
-            let mut pixmap = Pixmap::new(pixel_width, pixel_height)
-                .ok_or_else(|| "could not allocate render surface".to_owned())?;
-            {
-                let mut view = pixmap.as_mut();
-                renderer.render(&mut view, &frame, icons);
-            }
-            for (source, target) in pixmap
-                .data()
-                .chunks_exact(4)
-                .zip(canvas.chunks_exact_mut(4))
-            {
-                target[0] = source[2];
-                target[1] = source[1];
-                target[2] = source[0];
-                target[3] = source[3];
+        let mut pixmap = PixmapMut::from_bytes(canvas, pixel_width, pixel_height)
+            .ok_or_else(|| "invalid tiny-skia buffer".to_owned())?;
+        renderer.render(&mut pixmap, &frame, icons);
+        if !direct {
+            // ARGB-only compositors need BGRA bytes on this little-endian target.
+            for pixel in canvas.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
             }
         }
 
@@ -639,8 +648,6 @@ impl State {
             );
         }
         presented.window.commit();
-        presented.buffer = Some(buffer);
-        presented.pool = Some(pool);
         presented.mapped = true;
         #[cfg(feature = "probe")]
         tick("commit_flushed");
@@ -1015,7 +1022,7 @@ fn bind_optional(
     }
 }
 
-pub fn run(resident: bool, rows: usize) -> Result<(), String> {
+fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State>), String> {
     // Discovery is deferred to the first presentation: the resident must not
     // pay for reading 180 desktop files before anyone presses the shortcut.
     let index = Index::new(Vec::new());
@@ -1025,7 +1032,7 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn)
         .map_err(|error| format!("could not read Wayland globals: {error}"))?;
     let qh = event_queue.handle();
-    let mut event_loop = EventLoop::<State>::try_new()
+    let event_loop = EventLoop::<State>::try_new()
         .map_err(|error| format!("could not create event loop: {error}"))?;
     let loop_handle = event_loop.handle();
     let compositor = CompositorState::bind(&globals, &qh)
@@ -1119,6 +1126,11 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
         .insert(loop_handle)
         .map_err(|error| format!("could not watch Wayland socket: {error:?}"))?;
 
+    Ok((state, event_loop))
+}
+
+pub fn run(resident: bool, rows: usize) -> Result<(), String> {
+    let (mut state, mut event_loop) = setup(resident, rows)?;
     #[cfg(feature = "probe")]
     if resident {
         println!("ready");
@@ -1144,6 +1156,98 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
 mod tests {
     use super::*;
     use lilt::catalog::App;
+
+    #[test]
+    #[cfg(not(feature = "probe"))]
+    #[ignore = "needs a private XDG fixture and a Wayland session"]
+    fn wayland_keyboard() {
+        use std::{env, path::Path, time::Duration};
+        let root = std::path::PathBuf::from(env::var_os("LILT_KEY_FIXTURE").unwrap());
+        assert_eq!(
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            Some(root.as_os_str())
+        );
+        if env::var_os("PATH").as_deref() != Some(root.as_os_str()) {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::tests::wayland_keyboard",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env("PATH", &root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(
+            root.join("gio").read_link().unwrap(),
+            Path::new("/bin/false")
+        );
+        let (mut ui, mut events) = setup(false, 7).unwrap();
+        // Skip registration of the real session-bus service.
+        ui.app_id = "local.lilt.KeyTest".into();
+        ui.resident = true;
+        ui.present().unwrap();
+        let mut wait = |ui: &mut State, ready: fn(&State) -> bool| {
+            for _ in 0..200 {
+                if ready(ui) {
+                    return;
+                }
+                events.dispatch(Duration::from_millis(20), ui).unwrap();
+                assert!(ui.fatal.is_none(), "{:?}", ui.fatal);
+            }
+            panic!("no response from Wayland or the launch helper");
+        };
+        wait(&mut ui, |s| s.presented.as_ref().is_some_and(|p| p.mapped));
+        let key = |ui: &mut State, keysym, text: Option<&str>, repeat| {
+            ui.handle_key(
+                KeyEvent {
+                    time: 0,
+                    raw_code: 0,
+                    keysym,
+                    utf8: text.map(str::to_owned),
+                },
+                repeat,
+            );
+        };
+        assert_eq!(ui.hits.iter().flatten().count(), 2);
+        key(&mut ui, Keysym::Up, None, false);
+        assert_eq!(ui.selected, 1);
+        key(&mut ui, Keysym::Down, None, true);
+        assert_eq!(ui.selected, 0);
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::a, Some("a"), false);
+        assert!(ui.query.is_empty());
+        ui.modifiers.ctrl = false;
+        key(&mut ui, Keysym::a, Some("Α\n"), false);
+        assert_eq!(ui.query, "Α");
+        key(&mut ui, Keysym::BackSpace, None, true);
+        assert!(ui.query.is_empty());
+        key(&mut ui, Keysym::x, Some(&"x".repeat(200)), false);
+        assert_eq!(ui.query.len(), lilt::search::MAX_QUERY);
+        key(&mut ui, Keysym::Return, None, false);
+        assert!(ui.pending_launch.is_none());
+        ui.modifiers.alt = true;
+        key(&mut ui, Keysym::Escape, None, false);
+        assert!(ui.presented.is_none() && !ui.modifiers.alt);
+        ui.present().unwrap();
+        assert!(ui.query.is_empty());
+        key(&mut ui, Keysym::Return, None, true);
+        assert!(ui.pending_launch.is_none());
+        key(&mut ui, Keysym::Return, None, false);
+        wait(&mut ui, |s| s.pending_launch.is_none());
+        assert!(ui.failed && ui.presented.is_some());
+        key(&mut ui, Keysym::e, Some("editor"), false);
+        assert!(!ui.failed);
+        assert_eq!(ui.selected_app().unwrap().name.as_ref(), "Editor");
+        std::fs::remove_file(root.join("gio")).unwrap();
+        std::os::unix::fs::symlink("/bin/true", root.join("gio")).unwrap();
+        key(&mut ui, Keysym::KP_Enter, None, false);
+        wait(&mut ui, |s| s.pending_launch.is_none());
+        assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+    }
 
     #[test]
     fn panel_height_follows_visible_rows_and_messages() {

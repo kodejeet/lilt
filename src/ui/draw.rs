@@ -2,7 +2,7 @@
 //! small shared-memory pixmap with tiny-skia and a single cached UI font.
 use super::icons;
 use lilt::search::Index;
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{borrow::Cow, collections::HashMap, fs, path::PathBuf};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut,
     PremultipliedColorU8, Rect, Stroke, Transform,
@@ -259,29 +259,26 @@ impl Renderer {
         self.glyphs[&(c, px.to_bits())].metrics.advance_width
     }
 
-    fn text_width(&mut self, text: &str, px: f32) -> f32 {
-        text.chars().map(|c| self.glyph_width(c, px)).sum()
-    }
-
-    fn fit_text(&mut self, text: &str, px: f32, max_width: f32) -> String {
-        if self.text_width(text, px) <= max_width {
-            return text.to_owned();
-        }
-        let ellipsis = '…';
-        let ellipsis_width = self.glyph_width(ellipsis, px);
-        let budget = (max_width - ellipsis_width).max(0.0);
-        let mut out = String::new();
+    fn fit_text<'a>(&mut self, text: &'a str, px: f32, max_width: f32) -> (Cow<'a, str>, f32) {
         let mut used = 0.0;
-        for c in text.chars() {
+        for (end, c) in text.char_indices() {
             let advance = self.glyph_width(c, px);
-            if used + advance > budget {
-                break;
+            if used + advance > max_width {
+                // Only rasterize the visible prefix, even for very long names.
+                let ellipsis = self.glyph_width('…', px);
+                let mut prefix = &text[..end];
+                while used + ellipsis > max_width {
+                    let Some(last) = prefix.chars().next_back() else {
+                        break;
+                    };
+                    used -= self.glyph_width(last, px);
+                    prefix = &prefix[..prefix.len() - last.len_utf8()];
+                }
+                return (Cow::Owned(format!("{prefix}…")), used + ellipsis);
             }
-            out.push(c);
             used += advance;
         }
-        out.push(ellipsis);
-        out
+        (Cow::Borrowed(text), used)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -296,8 +293,7 @@ impl Renderer {
         max_width: f32,
         align: Align,
     ) -> f32 {
-        let text = self.fit_text(text, px, max_width);
-        let width = self.text_width(&text, px);
+        let (text, width) = self.fit_text(text, px, max_width);
         let mut cursor = match align {
             Align::Left => x,
             Align::Right => x + max_width - width,
@@ -474,8 +470,7 @@ impl Renderer {
             Align::Right,
         );
 
-        let visible: Vec<usize> = frame.hits.iter().flatten().copied().collect();
-        if visible.is_empty() {
+        if frame.hits[0].is_none() {
             let message_px = 15.0 * s;
             let center = (HEADER as f32 + 1.0 + MESSAGE_HEIGHT as f32 * 0.5) * s;
             let message_baseline = self.baseline(center, message_px);
@@ -506,7 +501,7 @@ impl Renderer {
         }
         let row_px = 15.0 * s;
         let icon_size = (28.0 * s).round().max(1.0) as u32;
-        for (position, app_index) in visible.iter().enumerate() {
+        for (position, app_index) in frame.hits.iter().flatten().enumerate() {
             let app = frame.index.app(*app_index);
             let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
             if position == frame.selected
@@ -628,18 +623,11 @@ fn paint_panel(pixmap: &mut PixmapMut<'_>, header_px: u32, separator_px: u32, ra
     }
     let pixels = pixmap.pixels_mut();
     let stride = width as usize;
-    let header_end = header_px.saturating_add(separator_px);
-    for y in 0..height {
-        let color = if y < header_px {
-            HEADER_BG
-        } else if y < header_end {
-            SEPARATOR
-        } else {
-            BG
-        };
-        let start = y as usize * stride;
-        fill_row(&mut pixels[start..start + stride], color);
-    }
+    let header = header_px.min(height) as usize * stride;
+    let body = header_px.saturating_add(separator_px).min(height) as usize * stride;
+    fill_band(&mut pixels[..header], HEADER_BG);
+    fill_band(&mut pixels[header..body], SEPARATOR);
+    fill_band(&mut pixels[body..], BG);
 
     // Only the four corner boxes need circle coverage. Everywhere else flat
     // opaque row fills are far cheaper than an anti-aliased path over the
@@ -683,8 +671,16 @@ fn paint_panel(pixmap: &mut PixmapMut<'_>, header_px: u32, separator_px: u32, ra
     }
 }
 
-fn fill_row(row: &mut [PremultipliedColorU8], color: (u8, u8, u8)) {
-    row.fill(premultiplied(color, 255));
+fn fill_band(pixels: &mut [PremultipliedColorU8], color: (u8, u8, u8)) {
+    // Use bulk copies for large solid regions even in size-optimized builds.
+    let mut filled = pixels.len().min(64);
+    pixels[..filled].fill(premultiplied(color, 255));
+    while filled < pixels.len() {
+        let count = filled.min(pixels.len() - filled);
+        let (src, dst) = pixels.split_at_mut(filled);
+        dst[..count].copy_from_slice(&src[..count]);
+        filled += count;
+    }
 }
 
 fn premultiplied(color: (u8, u8, u8), coverage: u8) -> PremultipliedColorU8 {
@@ -735,6 +731,11 @@ fn blit_icon(pixmap: &mut PixmapMut<'_>, icon: &icons::Icon, x: i32, y: i32) {
                 continue;
             }
             let target_index = ((py as u32 * width as u32 + px as u32) * 4) as usize;
+            if alpha == 255 {
+                data[target_index..target_index + 4]
+                    .copy_from_slice(&icon.pixels[source_index..source_index + 4]);
+                continue;
+            }
             let inverse = 255 - alpha;
             for channel in 0..4 {
                 data[target_index + channel] = (icon.pixels[source_index + channel] as u32
@@ -781,6 +782,26 @@ fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_fill_covers_partial_blocks() {
+        for count in [0, 1, 63, 64, 65, 127, 128, 129, 12345] {
+            let mut pixels = vec![premultiplied(BG, 255); count];
+            fill_band(&mut pixels, HEADER_BG);
+            assert!(pixels.iter().all(|&p| p == premultiplied(HEADER_BG, 255)));
+        }
+    }
+
+    #[test]
+    fn fitting_does_not_rasterize_the_hidden_suffix() {
+        let mut renderer = Renderer::new().unwrap();
+        let (short, _) = renderer.fit_text("Editor", 15.0, 320.0);
+        assert!(matches!(short, Cow::Borrowed("Editor")));
+        let label = "é".repeat(1000) + "W";
+        let (clipped, width) = renderer.fit_text(&label, 15.0, 80.0);
+        assert!(clipped.ends_with('…') && width <= 80.0);
+        assert!(!renderer.glyphs.contains_key(&('W', 15.0f32.to_bits())));
+    }
 
     fn render_frames(scale: f32, rows: usize, repeats: usize) {
         use lilt::catalog::App;
