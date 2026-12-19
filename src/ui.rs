@@ -210,6 +210,8 @@ struct State {
     presented: Option<Presented>,
     exit: bool,
     fatal: Option<String>,
+    #[cfg(not(feature = "probe"))]
+    pending_launch: Option<calloop::RegistrationToken>,
     #[cfg(feature = "probe")]
     probe_frame_pending: bool,
 }
@@ -225,6 +227,8 @@ impl State {
     }
 
     fn reset_for_presentation(&mut self) {
+        #[cfg(not(feature = "probe"))]
+        self.cancel_launch_listener();
         self.query.clear();
         self.failed = false;
         self.refresh_hits();
@@ -322,6 +326,9 @@ impl State {
     }
 
     fn hide_surface(&mut self) {
+        #[cfg(not(feature = "probe"))]
+        self.cancel_launch_listener();
+        self.modifiers = Modifiers::default();
         let Some(presented) = self.presented.take() else {
             return;
         };
@@ -388,29 +395,62 @@ impl State {
         }
         #[cfg(not(feature = "probe"))]
         {
-            let result = {
-                let Some(app) = self.selected_app() else {
-                    return;
-                };
-                catalog::launch(app)
-            };
-            match result {
-                Ok(()) => {
-                    self.hide_surface();
-                    self.failed = false;
-                    if !self.resident {
-                        self.exit = true;
-                    }
-                }
-                Err(reason) => {
-                    eprintln!("Lilt: {reason}");
-                    self.failed = true;
-                    self.refresh_hits();
-                    if let Err(error) = self.draw_surface() {
-                        self.fail(error);
-                    }
-                }
+            if self.pending_launch.is_some() {
+                return;
             }
+            let Some(app) = self.selected_app().cloned() else {
+                return;
+            };
+            if let Err(reason) = self.start_launch(app) {
+                self.finish_launch(Err(reason));
+            }
+        }
+    }
+
+    // Wait for the helper off the Wayland loop. Removing the listener when
+    // dismissed prevents a late completion from hiding a newer presentation.
+    #[cfg(not(feature = "probe"))]
+    fn start_launch(&mut self, app: catalog::App) -> Result<(), String> {
+        let (tx, rx) = calloop::channel::channel();
+        let token = self
+            .loop_handle
+            .insert_source(rx, |event, _, state| match event {
+                Event::Msg(result) => state.finish_launch(result),
+                Event::Closed if state.pending_launch.is_some() => {
+                    state.finish_launch(Err("Launch worker stopped".into()));
+                }
+                Event::Closed => {}
+            })
+            .map_err(|e| format!("Cannot watch launch worker: {e:?}"))?;
+        self.pending_launch = Some(token);
+        std::thread::Builder::new()
+            .name("lilt-launch".into())
+            .spawn(move || {
+                let _ = tx.send(catalog::launch(&app));
+            })
+            .map_err(|e| format!("Cannot start launch worker: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "probe"))]
+    fn cancel_launch_listener(&mut self) {
+        if let Some(token) = self.pending_launch.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    #[cfg(not(feature = "probe"))]
+    fn finish_launch(&mut self, result: Result<(), String>) {
+        self.cancel_launch_listener();
+        if let Err(reason) = result {
+            eprintln!("Lilt: {reason}");
+            self.failed = true;
+            self.refresh_hits();
+            if let Err(error) = self.draw_surface() {
+                self.fail(error);
+            }
+        } else {
+            self.dismiss();
         }
     }
 
@@ -689,9 +729,11 @@ impl CompositorHandler for State {
             self.probe_frame_pending = false;
             #[cfg(feature = "probe")]
             tick("frame");
-            println!("frame {}", now_micros());
-            let _ = io::stdout().flush();
+            let stamp = now_micros();
+            lilt::sample_visible();
             self.hide_surface();
+            println!("frame {stamp}");
+            let _ = io::stdout().flush();
             if !self.resident {
                 self.exit = true;
             }
@@ -1046,6 +1088,8 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
         presented: None,
         exit: false,
         fatal: None,
+        #[cfg(not(feature = "probe"))]
+        pending_launch: None,
         #[cfg(feature = "probe")]
         probe_frame_pending: false,
     };

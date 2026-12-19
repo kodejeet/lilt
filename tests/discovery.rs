@@ -49,6 +49,19 @@ fn xdg_precedence_visibility_and_exports() {
         );
         assert!(catalog.refresh().is_none());
 
+        // File synchronization tools can replace content without changing
+        // length or mtime. The next activation must still see the new title.
+        let path = user.join("applications/a.desktop");
+        let old = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        desktop(&user, "a", "Local Revised", "OnlyShowIn=GNOME;");
+        fs::File::open(&path).unwrap().set_modified(old).unwrap();
+        let edited = catalog
+            .refresh()
+            .expect("same-size edit invalidates stamps");
+        assert!(edited.iter().any(|a| a.name.as_ref() == "Local Revised"));
+        assert!(catalog.refresh().is_none());
+
         desktop(&user, "temporary", "Temporary", "");
         let added = catalog.refresh().expect("addition invalidates stamps");
         assert!(added.iter().any(|app| &*app.id == "temporary.desktop"));
@@ -58,6 +71,7 @@ fn xdg_precedence_visibility_and_exports() {
         let removed = catalog.refresh().expect("removal invalidates stamps");
         assert!(!removed.iter().any(|app| &*app.id == "temporary.desktop"));
         assert!(catalog.refresh().is_none());
+        validate_launch_fields(&user);
         return;
     }
 
@@ -103,4 +117,27 @@ fn xdg_precedence_visibility_and_exports() {
         .status();
     fs::remove_dir_all(root).unwrap();
     assert!(status.unwrap().success());
+}
+
+fn validate_launch_fields(user: &Path) {
+    let fixture = user.join("applications/local.lilt.Entry.desktop");
+
+    for (field, valid) in [
+        ("", false),
+        ("Exec=   ", false),
+        ("DBusActivatable=true", true),
+        ("Exec=/bin/true", true),
+        ("DBusActivatable=false", false),
+    ] {
+        fs::write(
+            &fixture,
+            format!("[Desktop Entry]\nType=Application\nName=Entry\n{field}\n"),
+        )
+        .unwrap();
+        let found = lilt::catalog::discover()
+            .iter()
+            .any(|a| &*a.name == "Entry");
+        assert_eq!(found, valid, "launch field {field:?}");
+    }
+    fs::remove_file(fixture).unwrap();
 }

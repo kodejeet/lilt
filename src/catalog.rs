@@ -1,5 +1,6 @@
 use std::{
     env, fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::SystemTime,
@@ -46,8 +47,16 @@ fn application_dirs() -> Vec<PathBuf> {
 #[derive(Debug, Eq, PartialEq)]
 struct Stamp {
     path: PathBuf,
-    modified: Option<SystemTime>,
-    len: u64,
+    version: Option<(i64, i64, u64, u64)>,
+}
+
+impl Stamp {
+    // ctime tracks in-place writes even when a sync tool restores mtime.
+    fn version(path: &Path) -> Option<(i64, i64, u64, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        meta.is_file()
+            .then(|| (meta.ctime(), meta.ctime_nsec(), meta.ino(), meta.len()))
+    }
 }
 
 /// Reusable view of the XDG application directories. Environment lookups and
@@ -99,26 +108,23 @@ impl Catalog {
     /// edit triggers a reparse; additions and removals change a directory
     /// mtime and fall back to the full listing.
     pub fn refresh(&mut self) -> Option<Vec<App>> {
-        if self.initialized && self.dir_mtimes_now() == self.dir_mtimes {
+        let dir_mtimes = self.dir_mtimes_now();
+        if self.initialized && dir_mtimes == self.dir_mtimes {
             let mut changed = false;
             for stamp in &mut self.stamps {
-                let metadata = fs::metadata(&stamp.path).ok();
-                let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-                let len = metadata.map_or(0, |meta| meta.len());
-                if modified != stamp.modified || len != stamp.len {
+                let version = Stamp::version(&stamp.path);
+                if version != stamp.version {
                     changed = true;
-                    stamp.modified = modified;
-                    stamp.len = len;
+                    stamp.version = version;
                 }
             }
             if !changed {
                 return None;
             }
-            return Some(self.discover());
+            return Some(self.snapshot(&self.stamps));
         }
         let stamps = self.stamps_now();
-        let dir_mtimes = self.dir_mtimes_now();
-        let apps = self.discover();
+        let apps = self.snapshot(&stamps);
         self.stamps = stamps;
         self.dir_mtimes = dir_mtimes;
         self.initialized = true;
@@ -147,11 +153,9 @@ impl Catalog {
                 .collect();
             paths.sort_unstable();
             for path in paths {
-                let metadata = fs::metadata(&path).ok();
                 stamps.push(Stamp {
+                    version: Stamp::version(&path),
                     path,
-                    modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
-                    len: metadata.map_or(0, |meta| meta.len()),
                 });
             }
         }
@@ -164,33 +168,24 @@ impl Catalog {
     /// NoDisplay/OnlyShowIn/NotShowIn/TryExec filter the result. No desktop
     /// file is executed during discovery.
     pub fn discover(&self) -> Vec<App> {
-        let mut seen = std::collections::HashSet::new();
-        let mut apps = Vec::new();
-        for dir in &self.dirs {
-            let Ok(entries) = fs::read_dir(dir) else {
+        self.snapshot(&self.stamps_now())
+    }
+
+    fn snapshot(&self, stamps: &[Stamp]) -> Vec<App> {
+        // Borrow the IDs from the sorted stamp list. The first XDG root
+        // retains ownership of each ID, including hidden tombstones.
+        let mut seen = std::collections::HashSet::with_capacity(stamps.len());
+        let mut apps = Vec::with_capacity(stamps.len());
+        for stamp in stamps {
+            let Some(id) = stamp.path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let mut names: Vec<_> = entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let name = entry.file_name();
-                    let name = name.to_str()?;
-                    name.ends_with(".desktop").then(|| name.to_owned())
-                })
-                .collect();
-            names.sort_unstable();
-            for id in names {
-                // The first desktop file with an ID owns it, even if it is a
-                // Hidden tombstone or is filtered out.
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if id == OWN_ENTRY {
-                    continue;
-                }
-                if let Some(app) = read_entry(&dir.join(&id), &id, self) {
-                    apps.push(app);
-                }
+            if id != OWN_ENTRY
+                && seen.insert(id)
+                && stamp.version.is_some()
+                && let Some(app) = read_entry(&stamp.path, id, self)
+            {
+                apps.push(app);
             }
         }
         apps
@@ -271,6 +266,8 @@ fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
     let text = fs::read_to_string(path).ok()?;
     let mut section = "";
     let mut kind = None;
+    let mut has_exec = false;
+    let mut dbus = false;
     let mut hidden = false;
     let mut no_display = false;
     let mut only_show = String::new();
@@ -306,6 +303,8 @@ fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
         let key = key.trim();
         let value = value.trim();
         match key {
+            "Exec" => has_exec = !value.is_empty(),
+            "DBusActivatable" => dbus = value.eq_ignore_ascii_case("true"),
             "Type" => kind = Some(unescape(value)),
             "Name" => name = Some(unescape(value)),
             "Icon" if !value.is_empty() => icon = Some(unescape(value)),
@@ -332,7 +331,7 @@ fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
         }
     }
 
-    if kind.as_deref() != Some("Application") || hidden || no_display {
+    if kind.as_deref() != Some("Application") || hidden || no_display || !(has_exec || dbus) {
         return None;
     }
     let listed = |list: &str| {
@@ -380,9 +379,15 @@ pub fn launch(app: &App) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .status()
         .map_err(|error| format!("Could not start gio launch: {error}"))
+        .and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("gio launch failed with {status}"))
+            }
+        })
 }
 
 #[cfg(test)]
