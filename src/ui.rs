@@ -1212,6 +1212,10 @@ mod tests {
                 repeat,
             );
         };
+        assert!(
+            !ui.keyboards.is_empty(),
+            "no keyboard on the first mapped frame"
+        );
         assert_eq!(ui.hits.iter().flatten().count(), 2);
         key(&mut ui, Keysym::Up, None, false);
         assert_eq!(ui.selected, 1);

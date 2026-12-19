@@ -1,5 +1,136 @@
 # Measurement protocol
 
+## Branch comparison, December 19, 2026
+
+Tested on Ubuntu 26.04 x86-64 in the same GNOME Wayland session. The builds used
+stable Rust, locked dependencies and one Cargo job. The GTK comparison is
+`main` at `16906e1`. The Wayland comparison uses the release at `0ce30a8`
+and the revised release at `a78c5b2`. Baseline probe instrumentation counted
+resident CPU ticks and sampled visible memory after the original frame timestamp.
+The normal release binaries contain no probe.
+
+| Metric | main | tiny-memory before | tiny-memory after |
+| --- | ---: | ---: | ---: |
+| Dispatcher + UI, bytes | 854,176 | 2,263,928 | 1,767,192 |
+| Hidden RSS / PSS, KiB | 117,728 / 38,606 | 6,508 / 3,670 | 6,084 / 3,224 |
+| Visible RSS / PSS, KiB | 117,660 / 45,635 | 7,544 / 4,189 | 7,120 / 3,743 |
+| Idle CPU ticks over 12 s | 0 | 0 | 0 |
+| Resident CPU ticks for first use + 20 warm opens | 49 | 13 | 15 |
+| First resident presentation, ms | 318.06 | 73.42 | 48.29 |
+| Fresh process p50 / p95, ms | 369.78 / 405.41 | 117.99 / 173.58 | 144.63 / 164.96 |
+| Warm p50 / p95, ms | 25.15 / 30.38 | 54.33 / 65.39 | 56.09 / 92.07 |
+
+The activation table uses 20 new processes with filesystem caches available,
+then one first resident presentation and 20 timed warm opens at 150 ms intervals.
+The parent starts timing before dispatch. GTK reports after-paint. The direct
+Wayland probe reports the compositor frame callback on a fresh toplevel.
+These endpoints differ, so they cannot establish a precise cross-branch
+difference in time to visible pixels. Memory is the median of the warm frame
+samples and one post-idle sample from `smaps_rollup`. RSS includes shared
+pages. PSS apportions them. CPU is measured in the resident process at 100 Hz,
+including probe overhead and excluding dispatchers, subprocesses and compositor.
+Zero observed idle ticks does not exclude activity below timer resolution.
+The direct Wayland probe had ten file descriptors and zero mapped memfd regions
+both before first use and after the last hide.
+
+### Startup and CPU
+
+A second pair in reverse order gave fresh-process medians of 150.10 ms
+for the revised binary and 98.84 ms for the original. Across both orders,
+using nearest-rank percentiles from 40 samples per version, **cold p50
+regressed from 113.44 to 150.10 ms** and p95 moved from 173.58 to 170.43 ms.
+Warm p50 moved from 55.85 to 57.52 ms and p95 from 82.09 to 92.07 ms.
+The second pair used 15 CPU ticks per resident over 21 presentations on
+both versions. The 100 ms cold and 16 ms warm latency targets remain open.
+
+A separate trace with 25 warm requests measured a median 10.75 ms from
+creating the new surface to configure, 2.81 ms drawing, and 43.32 ms
+from the commit marker to the frame callback. These medians describe
+separate stages and do not sum to a single observed frame. The callback
+wait dominates warm latency. Cold traces also showed substantial variation
+in setup before presentation and about 14 ms of icon work on the first
+draw. A one-shot experiment moved the initial protocol synchronization
+into the first configure wait. It delivered keyboard focus on all 31 probe
+frames but still took 144 ms at cold p50. The original synchronization
+was retained. No compositor changes or global keyboard injection were used.
+
+### Search
+
+The same 1,000-app fixture ran five times per version with order alternating.
+Each run used 50 warmups and 500 timed searches per input. Numbers are the
+medians of the five p50 and p95 values in microseconds.
+
+| Input | main | tiny-memory before | tiny-memory after |
+| --- | ---: | ---: | ---: |
+| `te` | 48.08 / 76.97 | 61.88 / 86.74 | 19.30 / 24.31 |
+| `term` | 36.16 / 40.65 | 37.95 / 46.54 | 31.79 / 40.64 |
+| `settnigs` | 40.87 / 50.15 | 38.48 / 45.99 | 22.43 / 25.30 |
+| Slowest p50 across 15 inputs | 48.08 | 61.88 | 31.79 |
+
+The slowest p50 fell by 48.6%. Some inputs regressed. For example, `stng`
+increased from 7.65 to 14.73 µs. The median of the 15 input medians went
+from 11.10 to 12.72 µs. The extra short-query filter costs eight bytes per
+indexed name. The tests compare pruned search against full sorting for all
+visible limits, and compare 130,050 bounded distances with the banded matcher.
+
+### Size and rendering decisions
+
+The two final stripped files are 320,008 and 1,447,184 bytes. The combined
+size fell 496,736 bytes (21.9%). **The target below 1,000,000 bytes was missed.**
+`size -A` reports 1,037,756 bytes of UI machine code alone and another 219,880
+bytes of read-only data. The UI links its Wayland client, rasterizer, font
+parser and Unicode support statically. GTK relies on large system libraries
+shared with the desktop. File size alone understates that runtime cost.
+
+The smallest stable trial totaled 1,649,352 bytes. A size-focused render
+trial took 1.47 ms at 2× compared with 0.67 ms originally. The final profile
+prioritizes rasterization speed and keeps the rest compact. Full LTO increases
+link work. Packed relative relocations require loader support, and release
+panics abort. See [build trade-offs](engineering.md#build-profiles-and-trade-offs).
+
+| Offscreen rendering p50 / p95, ms | Original | Final |
+| --- | ---: | ---: |
+| 1× | 0.269 / 0.409 | 0.246 / 0.754 |
+| 1.5× | 0.427 / 0.662 | 0.384 / 0.419 |
+| 2× | 0.669 / 1.168 | 0.764 / 0.874 |
+
+Each scale used 500 timed redraws after warmup, with seven rows, fallback
+icons and rotating keyboard selection. These runs measure CPU rendering into
+an existing bitmap. They exclude window creation, loading desktop icons and
+compositor latency. The absolute values varied with host load.
+
+### Verification and reproduction
+
+The default, headless and probe builds passed tests and Clippy with warnings
+denied. The suite includes a 4,096-entry ranking stress test, 500 edit/reset
+cycles, stale metadata, XDG precedence, malformed launch fields, failing
+and successful helper stubs, duplicate bus ownership, mapped keyboard
+readiness, repeat suppression, Unicode, selection wrapping, dismissal,
+reactivation and release of shared-memory mappings. Rendering checks cover
+6–8 rows at 1×, 1.25×, 1.5× and 2×. The GNOME session reported ten enabled
+and ten active extensions, including Blur My Shell version 80. This is a
+status check. Individual extension behavior was not exhaustively tested.
+
+```sh
+./scripts/release.sh
+stat -c '%s %n' target/release/lilt target/release/lilt-ui
+./scripts/bench.sh search
+LILT_MEMORY=1 SAMPLES=20 IDLE_SECONDS=12 ./scripts/bench.sh activation
+LILT_TIMING=1 LILT_WARM_ONLY=1 SAMPLES=25 ./scripts/bench.sh activation
+CARGO_BUILD_BUILD_DIR="$PWD/target" ./scripts/test-wayland.sh
+cargo +stable test --locked --release --bin lilt-ui render_soak -- --ignored --nocapture
+```
+
+Raw logs are local under `measurements/branches/`. The primary comparison
+uses `main-probe-repeat-*`, `tiny-original-repeat-*` and `tiny-final-*`.
+The reversed runs use `*-reverse-*`. The five search runs use `*-search-1`
+through `*-search-5`. The pre-change test harness was built with matching
+probe counters. The historical installed-service numbers below describe
+an earlier version. This comparison did not install a launcher or change
+the shortcut, service, GNOME Shell configuration or extension settings.
+
+## Historical measurements
+
 Measurements were taken in the local Wayland session with the locked pure-Rust release and probe builds described in the [README](../README.md). Raw samples are under `measurements/` (ignored by Git); current files are named `rust-*.txt`. Earlier GTK/GIO files are retained locally for comparison only.
 
 | Metric | Engineering target | Current measured result | Previous GTK baseline |
