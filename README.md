@@ -6,6 +6,23 @@ A keyboard-driven application launcher for GNOME on Wayland, written in Rust.
 
 Type an app name or abbreviation, use **↑** and **↓** to move through results, and press **Enter** to launch. **Esc** or switching focus closes the panel. Lilt keeps no query history.
 
+## Compatibility
+
+**Current build · 0.1.0 · x86-64 Linux · Wayland**
+
+| OS or desktop environment | Status |
+| --- | --- |
+| Ubuntu 26.04.1 LTS, GNOME Shell 50.1, Wayland | Tested on x86-64 in both on-demand and resident modes, including 125% display scaling. |
+| Other Linux distributions with GNOME on Wayland, including Fedora, Debian and Arch Linux | Untested. Build from source on the target system and check the runtime requirements below. |
+| KDE Plasma on Wayland, Sway, Hyprland and other Wayland compositors | Untested. Requires xdg-shell, shared-memory buffers and a keyboard seat. Configure the shortcut in your compositor. Focus and placement may vary. |
+| X11-only sessions, including GNOME on Xorg | Unsupported. Lilt requires a Wayland display. |
+| ARM64 and other CPU architectures | The current binaries are x86-64 only. Other source builds are untested. |
+| Native Windows and macOS | Unsupported. |
+
+**Binary compatibility.** The current Ubuntu build of `lilt-ui` references `GLIBC_2.43` and requires glibc 2.43 or newer. On older systems, build both executables locally. The x86-64 GNU/Linux release profile uses packed relative relocations, which require a compatible linker and loader (glibc 2.36 or newer). Individual builds can require newer symbols.
+
+**Runtime requirements.** Install `libxkbcommon`, the `gio` command for launching apps and a supported UI font such as Cantarell or DejaVu Sans. You can set `LILT_FONT` to a font file. SVG icons use `rsvg-convert`. Resident mode needs a D-Bus session bus. The optional login service uses systemd.
+
 ## How it works
 
 - **On demand** runs only while the panel is open. The optional resident keeps the search index and bounded caches in memory, then releases the Wayland surface and pixel buffer on dismissal.
@@ -29,7 +46,7 @@ For a global hotkey, follow [per-user installation and Alt+Space](#per-user-inst
 
 Cargo schedules one build job at a time. Development builds are incremental with debug symbols disabled. See [build profiles and trade-offs](docs/engineering.md#build-profiles-and-trade-offs).
 
-The target is Ubuntu 26.04 on x86-64 with GNOME 50.1 Wayland and stable Rust. The x86-64 GNU/Linux release uses packed relative relocations and needs a compatible linker and loader (glibc 2.36 or newer). Other Linux systems need a C toolchain and linker, `libxkbcommon` development files, a Wayland session and a user bus. GTK, GLib, GIO and Cairo development headers are **not** build dependencies of Lilt. The launcher calls `/usr/bin/gio launch` only when you choose an application, and calls `rsvg-convert` on demand for SVG icons. The commands assume rustup and Cargo's normal `target/` directory.
+Build with stable Rust, a C toolchain, a compatible linker, `pkg-config` and the `libxkbcommon` development files. The commands below assume rustup and Cargo’s default `target/` directory. See [Compatibility](#compatibility) for runtime requirements.
 
 Only if prerequisites are missing, these Ubuntu packages cover the build, optional SVG conversion and validation tools.
 
