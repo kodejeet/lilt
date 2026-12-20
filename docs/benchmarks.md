@@ -111,6 +111,27 @@ reactivation and release of shared-memory mappings. Rendering checks cover
 and ten active extensions, including Blur My Shell version 80. This is a
 status check. Individual extension behavior was not exhaustively tested.
 
+Verification added on December 20, 2026 extended coverage without changing the
+release profile or the historical measurements above. Renderer regression
+tests assert visible text pixels for app names, placeholder, query and Escape
+state, compare deterministic 6/7/8-row, selection, empty-results and
+launch-error goldens under `tests/fixtures/render/`, check caret visibility and
+reject blank-gap, corrupt and oversized font files. `xkbcommon` tests build
+real US, US-international, French, German and Russian keymaps and cover dead
+keys, compose, AltGr, numpad Enter, Escape, repeat and editing shortcuts;
+bounded clipboard tests and an opt-in live clipboard test cover `Ctrl+V`.
+Private-fixture tests exercise real desktop entries (including terminal,
+D-Bus-activatable, localized, Flatpak and Snap entries, symlinks, unreadable,
+malformed and oversized files), catalog refresh, `gio launch` helpers,
+install/upgrade/uninstall lifecycle and fake-bus service failure/restart
+paths. `scripts/test-scales.sh` exercises 100%, 125%, 150% and 200% fractional
+scales in a private headless Mutter session, and `scripts/test-wayland.sh`
+reruns the live resident/one-shot/keyboard checks. Clean Debian 13, Fedora 45,
+Arch Linux and openSUSE Tumbleweed containers built the release binaries and
+passed the full non-ignored test suite with locked stable Rust 1.95.0; only
+Ubuntu 26.04 had a live GNOME Wayland session. These checks validate the
+current tree and do not alter the measured benchmark results above.
+
 ```sh
 ./scripts/release.sh
 stat -c '%s %n' target/release/lilt target/release/lilt-ui
@@ -119,6 +140,11 @@ LILT_MEMORY=1 SAMPLES=20 IDLE_SECONDS=12 ./scripts/bench.sh activation
 LILT_TIMING=1 LILT_WARM_ONLY=1 SAMPLES=25 ./scripts/bench.sh activation
 CARGO_BUILD_BUILD_DIR="$PWD/target" ./scripts/test-wayland.sh
 cargo +stable test --locked --release --bin lilt-ui render_soak -- --ignored --nocapture
+cargo +stable test --locked --all-targets
+./scripts/test-scales.sh
+desktop-file-validate packaging/local.lilt.Launcher.desktop
+# Regenerate the deterministic renderer goldens after an intentional change:
+LILT_UPDATE_GOLDENS=1 cargo +stable test --locked --bin lilt-ui ui::draw::tests::golden_snapshots
 ```
 
 Raw logs are local under `measurements/branches/`. The primary comparison

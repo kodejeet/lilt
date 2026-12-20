@@ -16,8 +16,9 @@ if [[ $binary =~ [[:cntrl:]] || $binary == *['"\$%`=']* ]]; then
     exit 1
 fi
 check_ownership
-if [[ ${1:-} == --with-service && -f $unit ]]; then
-    cmp -s packaging/lilt.service "$unit" || { echo "Modified unit: $unit" >&2; exit 1; }
+if [[ ${1:-} == --with-service && -f $unit ]] && ! same_contents packaging/lilt.service "$unit"; then
+    echo "Modified unit: $unit" >&2
+    exit 1
 fi
 
 mkdir -p -- "$(dirname -- "$binary")" "$(dirname -- "$desktop")" "$(dirname -- "$settings")"

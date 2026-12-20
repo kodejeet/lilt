@@ -1,8 +1,8 @@
 //! Software-rendered midnight launcher panel. Everything is drawn into a
 //! small shared-memory pixmap with tiny-skia and a single cached UI font.
 use super::icons;
-use lilt::search::Index;
-use std::{borrow::Cow, collections::HashMap, fs, path::PathBuf};
+use lilt::{limited, search::Index};
+use std::{borrow::Cow, collections::HashMap, path::PathBuf};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut,
     PremultipliedColorU8, Rect, Stroke, Transform,
@@ -15,11 +15,18 @@ pub const ROW: u32 = 34;
 pub const LIST_PAD: u32 = 5;
 pub const MESSAGE_HEIGHT: u32 = 70;
 
+/// Keep a corrupted or unusually large font file from being loaded wholesale.
+const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GLYPH_SIDE: u32 = 512;
+const MAX_GLYPH_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GLYPHS: usize = 512;
+
 const BG: (u8, u8, u8) = (40, 33, 44);
 const HEADER_BG: (u8, u8, u8) = (37, 30, 41);
 const FIELD_BG: (u8, u8, u8) = (34, 28, 38);
 const FIELD_BORDER: (u8, u8, u8) = (144, 126, 155);
 const SELECTION: (u8, u8, u8) = (76, 57, 94);
+const SELECTED_ROW: (u8, u8, u8) = (53, 43, 62);
 const ACCENT: (u8, u8, u8) = (194, 137, 234);
 const PINK: (u8, u8, u8) = (245, 127, 207);
 const SEPARATOR: (u8, u8, u8) = (92, 81, 105);
@@ -36,6 +43,7 @@ pub struct Frame<'a> {
     pub scale: f32,
     pub query: &'a str,
     pub query_selected: bool,
+    pub caret_visible: bool,
     pub hits: &'a [Option<usize>; lilt::search::MAX_RESULTS],
     pub index: &'a Index,
     pub selected: usize,
@@ -134,7 +142,7 @@ fn rasterize_glyph(face: &Face<'_>, character: char, px: f32) -> (Metrics, Vec<u
     let bottom = bounds.bottom().ceil() as i32 + 1;
     let width = (right - left).max(0) as u32;
     let height = (bottom - top).max(0) as u32;
-    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+    if width == 0 || height == 0 || width > MAX_GLYPH_SIDE || height > MAX_GLYPH_SIDE {
         return (Metrics::zero(advance_width), Vec::new());
     }
 
@@ -189,6 +197,7 @@ pub struct Renderer {
     ascender: f32,
     descender: f32,
     glyphs: HashMap<(char, u32), Glyph>,
+    glyph_bytes: usize,
 }
 
 impl Renderer {
@@ -205,29 +214,36 @@ impl Renderer {
         ]);
         let mut last_error = "no UI font found".to_owned();
         for path in candidates {
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            match Face::parse(&bytes, 0) {
-                Ok(face) => {
-                    if font_draws(&bytes) {
-                        let units_per_em = face.units_per_em() as f32;
-                        let ascender = face.ascender() as f32;
-                        let descender = face.descender() as f32;
-                        return Ok(Self {
-                            font: bytes,
-                            units_per_em,
-                            ascender,
-                            descender,
-                            glyphs: HashMap::new(),
-                        });
-                    }
-                    last_error = format!("{}: font has no visible glyph outlines", path.display());
-                }
+            match Self::from_font_file(&path) {
+                Ok(renderer) => return Ok(renderer),
                 Err(error) => last_error = format!("{}: {error}", path.display()),
             }
         }
         Err(format!("could not load a UI font ({last_error})"))
+    }
+
+    fn from_font_file(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = limited::read_file_limited(path, MAX_FONT_BYTES)
+            .map_err(|error| format!("could not read font: {error}"))?;
+        Self::from_font_bytes(bytes)
+    }
+
+    fn from_font_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        let face = Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        if !font_draws(&bytes) {
+            return Err("font has no visible glyph outlines".into());
+        }
+        let units_per_em = face.units_per_em() as f32;
+        let ascender = face.ascender() as f32;
+        let descender = face.descender() as f32;
+        Ok(Self {
+            font: bytes,
+            units_per_em,
+            ascender,
+            descender,
+            glyphs: HashMap::new(),
+            glyph_bytes: 0,
+        })
     }
 
     fn line_metrics(&self, px: f32) -> (f32, f32) {
@@ -247,13 +263,19 @@ impl Renderer {
         }
         // Keep the warm cache useful for the default panel and queries while
         // preventing arbitrary query text from growing it without bound.
-        if self.glyphs.len() >= 512 {
+        if self.glyphs.len() >= MAX_GLYPHS {
             self.glyphs.clear();
+            self.glyph_bytes = 0;
         }
         let Ok(face) = Face::parse(&self.font, 0) else {
             return;
         };
         let (metrics, bitmap) = rasterize_glyph(&face, c, px);
+        if self.glyph_bytes.saturating_add(bitmap.len()) > MAX_GLYPH_CACHE_BYTES {
+            self.glyphs.clear();
+            self.glyph_bytes = 0;
+        }
+        self.glyph_bytes += bitmap.len();
         self.glyphs.insert(key, Glyph { metrics, bitmap });
     }
 
@@ -464,8 +486,8 @@ impl Renderer {
                 Align::Left,
             )
         };
-        // Static caret while the search field owns keyboard focus.
-        if !frame.query.is_empty() && !frame.query_selected {
+        // Blinking caret while the search field owns keyboard focus.
+        if !frame.query.is_empty() && !frame.query_selected && frame.caret_visible {
             let caret_x = text_x + entry;
             if caret_x + 1.5 * s < text_right {
                 fill_rect(
@@ -530,6 +552,24 @@ impl Renderer {
             let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
             let center_y = y + ROW as f32 * 0.5 * s;
             let icon_y = (y + (ROW as f32 - 30.0) * 0.5 * s).round() as i32;
+            let selected = position == frame.selected;
+            if selected
+                && let Some(path) = rounded_rect(
+                    7.0 * s,
+                    y + 1.0 * s,
+                    pixel_width as f32 - 14.0 * s,
+                    (ROW as f32 - 2.0) * s,
+                    6.0 * s,
+                )
+            {
+                pixmap.fill_path(
+                    &path,
+                    &solid(SELECTED_ROW, true),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
             #[cfg(feature = "probe")]
             let icon_start = std::time::Instant::now();
             if let Some(icon) = icons.get(app.icon.as_deref(), icon_size) {
@@ -541,7 +581,6 @@ impl Renderer {
             if std::env::var_os("LILT_TIMING").is_some() {
                 eprintln!("timing icon_us={}", icon_start.elapsed().as_micros());
             }
-            let selected = position == frame.selected;
             let label_baseline = self.baseline(center_y, row_px);
             self.draw_text(
                 pixmap,
@@ -828,6 +867,11 @@ fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lilt::catalog::App;
+    use std::{fs, path::Path};
+
+    const TEST_FONT: &[u8] = include_bytes!("../../tests/fixtures/ui-test.ttf");
+    const BLANK_FONT: &[u8] = include_bytes!("../../tests/fixtures/ui-blank.ttf");
 
     #[test]
     fn band_fill_covers_partial_blocks() {
@@ -838,9 +882,205 @@ mod tests {
         }
     }
 
+    fn fixture_renderer() -> Renderer {
+        Renderer::from_font_bytes(TEST_FONT.to_vec()).expect("visible fixture font")
+    }
+
+    fn fixture_index() -> Index {
+        Index::new(
+            [
+                "Editor",
+                "Terminal",
+                "Files",
+                "Weather",
+                "Calculator",
+                "Settings",
+                "Café",
+                "Music",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| App {
+                id: format!("test-{i}.desktop").into(),
+                name: name.into(),
+                icon: None,
+            })
+            .collect(),
+        )
+    }
+
+    fn render_case(scale: f32, query: &str, rows: usize, selected: usize, failed: bool) -> Pixmap {
+        let index = fixture_index();
+        let hits = if failed {
+            [None; lilt::search::MAX_RESULTS]
+        } else {
+            index.top(query, rows)
+        };
+        let height = super::super::layout_height(&hits);
+        let mut pixmap = Pixmap::new(
+            (WIDTH as f32 * scale).round() as u32,
+            (height as f32 * scale).round() as u32,
+        )
+        .unwrap();
+        let mut renderer = fixture_renderer();
+        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let mut icons = icons::Cache::new(sender);
+        let message = if failed {
+            "Could not launch that application. Try again."
+        } else if hits[0].is_none() {
+            "No matching applications"
+        } else {
+            ""
+        };
+        let frame = Frame {
+            width: WIDTH,
+            height,
+            scale,
+            hits: &hits,
+            index: &index,
+            query,
+            query_selected: false,
+            caret_visible: true,
+            selected,
+            message,
+        };
+        renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
+        pixmap
+    }
+
+    fn changed_in(pixmap: &Pixmap, region: (u32, u32, u32, u32), expected: (u8, u8, u8)) -> usize {
+        let (x0, y0, x1, y1) = region;
+        let base = premultiplied(expected, 255);
+        let mut count = 0;
+        for y in y0..y1.min(pixmap.height()) {
+            for x in x0..x1.min(pixmap.width()) {
+                if pixmap.pixel(x, y).unwrap() != base {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn bright_in(pixmap: &Pixmap, region: (u32, u32, u32, u32)) -> usize {
+        let (x0, y0, x1, y1) = region;
+        let mut count = 0;
+        for y in y0..y1.min(pixmap.height()) {
+            for x in x0..x1.min(pixmap.width()) {
+                let pixel = pixmap.pixel(x, y).unwrap();
+                if pixel.red() >= 240 && pixel.green() >= 238 && pixel.blue() >= 242 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn placeholder_query_escape_and_app_names_render_visible_text() {
+        let placeholder = render_case(1.0, "", 7, 0, false);
+        assert!(
+            changed_in(&placeholder, (44, 10, 220, 30), FIELD_BG) > 30,
+            "placeholder glyphs were blank"
+        );
+        assert_eq!(
+            bright_in(&placeholder, (44, 10, 220, 30)),
+            0,
+            "placeholder should use the dim text color"
+        );
+        assert!(
+            changed_in(&placeholder, (408, 14, 442, 30), FIELD_BG) > 12,
+            "Esc label glyphs were blank"
+        );
+
+        let query = render_case(1.0, "Editor", 7, 0, false);
+        assert!(
+            bright_in(&query, (44, 10, 150, 30)) > 20,
+            "query glyphs were blank"
+        );
+
+        for rows in 6..=8 {
+            let frame = render_case(1.0, "", rows, 2, false);
+            let mut checked = 0;
+            for row in 0..rows {
+                let y = HEADER + 1 + LIST_PAD + row as u32 * ROW;
+                let background = if row == 2 { SELECTED_ROW } else { BG };
+                let changed = changed_in(&frame, (72, y + 8, 420, y + 26), background);
+                assert!(changed > 12, "application name in row {row} was blank");
+                checked += 1;
+            }
+            assert_eq!(checked, rows);
+        }
+    }
+
+    #[test]
+    fn caret_is_drawn_only_when_visible() {
+        let index = fixture_index();
+        let hits = index.top("Editor", 7);
+        let height = super::super::layout_height(&hits);
+        let render = |caret_visible: bool| {
+            let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
+            let mut renderer = fixture_renderer();
+            let (sender, _receiver) =
+                smithay_client_toolkit::reexports::calloop::channel::channel();
+            let mut icons = icons::Cache::new(sender);
+            let frame = Frame {
+                width: WIDTH,
+                height,
+                scale: 1.0,
+                hits: &hits,
+                index: &index,
+                query: "Editor",
+                query_selected: false,
+                caret_visible,
+                selected: 0,
+                message: "",
+            };
+            renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
+            pixmap
+        };
+        let visible = render(true);
+        let hidden = render(false);
+        assert!(
+            bright_in(&visible, (90, 10, 140, 30)) > bright_in(&hidden, (90, 10, 140, 30)),
+            "caret produced no extra text pixels"
+        );
+    }
+
+    #[test]
+    fn golden_snapshots_cover_layout_selection_empty_and_error_states() {
+        let cases = [
+            ("rows6", 6, "", 2, false),
+            ("rows7-selected", 7, "", 4, false),
+            ("rows8", 8, "", 7, false),
+            ("empty-results", 7, "zzzz", 0, false),
+            ("launch-error", 7, "editor", 0, true),
+        ];
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render");
+        if std::env::var_os("LILT_UPDATE_GOLDENS").is_some() {
+            fs::create_dir_all(&directory).unwrap();
+        }
+        for (name, rows, query, selected, failed) in cases {
+            let rendered = render_case(1.0, query, rows, selected, failed);
+            let path = directory.join(format!("{name}.png"));
+            if std::env::var_os("LILT_UPDATE_GOLDENS").is_some() {
+                fs::write(&path, rendered.encode_png().unwrap()).unwrap();
+            }
+            let encoded = fs::read(&path)
+                .unwrap_or_else(|error| panic!("missing golden {}: {error}", path.display()));
+            let golden = Pixmap::decode_png(&encoded).expect("valid golden PNG");
+            assert_eq!(
+                (rendered.width(), rendered.height()),
+                (golden.width(), golden.height()),
+                "{name} dimensions changed"
+            );
+            assert_eq!(rendered.data(), golden.data(), "{name} pixels changed");
+        }
+    }
+
     #[test]
     fn fitting_does_not_rasterize_the_hidden_suffix() {
-        let mut renderer = Renderer::new().unwrap();
+        let mut renderer = fixture_renderer();
         let (short, _) = renderer.fit_text("Editor", 15.0, 320.0);
         assert!(matches!(short, Cow::Borrowed("Editor")));
         let label = "é".repeat(1000) + "W";
@@ -850,24 +1090,15 @@ mod tests {
     }
 
     fn render_frames(scale: f32, rows: usize, repeats: usize) {
-        use lilt::catalog::App;
-        let index = Index::new(
-            (0..8)
-                .map(|i| App {
-                    id: format!("test-{i}.desktop").into(),
-                    name: format!("Editor Café {i}").into(),
-                    icon: None,
-                })
-                .collect(),
-        );
-        let hits = index.top("ed", rows);
+        let index = fixture_index();
+        let hits = index.top("", rows);
         let height = super::super::layout_height(&hits);
         let mut pixmap = Pixmap::new(
             (WIDTH as f32 * scale).round() as u32,
             (height as f32 * scale).round() as u32,
         )
         .unwrap();
-        let mut renderer = Renderer::new().expect("visible system font");
+        let mut renderer = fixture_renderer();
         let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
         let mut icons = icons::Cache::new(sender);
         let mut frame = Frame {
@@ -876,8 +1107,9 @@ mod tests {
             scale,
             hits: &hits,
             index: &index,
-            query: "ed",
+            query: "",
             query_selected: false,
+            caret_visible: true,
             selected: 0,
             message: "",
         };
@@ -893,7 +1125,12 @@ mod tests {
             let mut selected_indicators = 0;
             for j in 0..rows {
                 let y = ((HEADER + 1 + LIST_PAD + j as u32 * ROW + ROW / 2) as f32 * scale) as u32;
-                assert_eq!(pixmap.pixel(left, y).unwrap(), premultiplied(BG, 255));
+                let expected = if j == frame.selected {
+                    SELECTED_ROW
+                } else {
+                    BG
+                };
+                assert_eq!(pixmap.pixel(left, y).unwrap(), premultiplied(expected, 255));
                 let row_pixels = pixmap
                     .pixels()
                     .chunks_exact(pixmap.width() as usize)
@@ -911,7 +1148,6 @@ mod tests {
             }
             assert_eq!(selected_indicators, 1);
         }
-        // Bright text pixels in the label box, away from the fallback icon.
         let w = pixmap.width() as usize;
         assert!(
             pixmap
@@ -950,7 +1186,84 @@ mod tests {
     }
 
     #[test]
-    fn renderer_loads_a_font_with_visible_glyphs() {
+    fn renderer_accepts_visible_fonts_and_rejects_blank_or_corrupt_fonts() {
+        let renderer = fixture_renderer();
+        assert!(font_draws(&renderer.font));
+        let blank = Renderer::from_font_bytes(BLANK_FONT.to_vec())
+            .err()
+            .expect("blank glyph outlines must be rejected");
+        assert!(blank.contains("no visible glyph outlines"), "{blank}");
+        assert!(font_draws_test(BLANK_FONT, false));
+        assert!(Renderer::from_font_bytes(b"not a font".to_vec()).is_err());
+        assert!(Renderer::from_font_bytes(Vec::new()).is_err());
+    }
+
+    fn font_draws_test(data: &[u8], expected: bool) -> bool {
+        font_draws(data) == expected
+    }
+
+    #[test]
+    fn oversized_and_corrupt_font_files_are_rejected_without_reading_them_all() {
+        let root = std::env::temp_dir().join(format!("lilt-font-limit-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let large = root.join("large.ttf");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_FONT_BYTES as u64 + 1)
+            .unwrap();
+        let error = Renderer::from_font_file(&large)
+            .err()
+            .expect("oversized font rejected");
+        assert!(error.contains("exceeds"), "{error}");
+        let corrupt = root.join("corrupt.ttf");
+        fs::write(&corrupt, b"\x00\x01\x02definitely not a font").unwrap();
+        assert!(Renderer::from_font_file(&corrupt).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_icon_helper_keeps_neutral_fallback_pixels() {
+        let index = Index::new(vec![App {
+            id: "missing.desktop".into(),
+            name: "Missing icon".into(),
+            icon: Some("lilt-test-no-such-icon-xyz".into()),
+        }]);
+        let hits = index.top("", 7);
+        let height = super::super::layout_height(&hits);
+        let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
+        let mut renderer = fixture_renderer();
+        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let mut icons = icons::Cache::new(sender);
+        let frame = Frame {
+            width: WIDTH,
+            height,
+            scale: 1.0,
+            hits: &hits,
+            index: &index,
+            query: "",
+            query_selected: false,
+            caret_visible: true,
+            selected: 0,
+            message: "",
+        };
+        renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
+        let fallback = premultiplied(ICON_FALLBACK, 255);
+        let mut painted = 0;
+        for y in HEADER + 1 + LIST_PAD..HEADER + 1 + LIST_PAD + ROW {
+            for x in 38..68 {
+                if pixmap.pixel(x, y).unwrap() == fallback {
+                    painted += 1;
+                }
+            }
+        }
+        assert!(
+            painted > 100,
+            "neutral icon fallback was not drawn ({painted} pixels)"
+        );
+    }
+
+    #[test]
+    fn renderer_loads_a_visible_fixture_font() {
         let renderer = Renderer::new().expect("visible system font");
         assert!(font_draws(&renderer.font));
     }

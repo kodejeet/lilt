@@ -4,7 +4,7 @@ cd -- "$(dirname -- "$0")"
 source scripts/paths.sh
 if (( EUID == 0 )); then echo "Run as your desktop user." >&2; exit 1; fi
 check_ownership
-if [[ -f $unit ]] && cmp -s packaging/lilt.service "$unit"; then
+if [[ -f $unit ]] && same_contents packaging/lilt.service "$unit"; then
     if systemctl --user is-active --quiet lilt.service ||
        systemctl --user is-enabled --quiet lilt.service ||
        [[ -L $config/systemd/user/graphical-session.target.wants/lilt.service ]]; then

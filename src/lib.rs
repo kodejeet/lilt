@@ -1,5 +1,7 @@
 //! The headless part of Lilt. No display server or UI main loop is needed here.
 pub mod catalog;
+#[doc(hidden)]
+pub mod limited;
 pub mod search;
 
 /// Read rollup counters only in probe builds, after taking the latency stamp.

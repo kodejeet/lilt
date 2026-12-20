@@ -1,0 +1,279 @@
+//! Exercise the per-user installer and uninstaller in a copied checkout with
+//! private HOME/XDG directories, without touching the real installation.
+use std::{
+    env, fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
+
+fn copy(source: &Path, destination: &Path) {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::copy(source, destination).unwrap();
+}
+
+fn make_executable(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn write_binary(path: &Path, label: &str) {
+    fs::write(path, format!("#!/bin/sh\necho {label}\nexit 0\n")).unwrap();
+    make_executable(path);
+}
+
+struct Fixture {
+    root: PathBuf,
+    repo: PathBuf,
+    home: PathBuf,
+    data: PathBuf,
+    config: PathBuf,
+}
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let root = env::temp_dir().join(format!("lilt-install-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("target/release")).unwrap();
+        for script in ["install.sh", "uninstall.sh"] {
+            copy(&Path::new(SOURCE).join(script), &repo.join(script));
+            make_executable(&repo.join(script));
+        }
+        copy(
+            &Path::new(SOURCE).join("scripts/paths.sh"),
+            &repo.join("scripts/paths.sh"),
+        );
+        for file in ["local.lilt.Launcher.desktop", "config", "lilt.service"] {
+            copy(
+                &Path::new(SOURCE).join("packaging").join(file),
+                &repo.join("packaging").join(file),
+            );
+        }
+        write_binary(&repo.join("target/release/lilt"), "v1");
+        write_binary(&repo.join("target/release/lilt-ui"), "v1-ui");
+
+        let home = root.join("home");
+        let data = root.join("data");
+        let config = root.join("config");
+        let fakebin = root.join("fakebin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&fakebin).unwrap();
+        let systemctl = fakebin.join("systemctl");
+        fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+        make_executable(&systemctl);
+        Self {
+            root,
+            repo,
+            home,
+            data,
+            config,
+        }
+    }
+
+    fn run(&self, script: &str, args: &[&str]) -> Output {
+        Command::new(self.repo.join(script))
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.join("fakebin").display()),
+            )
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap()
+    }
+
+    fn binary(&self) -> PathBuf {
+        self.home.join(".local/bin/lilt")
+    }
+
+    fn ui_binary(&self) -> PathBuf {
+        self.home.join(".local/bin/lilt-ui")
+    }
+
+    fn desktop(&self) -> PathBuf {
+        self.data.join("applications/local.lilt.Launcher.desktop")
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.config.join("lilt/config")
+    }
+
+    fn unit(&self) -> PathBuf {
+        self.config.join("systemd/user/lilt.service")
+    }
+
+    fn desktop_text(&self) -> String {
+        fs::read_to_string(self.desktop()).unwrap()
+    }
+
+    fn digest(path: &Path) -> String {
+        let output = Command::new("sha256sum").arg(path).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn assert_installed(&self, label: &str, ui_label: &str) {
+        assert!(fs::read_to_string(self.binary()).unwrap().contains(label));
+        assert!(
+            fs::read_to_string(self.ui_binary())
+                .unwrap()
+                .contains(ui_label)
+        );
+        let desktop = self.desktop_text();
+        assert!(
+            desktop.contains(&format!("Exec=\"{}\"", self.binary().display())),
+            "desktop entry does not point at installed dispatcher: {desktop}"
+        );
+        assert!(desktop.contains(&format!(
+            "X-Lilt-SHA256={}",
+            Self::digest(&self.repo.join("target/release/lilt"))
+        )));
+        assert!(desktop.contains(&format!(
+            "X-Lilt-UI-SHA256={}",
+            Self::digest(&self.repo.join("target/release/lilt-ui"))
+        )));
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
+    let fixture = Fixture::new("lifecycle");
+    if fs::metadata(&fixture.root).unwrap().uid() == 0 {
+        eprintln!("skipping: install scripts intentionally refuse root");
+        return;
+    }
+    let packaged_config = fs::read_to_string(Path::new(SOURCE).join("packaging/config")).unwrap();
+    let packaged_unit =
+        fs::read_to_string(Path::new(SOURCE).join("packaging/lilt.service")).unwrap();
+
+    // Clean install without the optional unit.
+    let output = fixture.run("install.sh", &[]);
+    assert!(
+        output.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.assert_installed("v1", "v1-ui");
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        packaged_config
+    );
+    assert!(!fixture.unit().exists());
+
+    // Upgrade replaces both binaries and updates desktop digests but keeps the
+    // existing config untouched.
+    write_binary(&fixture.repo.join("target/release/lilt"), "v2");
+    write_binary(&fixture.repo.join("target/release/lilt-ui"), "v2-ui");
+    let output = fixture.run("install.sh", &[]);
+    assert!(
+        output.status.success(),
+        "upgrade failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.assert_installed("v2", "v2-ui");
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        packaged_config
+    );
+
+    // Modified configuration is preserved by another upgrade.
+    fs::write(fixture.settings(), "results=8\n").unwrap();
+    let output = fixture.run("install.sh", &[]);
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        "results=8\n"
+    );
+
+    // Optional unit install, then a normal uninstall removes the unmodified
+    // unit and binaries while retaining user settings.
+    let output = fixture.run("install.sh", &["--with-service"]);
+    assert!(
+        output.status.success(),
+        "service install failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(fixture.unit()).unwrap(), packaged_unit);
+    let output = fixture.run("uninstall.sh", &[]);
+    assert!(
+        output.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.binary().exists());
+    assert!(!fixture.ui_binary().exists());
+    assert!(!fixture.desktop().exists());
+    assert!(!fixture.unit().exists());
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        "results=8\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Retained your settings"),
+        "uninstall output did not mention retained settings"
+    );
+
+    // A locally modified unit is refused by install --with-service and kept
+    // by uninstall while still removing the binaries and desktop entry.
+    let output = fixture.run("install.sh", &["--with-service"]);
+    assert!(output.status.success());
+    fs::write(fixture.unit(), "modified unit\n").unwrap();
+    fixture.assert_installed("v2", "v2-ui");
+    let output = fixture.run("install.sh", &["--with-service"]);
+    assert!(
+        !output.status.success(),
+        "installer overwrote a modified unit"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Modified unit"),
+        "unexpected refusal: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.unit()).unwrap(),
+        "modified unit\n"
+    );
+    let output = fixture.run("uninstall.sh", &[]);
+    assert!(
+        output.status.success(),
+        "uninstall with modified unit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.unit()).unwrap(),
+        "modified unit\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Keeping modified unit"),
+        "uninstaller did not report keeping modified unit"
+    );
+    assert!(!fixture.binary().exists());
+    assert!(!fixture.ui_binary().exists());
+    assert!(!fixture.desktop().exists());
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        "results=8\n"
+    );
+}

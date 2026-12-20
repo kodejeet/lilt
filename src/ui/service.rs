@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Present,
     Quit,
@@ -310,7 +310,7 @@ fn read_u32(bytes: &[u8], at: usize) -> io::Result<u32> {
     Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Header {
     member: Option<String>,
     interface: Option<String>,
@@ -382,6 +382,7 @@ fn parse_fields(fields: &[u8]) -> io::Result<Header> {
     Ok(header)
 }
 
+#[derive(Debug)]
 struct Message {
     kind: u8,
     serial: u32,
@@ -487,6 +488,10 @@ fn respond_to(stream: &mut UnixStream, serial: &mut u32, message: &Message) -> i
 
 pub fn start(name: &str, sender: Sender<Command>) -> Result<(), String> {
     let path = bus_path().ok_or_else(|| "no session bus address".to_owned())?;
+    start_at(path, name, sender)
+}
+
+fn start_at(path: PathBuf, name: &str, sender: Sender<Command>) -> Result<(), String> {
     let mut stream = UnixStream::connect(path)
         .map_err(|error| format!("could not connect to the session bus: {error}"))?;
     authenticate(&mut stream).map_err(|error| format!("session bus authentication: {error}"))?;
@@ -546,4 +551,327 @@ pub fn start(name: &str, sender: Sender<Command>) -> Result<(), String> {
         })
         .map_err(|error| format!("could not start session bus reader: {error}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay_client_toolkit::reexports::calloop;
+    use std::{
+        os::unix::net::{UnixListener, UnixStream},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    struct FakeBus {
+        path: PathBuf,
+        root: PathBuf,
+    }
+
+    impl FakeBus {
+        fn new(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("lilt-service-{}-{label}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self {
+                path: root.join("bus"),
+                root,
+            }
+        }
+    }
+
+    impl Drop for FakeBus {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn read_line(stream: &mut UnixStream) -> Vec<u8> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).unwrap();
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        line
+    }
+
+    fn handshake(stream: &mut UnixStream) {
+        let auth = read_line(stream);
+        assert!(
+            auth.starts_with(b"\0AUTH EXTERNAL "),
+            "unexpected auth {:?}",
+            String::from_utf8_lossy(&auth)
+        );
+        stream
+            .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+            .unwrap();
+        assert_eq!(read_line(stream), b"BEGIN");
+    }
+
+    fn serve_hello_request(stream: &mut UnixStream, result: u32) -> (Message, Message) {
+        let hello = read_message(stream).unwrap();
+        assert_eq!(hello.header.member.as_deref(), Some("Hello"));
+        write(stream, &reply_message(1, hello.serial, ":1.1")).unwrap();
+        let request = read_message(stream).unwrap();
+        assert_eq!(request.header.member.as_deref(), Some("RequestName"));
+        let mut body = Vec::new();
+        push_u32(&mut body, result);
+        write(
+            stream,
+            &reply_with_body(2, request.serial, ":1.1", "u", &body),
+        )
+        .unwrap();
+        (hello, request)
+    }
+
+    fn incoming(
+        stream: &mut UnixStream,
+        serial: u32,
+        interface: &str,
+        member: &str,
+        signature: Option<&str>,
+        body: &[u8],
+    ) -> Message {
+        let call = message(
+            1,
+            serial,
+            &[
+                Field::Str(1, "/local/lilt/Launcher"),
+                Field::Str(2, interface),
+                Field::Str(3, member),
+                Field::Str(7, ":1.7"),
+            ],
+            signature,
+            body,
+        );
+        write(stream, &call).unwrap();
+        read_message(stream).unwrap()
+    }
+
+    fn dummy_sender() -> (Sender<Command>, calloop::channel::Channel<Command>) {
+        let (sender, channel) = calloop::channel::channel();
+        (sender, channel)
+    }
+
+    fn recv_command(channel: &mut calloop::channel::Channel<Command>) -> Command {
+        let deadline = Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        loop {
+            match channel.try_recv() {
+                Ok(command) => return command,
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(start.elapsed() < deadline, "timed out waiting for service");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("service channel closed"),
+            }
+        }
+    }
+
+    #[test]
+    fn missing_bus_and_rejected_connections_are_reported() {
+        let bus = FakeBus::new("missing");
+        let (sender, _channel) = dummy_sender();
+        let error = start_at(bus.path.clone(), "local.lilt.Test", sender)
+            .expect_err("missing bus socket fails");
+        assert!(error.contains("could not connect"), "{error}");
+
+        let listener = UnixListener::bind(&bus.path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let auth = read_line(&mut stream);
+            assert!(auth.starts_with(b"\0AUTH EXTERNAL "));
+            stream.write_all(b"REJECTED EXTERNAL\r\n").unwrap();
+        });
+        let (sender, _channel) = dummy_sender();
+        let error =
+            start_at(bus.path.clone(), "local.lilt.Test", sender).expect_err("rejected auth fails");
+        assert!(error.contains("session bus authentication"), "{error}");
+        assert!(error.contains("REJECTED"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hello_and_name_request_failures_are_reported() {
+        let bus = FakeBus::new("hello");
+        let listener = UnixListener::bind(&bus.path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            let hello = read_message(&mut stream).unwrap();
+            write(
+                &mut stream,
+                &error_reply(
+                    1,
+                    hello.serial,
+                    ":1.1",
+                    "org.freedesktop.DBus.Error.Failed",
+                    "hello failed",
+                ),
+            )
+            .unwrap();
+        });
+        let (sender, _channel) = dummy_sender();
+        let error =
+            start_at(bus.path.clone(), "local.lilt.Test", sender).expect_err("hello error fails");
+        assert!(error.contains("session bus rejected Hello"), "{error}");
+        assert!(
+            error.contains("org.freedesktop.DBus.Error.Failed"),
+            "{error}"
+        );
+        server.join().unwrap();
+
+        fs::remove_file(&bus.path).unwrap();
+        let listener = UnixListener::bind(&bus.path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            let hello = read_message(&mut stream).unwrap();
+            write(&mut stream, &reply_message(1, hello.serial, ":1.1")).unwrap();
+            let request = read_message(&mut stream).unwrap();
+            write(
+                &mut stream,
+                &error_reply(
+                    2,
+                    request.serial,
+                    ":1.1",
+                    "org.freedesktop.DBus.Error.AccessDenied",
+                    "name denied",
+                ),
+            )
+            .unwrap();
+        });
+        let (sender, _channel) = dummy_sender();
+        let error =
+            start_at(bus.path.clone(), "local.lilt.Test", sender).expect_err("name error fails");
+        assert!(
+            error.contains("could not request local.lilt.Test"),
+            "{error}"
+        );
+        assert!(error.contains("AccessDenied"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn occupied_name_is_rejected_without_queueing() {
+        let bus = FakeBus::new("occupied");
+        let listener = UnixListener::bind(&bus.path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            let hello = read_message(&mut stream).unwrap();
+            write(&mut stream, &reply_message(1, hello.serial, ":1.1")).unwrap();
+            let request = read_message(&mut stream).unwrap();
+            assert_eq!(request.header.member.as_deref(), Some("RequestName"));
+            let mut exists = Vec::new();
+            push_u32(&mut exists, 2); // DBUS_REQUEST_NAME_REPLY_EXISTS
+            write(
+                &mut stream,
+                &reply_with_body(2, request.serial, ":1.1", "u", &exists),
+            )
+            .unwrap();
+        });
+        let (sender, _channel) = dummy_sender();
+        let error =
+            start_at(bus.path.clone(), "local.lilt.Test", sender).expect_err("occupied name fails");
+        assert!(error.contains("already owned"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_dbus_message_is_rejected() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let mut header = Vec::new();
+        header.extend_from_slice(b"l\x01\x00\x01");
+        push_u32(&mut header, 0);
+        push_u32(&mut header, 1);
+        push_u32(&mut header, (1 << 20) + 1);
+        writer.write_all(&header).unwrap();
+        let error = read_message(&mut reader).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn service_serves_requests_then_accepts_restart() {
+        let bus = FakeBus::new("lifecycle");
+        let listener = UnixListener::bind(&bus.path).unwrap();
+        let server = thread::spawn(move || {
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handshake(&mut stream);
+                let (_, request) = serve_hello_request(&mut stream, 1);
+                assert_eq!(request.header.member.as_deref(), Some("RequestName"));
+
+                let reply = incoming(&mut stream, 10, APP_INTERFACE, "Activate", None, &[]);
+                assert_eq!(reply.kind, 2);
+                assert_eq!(reply.header.reply_serial, Some(10));
+                let reply = incoming(&mut stream, 11, APP_INTERFACE, "Open", None, &[]);
+                assert_eq!(reply.kind, 2);
+                let reply = incoming(&mut stream, 12, APP_INTERFACE, "ActivateAction", None, &[]);
+                assert_eq!(reply.kind, 2);
+
+                let reply = incoming(
+                    &mut stream,
+                    13,
+                    "org.freedesktop.DBus.Peer",
+                    "Ping",
+                    None,
+                    &[],
+                );
+                assert_eq!(reply.kind, 2);
+                let reply = incoming(
+                    &mut stream,
+                    14,
+                    "org.freedesktop.DBus.Peer",
+                    "GetMachineId",
+                    None,
+                    &[],
+                );
+                assert_eq!(reply.kind, 2);
+                let reply = incoming(
+                    &mut stream,
+                    15,
+                    "org.freedesktop.DBus.Introspectable",
+                    "Introspect",
+                    None,
+                    &[],
+                );
+                assert_eq!(reply.kind, 2);
+                assert!(
+                    String::from_utf8_lossy(&reply.body).contains("org.freedesktop.Application")
+                );
+
+                let reply = incoming(&mut stream, 16, APP_INTERFACE, "NotAMethod", None, &[]);
+                assert_eq!(reply.kind, 3);
+                assert_eq!(
+                    reply.header.error_name.as_deref(),
+                    Some("org.freedesktop.DBus.Error.UnknownMethod")
+                );
+                // Closing the bus connection makes the service request exit.
+                drop(stream);
+                eprintln!("completed fake bus connection {connection}");
+            }
+        });
+
+        for pass in 0..2 {
+            let (sender, mut channel) = dummy_sender();
+            start_at(bus.path.clone(), "local.lilt.Test", sender).unwrap();
+            // Three application methods each wake the Wayland loop.
+            assert_eq!(recv_command(&mut channel), Command::Present);
+            assert_eq!(recv_command(&mut channel), Command::Present);
+            assert_eq!(recv_command(&mut channel), Command::Present);
+            assert_eq!(recv_command(&mut channel), Command::Quit);
+            eprintln!("service lifecycle pass {pass} complete");
+        }
+        server.join().unwrap();
+    }
 }

@@ -178,6 +178,7 @@ dependencies = [
  "tiny-skia",
  "ttf-parser",
  "unicode-normalization",
+ "xkbcommon",
 ]
 
 [[package]]

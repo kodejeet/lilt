@@ -2,14 +2,18 @@
 //! Raster icons are cached as premultiplied RGBA; SVG files are converted by
 //! the system rsvg-convert on first use on a short-lived worker thread so a
 //! cold panel never waits for a subprocess before its first frame.
-use lilt::catalog::data_dirs;
+use lilt::{catalog::data_dirs, limited};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc::{self, TryRecvError},
     thread,
+    time::{Duration, Instant},
 };
 use tiny_skia::Pixmap;
 
@@ -18,6 +22,16 @@ use tiny_skia::Pixmap;
 /// conversions reserve their target bitmap size.
 const CACHE_LIMIT: usize = 96;
 const CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+// Bound every external input before allocating decoded pixels or output.
+const MAX_THEME_BYTES: usize = 64 * 1024;
+const MAX_ICON_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SVG_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_SVG_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ICON_SIDE: u32 = 2048;
+const MAX_ICON_PIXELS: u64 = 4 * 1024 * 1024;
+const MAX_ICON_REQUEST: u32 = 512;
+const SVG_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Icon {
     pub width: u32,
@@ -202,7 +216,7 @@ fn visit_theme(
     else {
         return;
     };
-    let Ok(text) = fs::read_to_string(index) else {
+    let Ok(text) = limited::read_to_string_limited(&index, MAX_THEME_BYTES) else {
         return;
     };
     for line in text.lines() {
@@ -306,27 +320,180 @@ fn icon_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let length = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
+    if length != 13 {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn decode_png_limited(bytes: &[u8]) -> Option<Pixmap> {
+    let (width, height) = png_dimensions(bytes)?;
+    if width == 0
+        || height == 0
+        || width > MAX_ICON_SIDE
+        || height > MAX_ICON_SIDE
+        || u64::from(width) * u64::from(height) > MAX_ICON_PIXELS
+    {
+        return None;
+    }
+    Pixmap::decode_png(bytes).ok()
+}
+
 fn load_png(path: &Path, size: u32) -> Option<Icon> {
-    let bytes = fs::read(path).ok()?;
-    let pixmap = Pixmap::decode_png(&bytes).ok()?;
+    if size == 0 || size > MAX_ICON_REQUEST {
+        return None;
+    }
+    let bytes = limited::read_file_limited(path, MAX_ICON_INPUT_BYTES).ok()?;
+    let pixmap = decode_png_limited(&bytes)?;
     Some(resize(pixmap, size))
 }
 
 fn rasterize_svg(path: &Path, size: u32) -> Option<Icon> {
+    if size == 0 || size > MAX_ICON_REQUEST {
+        return None;
+    }
     let bytes = svg_png(path, size)?;
-    let pixmap = Pixmap::decode_png(&bytes).ok()?;
+    let pixmap = decode_png_limited(&bytes)?;
     Some(resize(pixmap, size))
 }
 
 fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
+    svg_png_from(
+        OsStr::new("rsvg-convert"),
+        path,
+        size,
+        MAX_SVG_OUTPUT_BYTES,
+        SVG_TIMEOUT,
+    )
+}
+
+fn wait_deadline(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn collect_svg_output(
+    child: &mut Child,
+    receiver: &mpsc::Receiver<Option<Vec<u8>>>,
+    deadline: Instant,
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    let mut received = None;
+    loop {
+        if received.is_none() {
+            match receiver.try_recv() {
+                Ok(result) => received = Some(result),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return None,
+            }
+        }
+        if let Some(result) = received {
+            let data = result?;
+            let status = wait_deadline(child, deadline)?;
+            return (status.success() && data.len() <= max_output).then_some(data);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                return match receiver.recv_timeout(remaining) {
+                    Ok(Some(data)) if status.success() && data.len() <= max_output => Some(data),
+                    _ => None,
+                };
+            }
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn svg_png_from(
+    program: &OsStr,
+    path: &Path,
+    size: u32,
+    max_output: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SVG_INPUT_BYTES as u64 {
+        return None;
+    }
     // With no `-o`, rsvg-convert writes the PNG to stdout. `-o -` would be
     // taken literally as a file named "-" in the service working directory.
-    let output = Command::new("rsvg-convert")
+    let mut child = Command::new(program)
         .args(["-w", &size.to_string(), "-h", &size.to_string()])
         .arg(path)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    output.status.success().then_some(output.stdout)
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::Builder::new()
+        .name("lilt-svg-read".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut file = stdout;
+            let mut data = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        let _ = sender.send((data.len() <= max_output).then_some(data));
+                        break;
+                    }
+                    Ok(count) => {
+                        if data.len().saturating_add(count) > max_output {
+                            let _ = sender.send(None);
+                            break;
+                        }
+                        data.extend_from_slice(&buffer[..count]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        let _ = sender.send(None);
+                        break;
+                    }
+                }
+            }
+        });
+    if reader.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let deadline = Instant::now().checked_add(timeout)?;
+    let result = collect_svg_output(&mut child, &receiver, deadline, max_output);
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(reader);
+    result
 }
 
 fn resize(source: Pixmap, size: u32) -> Icon {
@@ -482,6 +649,163 @@ mod tests {
         assert_eq!(pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(pixel(2, 0), [0, 0, 255, 255]);
         assert_eq!(pixel(1, 1), [128, 0, 128, 255]);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lilt-icons-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn corrupt_over_and_huge_png_inputs_are_rejected() {
+        let root = temp_dir("png");
+        let corrupt = root.join("corrupt.png");
+        fs::write(&corrupt, b"\x89PNG\r\n\x1a\nnot a png").unwrap();
+        assert!(load_png(&corrupt, 32).is_none());
+        assert!(decode_png_limited(b"not a png").is_none());
+
+        let mut huge_header = vec![0u8; 33];
+        huge_header[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        huge_header[8..12].copy_from_slice(&13u32.to_be_bytes());
+        huge_header[12..16].copy_from_slice(b"IHDR");
+        huge_header[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        huge_header[20..24].copy_from_slice(&20u32.to_be_bytes());
+        assert!(decode_png_limited(&huge_header).is_none());
+
+        let large = root.join("large.png");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_ICON_INPUT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(load_png(&large, 32).is_none());
+
+        let mut pixmap = Pixmap::new(2, 2).unwrap();
+        pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let valid = root.join("valid.png");
+        fs::write(&valid, pixmap.encode_png().unwrap()).unwrap();
+        assert!(load_png(&valid, 0).is_none());
+        assert!(load_png(&valid, MAX_ICON_REQUEST + 1).is_none());
+        let icon = load_png(&valid, 1).expect("small valid PNG decodes");
+        assert_eq!((icon.width, icon.height), (1, 1));
+        assert_eq!(icon.pixels, [255, 0, 0, 255]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_converter_oversized_output_timeout_and_large_svg_are_bounded() {
+        let root = temp_dir("svg");
+        let source = root.join("source.svg");
+        fs::write(
+            &source,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"##,
+        )
+        .unwrap();
+
+        assert!(
+            svg_png_from(
+                OsStr::new("definitely-missing-rsvg-convert"),
+                &source,
+                16,
+                1024,
+                Duration::from_millis(100),
+            )
+            .is_none(),
+            "missing rsvg-convert must fall back to no icon"
+        );
+
+        let large = root.join("large.svg");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_SVG_INPUT_BYTES as u64 + 1)
+            .unwrap();
+        let marker = root.join("invoked");
+        let fake = root.join("fake-rsvg");
+        script(
+            &fake,
+            &format!(
+                "#!/bin/sh\n/bin/echo ran > {}\n/bin/printf 'not a png'\n",
+                marker.display()
+            ),
+        );
+        assert!(
+            svg_png_from(fake.as_os_str(), &large, 16, 1024, Duration::from_secs(1),).is_none()
+        );
+        assert!(
+            !marker.exists(),
+            "oversized SVG must be rejected before spawning"
+        );
+
+        let noisy = root.join("noisy-rsvg");
+        script(&noisy, "#!/bin/sh\nexec /bin/cat /dev/zero\n");
+        assert!(
+            svg_png_from(noisy.as_os_str(), &source, 16, 16, Duration::from_secs(2),).is_none(),
+            "converter output over the limit is rejected"
+        );
+
+        let hung = root.join("hung-rsvg");
+        script(&hung, "#!/bin/sh\nexec /bin/sleep 5\n");
+        let started = Instant::now();
+        assert!(
+            svg_png_from(
+                hung.as_os_str(),
+                &source,
+                16,
+                1024,
+                Duration::from_millis(120),
+            )
+            .is_none()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung converter was not killed promptly"
+        );
+
+        let corrupt_output =
+            svg_png_from(fake.as_os_str(), &source, 16, 1024, Duration::from_secs(1))
+                .expect("fake converter emits output");
+        assert!(marker.exists());
+        assert!(
+            decode_png_limited(&corrupt_output).is_none(),
+            "corrupt converter output must be rejected"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn oversized_corrupt_and_cyclic_theme_indexes_stop_safely() {
+        let root = temp_dir("themes");
+        let huge = root.join("Huge");
+        fs::create_dir_all(&huge).unwrap();
+        let mut huge_text = String::from("[Icon Theme]\nName=Huge\nInherits=Parent\n");
+        huge_text.push_str(&"x".repeat(MAX_THEME_BYTES));
+        fs::write(huge.join("index.theme"), huge_text).unwrap();
+        let bad = root.join("Bad");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("index.theme"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        visit_theme(
+            "Huge",
+            std::slice::from_ref(&root),
+            &mut chain,
+            &mut seen,
+            0,
+        );
+        assert_eq!(chain, ["Huge"]);
+        chain.clear();
+        seen.clear();
+        visit_theme("Bad", std::slice::from_ref(&root), &mut chain, &mut seen, 0);
+        assert_eq!(chain, ["Bad"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

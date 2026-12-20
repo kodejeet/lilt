@@ -15,6 +15,12 @@ for path in "$binary" "$ui_binary" "$desktop" "$settings" "$unit"; do
     fi
 done
 
+# Compare installed files by digest so the scripts only require sha256sum
+# (already needed for ownership checks), not diffutils' cmp.
+same_contents() {
+    [[ $(sha256sum < "$1") == "$(sha256sum < "$2")" ]]
+}
+
 # The generated desktop entry records both installed binaries' digests. Do
 # not replace or remove unrelated programs sharing the short names.
 check_ownership() {

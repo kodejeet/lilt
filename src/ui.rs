@@ -8,6 +8,11 @@ use lilt::search::{Hits, Index, MAX_RESULTS};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
+    data_device_manager::{
+        DataDeviceManagerState,
+        data_device::{DataDevice, DataDeviceHandler},
+        data_offer::{DataOfferHandler, DragOffer},
+    },
     delegate_registry,
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
@@ -15,12 +20,16 @@ use smithay_client_toolkit::{
         calloop::{
             self, EventLoop, LoopHandle,
             channel::{Channel, Event, Sender},
+            timer::{TimeoutAction, Timer},
         },
         calloop_wayland_source::WaylandSource,
         client::{
             Connection, Proxy, QueueHandle,
             globals::{GlobalList, registry_queue_init},
-            protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface},
+            protocol::{
+                wl_data_device, wl_data_device_manager::DndAction, wl_keyboard, wl_output, wl_seat,
+                wl_shm, wl_surface,
+            },
         },
         protocols::wp::{
             fractional_scale::v1::client::{
@@ -47,6 +56,7 @@ use smithay_client_toolkit::{
         slot::{Buffer, SlotPool},
     },
 };
+use std::time::Duration;
 #[cfg(feature = "probe")]
 use std::time::Instant;
 #[cfg(feature = "probe")]
@@ -60,6 +70,19 @@ mod icons;
 mod service;
 
 use draw::{HEADER, LIST_PAD, MESSAGE_HEIGHT, ROW, Renderer, WIDTH};
+
+const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// Bound clipboard reads so a hostile or misbehaving source cannot allocate
+/// without limit. The query itself is capped much lower.
+const MAX_PASTE_BYTES: usize = 64 * 1024;
+const PASTE_MIME_TYPES: &[&str] = &[
+    "text/plain;charset=utf-8",
+    "text/plain;charset=UTF-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+    "TEXT",
+];
 
 #[cfg(feature = "probe")]
 fn now_micros() -> i64 {
@@ -103,6 +126,170 @@ fn delete_last_word(query: &mut String) {
         .find(|&(_, character)| character.is_whitespace())
         .map_or(0, |(index, character)| index + character.len_utf8());
     query.truncate(boundary);
+}
+
+/// Insert typed or pasted text into the single-line query. Pasting maps line
+/// breaks and tabs to spaces, skips other controls and never exceeds the query
+/// limit. Returns true when the query changed.
+fn insert_query_text(query: &mut String, selected: &mut bool, text: &str, paste: bool) -> bool {
+    let mut changed = false;
+    let mut replace = *selected;
+    for raw in text.chars() {
+        let character = if paste && matches!(raw, '\n' | '\r' | '\t') {
+            ' '
+        } else if raw.is_control() {
+            continue;
+        } else {
+            raw
+        };
+        if replace {
+            query.clear();
+            *selected = false;
+            replace = false;
+            changed = true;
+        }
+        if query.chars().count() >= lilt::search::MAX_QUERY {
+            break;
+        }
+        query.push(character);
+        changed = true;
+    }
+    changed
+}
+
+fn pick_paste_mime(mime_types: &[String]) -> Option<String> {
+    for supported in PASTE_MIME_TYPES {
+        if let Some(found) = mime_types
+            .iter()
+            .find(|mime| mime.eq_ignore_ascii_case(supported))
+        {
+            return Some(found.clone());
+        }
+    }
+    mime_types
+        .iter()
+        .find(|mime| mime.to_ascii_lowercase().starts_with("text/plain"))
+        .cloned()
+}
+
+/// Result of interpreting one key event against the query editor. Keeping this
+/// independent of Wayland state lets layout/compose tests exercise the exact
+/// editing rules without opening a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    Ignore,
+    Dismiss,
+    Navigate(isize),
+    Launch,
+    Paste,
+    Edited,
+    SelectionChanged,
+    CaretReset,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_key_action(
+    query: &mut String,
+    query_selected: &mut bool,
+    modifiers: Modifiers,
+    keysym: Keysym,
+    text: Option<&str>,
+    repeat: bool,
+) -> KeyAction {
+    if keysym == Keysym::Escape {
+        return if repeat {
+            KeyAction::Ignore
+        } else {
+            KeyAction::Dismiss
+        };
+    }
+    if keysym == Keysym::Up || keysym == Keysym::KP_Up {
+        return KeyAction::Navigate(-1);
+    }
+    if keysym == Keysym::Down || keysym == Keysym::KP_Down {
+        return KeyAction::Navigate(1);
+    }
+    if keysym == Keysym::Return || keysym == Keysym::KP_Enter {
+        return if repeat {
+            KeyAction::Ignore
+        } else {
+            KeyAction::Launch
+        };
+    }
+    let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.logo;
+    if ctrl {
+        if keysym == Keysym::j || keysym == Keysym::J {
+            return KeyAction::Navigate(1);
+        }
+        if keysym == Keysym::k || keysym == Keysym::K {
+            return KeyAction::Navigate(-1);
+        }
+        if keysym == Keysym::a || keysym == Keysym::A {
+            if !query.is_empty() && !*query_selected {
+                *query_selected = true;
+                return KeyAction::SelectionChanged;
+            }
+            return KeyAction::Ignore;
+        }
+        if keysym == Keysym::u || keysym == Keysym::U {
+            *query_selected = false;
+            if !query.is_empty() {
+                query.clear();
+                return KeyAction::Edited;
+            }
+            return KeyAction::Ignore;
+        }
+        if keysym == Keysym::w
+            || keysym == Keysym::W
+            || keysym == Keysym::BackSpace
+            || keysym == Keysym::Delete
+        {
+            let length = query.len();
+            if *query_selected {
+                query.clear();
+            } else if keysym != Keysym::Delete {
+                delete_last_word(query);
+            }
+            *query_selected = false;
+            return if query.len() != length {
+                KeyAction::Edited
+            } else {
+                KeyAction::CaretReset
+            };
+        }
+        if keysym == Keysym::v || keysym == Keysym::V {
+            return if repeat {
+                KeyAction::Ignore
+            } else {
+                KeyAction::Paste
+            };
+        }
+    }
+    if keysym == Keysym::BackSpace || keysym == Keysym::Delete {
+        if *query_selected {
+            let had_query = !query.is_empty();
+            *query_selected = false;
+            if had_query {
+                query.clear();
+                return KeyAction::Edited;
+            }
+        } else if keysym == Keysym::BackSpace && query.pop().is_some() {
+            return KeyAction::Edited;
+        }
+        return KeyAction::Ignore;
+    }
+    let modifiers_active = modifiers.ctrl || modifiers.alt || modifiers.logo;
+    let Some(text) = text else {
+        return KeyAction::Ignore;
+    };
+    if modifiers_active {
+        return KeyAction::Ignore;
+    }
+    if insert_query_text(query, query_selected, text, false) {
+        KeyAction::Edited
+    } else {
+        KeyAction::Ignore
+    }
 }
 
 fn shm_format(shm: &Shm) -> (wl_shm::Format, bool) {
@@ -230,11 +417,16 @@ struct State {
     shm: Shm,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
+    data_device_manager: Option<DataDeviceManagerState>,
+    data_devices: Vec<DataDevice>,
     conn: Connection,
     qh: QueueHandle<State>,
     loop_handle: LoopHandle<'static, State>,
     keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
     modifiers: Modifiers,
+    caret_visible: bool,
+    caret_timer: Option<calloop::RegistrationToken>,
+    pending_paste: Option<calloop::RegistrationToken>,
     resident: bool,
     rows: usize,
     app_id: String,
@@ -269,6 +461,8 @@ impl State {
     fn reset_for_presentation(&mut self) {
         #[cfg(not(feature = "probe"))]
         self.cancel_launch_listener();
+        self.cancel_paste_listener();
+        self.stop_caret_timer();
         self.query.clear();
         self.query_selected = false;
         self.failed = false;
@@ -367,7 +561,9 @@ impl State {
     fn hide_surface(&mut self) {
         #[cfg(not(feature = "probe"))]
         self.cancel_launch_listener();
-        self.modifiers = Modifiers::default();
+        self.cancel_paste_listener();
+        self.stop_caret_timer();
+        self.focus_lost();
         let Some(presented) = self.presented.take() else {
             return;
         };
@@ -405,9 +601,55 @@ impl State {
     fn edited(&mut self) {
         self.failed = false;
         self.refresh_hits();
+        self.restart_caret_timer();
         if let Err(error) = self.draw_surface() {
             self.fail(error);
         }
+    }
+
+    fn stop_caret_timer(&mut self) {
+        if let Some(token) = self.caret_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        self.caret_visible = true;
+    }
+
+    /// Start a fresh visible caret phase after an edit. The timer only runs
+    /// while the query is nonempty, editable and visible, so the hidden
+    /// resident never wakes for a caret.
+    fn restart_caret_timer(&mut self) {
+        self.stop_caret_timer();
+        if self.query.is_empty() || self.query_selected || self.presented.is_none() {
+            return;
+        }
+        let timer = Timer::from_duration(CARET_BLINK_INTERVAL);
+        match self
+            .loop_handle
+            .insert_source(timer, |_, _, state: &mut State| {
+                state.caret_visible = !state.caret_visible;
+                let drawable = state
+                    .presented
+                    .as_ref()
+                    .is_some_and(|presented| presented.mapped && presented.configured);
+                if drawable
+                    && !state.query.is_empty()
+                    && !state.query_selected
+                    && let Err(error) = state.draw_surface()
+                {
+                    state.fail(error);
+                }
+                TimeoutAction::ToDuration(CARET_BLINK_INTERVAL)
+            }) {
+            Ok(token) => self.caret_timer = Some(token),
+            Err(error) => eprintln!("Lilt: could not start caret timer: {error}"),
+        }
+    }
+
+    /// Clear modifier state when keyboard focus leaves or the surface hides.
+    /// A release or modifier event can be lost when focus moves; never let a
+    /// stale Ctrl/Alt/logo state affect the next presentation.
+    fn focus_lost(&mut self) {
+        self.modifiers = Modifiers::default();
     }
 
     fn navigate(&mut self, step: isize) {
@@ -462,12 +704,15 @@ impl State {
             })
             .map_err(|e| format!("Cannot watch launch worker: {e:?}"))?;
         self.pending_launch = Some(token);
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("lilt-launch".into())
             .spawn(move || {
                 let _ = tx.send(catalog::launch(&app));
             })
-            .map_err(|e| format!("Cannot start launch worker: {e}"))?;
+        {
+            self.cancel_launch_listener();
+            return Err(format!("Cannot start launch worker: {error}"));
+        }
         Ok(())
     }
 
@@ -493,112 +738,106 @@ impl State {
         }
     }
 
+    fn cancel_paste_listener(&mut self) {
+        if let Some(token) = self.pending_paste.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn request_paste(&mut self) -> Result<(), String> {
+        if self.pending_paste.is_some() {
+            return Ok(());
+        }
+        let Some(offer) = self
+            .data_devices
+            .iter()
+            .find_map(|device| device.data().selection_offer())
+        else {
+            return Ok(());
+        };
+        let Some(mime_type) = offer.with_mime_types(pick_paste_mime) else {
+            return Ok(());
+        };
+        let pipe = offer
+            .receive(mime_type)
+            .map_err(|error| format!("Could not receive clipboard text: {error}"))?;
+        self.conn
+            .flush()
+            .map_err(|error| format!("Could not request clipboard text: {error}"))?;
+        let (tx, rx) = calloop::channel::channel();
+        let token = self
+            .loop_handle
+            .insert_source(rx, |event, _, state| match event {
+                Event::Msg(result) => state.finish_paste(result),
+                Event::Closed if state.pending_paste.is_some() => {
+                    state.finish_paste(Err("Clipboard worker stopped".into()));
+                }
+                Event::Closed => {}
+            })
+            .map_err(|error| format!("Cannot watch clipboard worker: {error:?}"))?;
+        self.pending_paste = Some(token);
+        if let Err(error) = std::thread::Builder::new()
+            .name("lilt-paste".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let result = lilt::limited::read_reader_limited(pipe, MAX_PASTE_BYTES, &mut bytes)
+                    .map_err(|error| format!("Could not read clipboard text: {error}"))
+                    .and_then(|()| {
+                        String::from_utf8(bytes)
+                            .map_err(|_| "Clipboard text is not valid UTF-8".to_owned())
+                    });
+                let _ = tx.send(result);
+            })
+        {
+            self.cancel_paste_listener();
+            return Err(format!("Cannot start clipboard worker: {error}"));
+        }
+        Ok(())
+    }
+
+    fn finish_paste(&mut self, result: Result<String, String>) {
+        self.cancel_paste_listener();
+        match result {
+            Ok(text) => {
+                if insert_query_text(&mut self.query, &mut self.query_selected, &text, true) {
+                    self.edited();
+                }
+            }
+            Err(reason) => eprintln!("Lilt: {reason}"),
+        }
+    }
+
     fn handle_key(&mut self, event: KeyEvent, repeat: bool) {
         if self.presented.is_none() {
             return;
         }
-        let keysym = event.keysym;
-        if keysym == Keysym::Escape {
-            if !repeat {
-                self.dismiss();
-            }
-            return;
-        }
-        if keysym == Keysym::Up || keysym == Keysym::KP_Up {
-            self.navigate(-1);
-            return;
-        }
-        if keysym == Keysym::Down || keysym == Keysym::KP_Down {
-            self.navigate(1);
-            return;
-        }
-        if keysym == Keysym::Return || keysym == Keysym::KP_Enter {
-            if !repeat {
-                self.launch_selected();
-            }
-            return;
-        }
-        let ctrl = self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo;
-        if ctrl {
-            if keysym == Keysym::j || keysym == Keysym::J {
-                self.navigate(1);
-                return;
-            }
-            if keysym == Keysym::k || keysym == Keysym::K {
-                self.navigate(-1);
-                return;
-            }
-            if keysym == Keysym::a || keysym == Keysym::A {
-                if !self.query.is_empty() && !self.query_selected {
-                    self.query_selected = true;
-                    if let Err(error) = self.draw_surface() {
-                        self.fail(error);
-                    }
+        let action = query_key_action(
+            &mut self.query,
+            &mut self.query_selected,
+            self.modifiers,
+            event.keysym,
+            event.utf8.as_deref(),
+            repeat,
+        );
+        match action {
+            KeyAction::Ignore => {}
+            KeyAction::Dismiss => self.dismiss(),
+            KeyAction::Navigate(step) => self.navigate(step),
+            KeyAction::Launch => self.launch_selected(),
+            KeyAction::Paste => {
+                if let Err(error) = self.request_paste() {
+                    eprintln!("Lilt: {error}");
                 }
-                return;
             }
-            if keysym == Keysym::u || keysym == Keysym::U {
-                self.query_selected = false;
-                if !self.query.is_empty() {
-                    self.query.clear();
-                    self.edited();
+            KeyAction::Edited => self.edited(),
+            KeyAction::SelectionChanged => {
+                self.stop_caret_timer();
+                if let Err(error) = self.draw_surface() {
+                    self.fail(error);
                 }
-                return;
             }
-            if keysym == Keysym::w || keysym == Keysym::W {
-                let length = self.query.len();
-                if self.query_selected {
-                    self.query.clear();
-                } else {
-                    delete_last_word(&mut self.query);
-                }
-                self.query_selected = false;
-                if self.query.len() != length {
-                    self.edited();
-                }
-                return;
-            }
-        }
-        if keysym == Keysym::BackSpace || keysym == Keysym::Delete {
-            if self.query_selected {
-                let had_query = !self.query.is_empty();
-                self.query_selected = false;
-                if had_query {
-                    self.query.clear();
-                    self.edited();
-                }
-            } else if keysym == Keysym::BackSpace && self.query.pop().is_some() {
-                self.edited();
-            }
-            return;
-        }
-        let modifiers_active = self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo;
-        let Some(text) = event.utf8 else {
-            return;
-        };
-        if modifiers_active {
-            return;
-        }
-        let mut changed = false;
-        let mut replace_selection = self.query_selected;
-        for character in text.chars() {
-            if character.is_control() {
-                continue;
-            }
-            if replace_selection {
-                self.query.clear();
-                self.query_selected = false;
-                replace_selection = false;
-                changed = true;
-            }
-            if self.query.chars().count() >= lilt::search::MAX_QUERY {
-                break;
-            }
-            self.query.push(character);
-            changed = true;
-        }
-        if changed {
-            self.edited();
+            KeyAction::CaretReset => self.restart_caret_timer(),
         }
     }
 
@@ -621,6 +860,7 @@ impl State {
             index,
             query,
             query_selected,
+            caret_visible,
             hits,
             selected,
             failed: _,
@@ -697,6 +937,7 @@ impl State {
             scale,
             query,
             query_selected: *query_selected,
+            caret_visible: *caret_visible,
             hits,
             index: &*index,
             selected: *selected,
@@ -826,10 +1067,21 @@ impl CompositorHandler for State {
                 return;
             }
             self.probe_frame_pending = false;
-            #[cfg(feature = "probe")]
             tick("frame");
             let stamp = now_micros();
             lilt::sample_visible();
+            if env::var_os("LILT_PROBE_SCALE").is_some()
+                && let Some(presented) = &self.presented
+            {
+                let (width, height) = presented
+                    .buffer
+                    .as_ref()
+                    .map_or((0, 0), |buffer| (buffer.stride() / 4, buffer.height()));
+                println!(
+                    "scale {} width {width} height {height}",
+                    presented.scale_120
+                );
+            }
             self.hide_surface();
             println!("frame {stamp}");
             let _ = io::stdout().flush();
@@ -942,9 +1194,21 @@ impl SeatHandler for State {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability != Capability::Keyboard
-            || self.keyboards.iter().any(|(known, _)| known == &seat)
+        if capability != Capability::Keyboard {
+            return;
+        }
+        if !self
+            .data_devices
+            .iter()
+            .any(|device| device.data().seat() == &seat)
+            && let Some(device) = self
+                .data_device_manager
+                .as_ref()
+                .map(|manager| manager.get_data_device(qh, &seat))
         {
+            self.data_devices.push(device);
+        }
+        if self.keyboards.iter().any(|(known, _)| known == &seat) {
             return;
         }
         let loop_handle = self.loop_handle.clone();
@@ -983,6 +1247,69 @@ impl SeatHandler for State {
             }
             keep
         });
+        self.data_devices
+            .retain(|device| device.data().seat() != &seat);
+    }
+}
+
+impl DataDeviceHandler for State {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+}
+
+impl DataOfferHandler for State {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
     }
 }
 
@@ -1023,6 +1350,9 @@ impl KeyboardHandler for State {
         if env::var_os("LILT_TIMING").is_some() {
             eprintln!("timing keyboard_leave mine={matches}");
         }
+        // A release or modifier event can be lost when keyboard focus moves.
+        // Never let a stale Ctrl/Alt/logo state affect the next presentation.
+        self.focus_lost();
         if matches {
             #[cfg(not(feature = "probe"))]
             self.dismiss();
@@ -1134,6 +1464,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
     let shm =
         Shm::bind(&globals, &qh).map_err(|error| format!("shared memory unavailable: {error}"))?;
     let (fractional_manager, viewporter) = bind_optional(&globals, &qh);
+    let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let output_state = OutputState::new(&globals, &qh);
     let seat_state = SeatState::new(&globals, &qh);
     let (icon_sender, icon_channel): (Sender<icons::IconEvent>, Channel<icons::IconEvent>) =
@@ -1169,11 +1500,16 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         shm,
         fractional_manager,
         viewporter,
+        data_device_manager,
+        data_devices: Vec::new(),
         conn: conn.clone(),
         qh: qh.clone(),
         loop_handle: loop_handle.clone(),
         keyboards: Vec::new(),
         modifiers: Modifiers::default(),
+        caret_visible: true,
+        caret_timer: None,
+        pending_paste: None,
         resident,
         rows,
         app_id: app_id.clone(),
@@ -1259,6 +1595,7 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
 mod tests {
     use super::*;
     use lilt::catalog::App;
+    use xkbcommon::xkb;
 
     #[test]
     #[cfg(not(feature = "probe"))]
@@ -1301,7 +1638,11 @@ mod tests {
             ui.presented.as_ref().unwrap().window.wl_surface(),
             &original
         );
-        let mut wait = |ui: &mut State, ready: fn(&State) -> bool| {
+        fn wait(
+            ui: &mut State,
+            events: &mut EventLoop<'static, State>,
+            ready: impl Fn(&State) -> bool,
+        ) {
             for _ in 0..200 {
                 if ready(ui) {
                     return;
@@ -1310,8 +1651,10 @@ mod tests {
                 assert!(ui.fatal.is_none(), "{:?}", ui.fatal);
             }
             panic!("no response from Wayland or the launch helper");
-        };
-        wait(&mut ui, |s| s.presented.as_ref().is_some_and(|p| p.mapped));
+        }
+        wait(&mut ui, &mut events, |s| {
+            s.presented.as_ref().is_some_and(|p| p.mapped)
+        });
         let key = |ui: &mut State, keysym, text: Option<&str>, repeat| {
             ui.handle_key(
                 KeyEvent {
@@ -1420,8 +1763,35 @@ mod tests {
         ui.modifiers.ctrl = false;
         key(&mut ui, Keysym::x, Some(&"x".repeat(200)), false);
         assert_eq!(ui.query.len(), lilt::search::MAX_QUERY);
+        // A Wayland keyboard-leave event clears held Ctrl/Alt/Shift/logo state
+        // and dismisses the focused panel so the next presentation cannot
+        // interpret stale modifiers.
+        let (_, keyboard) = ui.keyboards[0].clone();
+        let conn = ui.conn.clone();
+        let qh = ui.qh.clone();
+        let surface = ui.presented.as_ref().unwrap().window.wl_surface().clone();
+        ui.modifiers = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            logo: true,
+            caps_lock: true,
+            num_lock: true,
+        };
+        KeyboardHandler::leave(&mut ui, &conn, &qh, &keyboard, &surface, 0);
+        assert!(ui.presented.is_none());
+        assert!(
+            !ui.modifiers.ctrl
+                && !ui.modifiers.alt
+                && !ui.modifiers.shift
+                && !ui.modifiers.logo
+                && !ui.modifiers.caps_lock
+                && !ui.modifiers.num_lock
+        );
         key(&mut ui, Keysym::Return, None, false);
         assert!(ui.pending_launch.is_none());
+        // Escape dismissal goes through the same hide path and clears modifiers.
+        ui.present().unwrap();
         ui.modifiers.alt = true;
         key(&mut ui, Keysym::Escape, None, false);
         assert!(ui.presented.is_none() && !ui.modifiers.alt);
@@ -1432,7 +1802,7 @@ mod tests {
         key(&mut ui, Keysym::Return, None, true);
         assert!(ui.pending_launch.is_none());
         key(&mut ui, Keysym::Return, None, false);
-        wait(&mut ui, |s| s.pending_launch.is_none());
+        wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
         assert!(ui.failed && ui.presented.is_some());
         key(&mut ui, Keysym::e, Some("editor"), false);
         assert!(!ui.failed);
@@ -1440,8 +1810,107 @@ mod tests {
         std::fs::remove_file(root.join("gio")).unwrap();
         std::os::unix::fs::symlink("/bin/true", root.join("gio")).unwrap();
         key(&mut ui, Keysym::KP_Enter, None, false);
-        wait(&mut ui, |s| s.pending_launch.is_none());
+        wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
         assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+
+        // A second Enter while the first launch is still waiting on gio must
+        // not spawn another helper or dismiss a newer presentation.
+        std::fs::remove_file(root.join("gio")).unwrap();
+        let log = root.join("gio.log");
+        let script = format!(
+            "#!/bin/sh\n/bin/sleep 0.2\n/bin/echo invoked >> '{}'\n",
+            log.display()
+        );
+        std::fs::write(root.join("gio"), script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("gio"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        ui.present().unwrap();
+        wait(&mut ui, &mut events, |s| {
+            s.presented.as_ref().is_some_and(|p| p.mapped)
+        });
+        key(&mut ui, Keysym::Return, None, false);
+        assert!(ui.pending_launch.is_some());
+        key(&mut ui, Keysym::Return, None, false);
+        assert!(ui.pending_launch.is_some());
+        wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
+        assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "rapid double Enter spawned more than one launch"
+        );
+
+        // Opt-in live clipboard check for a private compositor session; it is
+        // skipped in the normal live-session script so it cannot overwrite the
+        // user's clipboard.
+        if env::var_os("LILT_KEY_CLIPBOARD").is_some() {
+            assert!(
+                Path::new("/usr/bin/wl-copy").is_file(),
+                "wl-copy is required for the live clipboard check"
+            );
+            assert!(
+                std::process::Command::new("/usr/bin/wl-copy")
+                    .arg("clipboard text")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            wait(&mut ui, &mut events, |s| {
+                s.data_devices
+                    .iter()
+                    .any(|device| device.data().selection_offer().is_some())
+            });
+            // A live session can deliver a keyboard-leave for a previous
+            // surface just after a new one maps. Dismissal cancels the paste,
+            // so settle the presentation and retry if focus was lost.
+            let mut pasted = false;
+            for _ in 0..5 {
+                if ui.presented.is_none() {
+                    ui.present().unwrap();
+                }
+                wait(&mut ui, &mut events, |s| {
+                    s.presented.as_ref().is_some_and(|p| p.mapped)
+                });
+                for _ in 0..10 {
+                    if ui.presented.is_none() {
+                        break;
+                    }
+                    events.dispatch(Duration::from_millis(20), &mut ui).unwrap();
+                    assert!(ui.fatal.is_none(), "{:?}", ui.fatal);
+                }
+                if ui.presented.is_none() {
+                    continue;
+                }
+                ui.modifiers.ctrl = true;
+                key(&mut ui, Keysym::v, None, false);
+                ui.modifiers.ctrl = false;
+                for _ in 0..50 {
+                    if ui.query == "clipboard text" && ui.pending_paste.is_none() {
+                        pasted = true;
+                        break;
+                    }
+                    if ui.presented.is_none() {
+                        break;
+                    }
+                    events.dispatch(Duration::from_millis(20), &mut ui).unwrap();
+                    assert!(ui.fatal.is_none(), "{:?}", ui.fatal);
+                }
+                if pasted {
+                    break;
+                }
+            }
+            let _ = std::process::Command::new("/usr/bin/wl-copy")
+                .arg("--clear")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            assert!(pasted && !ui.failed && ui.query == "clipboard text");
+        }
     }
 
     #[test]
@@ -1498,5 +1967,521 @@ mod tests {
         assert_eq!(index.top("missing", 7).iter().flatten().count(), 0);
         assert!(Index::new(Vec::new()).is_empty());
         assert!(!index.is_empty());
+    }
+
+    const COMPOSE_FIXTURE: &str = r#"
+<dead_acute> <e> : "é" U00e9
+<dead_acute> <a> : "á" U00e1
+<dead_acute> <space> : "'" U0027
+<dead_grave> <a> : "à" U00e0
+<Multi_key> <apostrophe> <e> : "é" U00e9
+<Multi_key> <a> <e> : "æ" U00e6
+<Multi_key> <o> <c> : "©" U00a9
+"#;
+
+    /// A small xkbcommon client mirroring SCTK's keymap, modifier and compose
+    /// handling so tests drive the real editing rules with physical keys.
+    struct Xkb {
+        keymap: xkb::Keymap,
+        state: xkb::State,
+        compose: xkb::compose::State,
+    }
+
+    impl Xkb {
+        fn new(layout: &str, variant: &str, options: Option<&str>) -> Self {
+            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "evdev",
+                "pc105",
+                layout,
+                variant,
+                options.map(str::to_owned),
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .unwrap_or_else(|| panic!("cannot compile layout {layout:?}"));
+            let table = xkb::compose::Table::new_from_buffer(
+                &context,
+                COMPOSE_FIXTURE,
+                "en_US.UTF-8",
+                xkb::compose::FORMAT_TEXT_V1,
+                xkb::compose::COMPILE_NO_FLAGS,
+            )
+            .expect("fixture compose table");
+            let state = xkb::State::new(&keymap);
+            let compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+            Self {
+                keymap,
+                state,
+                compose,
+            }
+        }
+
+        fn code(&self, name: &str) -> xkb::Keycode {
+            self.keymap
+                .key_by_name(name)
+                .unwrap_or_else(|| panic!("missing key {name:?}"))
+        }
+
+        fn modifiers(&self) -> Modifiers {
+            Modifiers {
+                ctrl: self
+                    .state
+                    .mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
+                alt: self
+                    .state
+                    .mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
+                shift: self
+                    .state
+                    .mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
+                caps_lock: self
+                    .state
+                    .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE),
+                logo: self
+                    .state
+                    .mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
+                num_lock: self
+                    .state
+                    .mod_name_is_active(xkb::MOD_NAME_NUM, xkb::STATE_MODS_EFFECTIVE),
+            }
+        }
+
+        fn press_named(&mut self, name: &str) -> KeyEvent {
+            let code = self.code(name);
+            self.state.update_key(code, xkb::KeyDirection::Down);
+            let keysym = self.state.key_get_one_sym(code);
+            let utf8 = match self.compose.feed(keysym) {
+                xkb::FeedResult::Ignored => None,
+                xkb::FeedResult::Accepted => match self.compose.status() {
+                    xkb::Status::Composed => self.compose.utf8(),
+                    xkb::Status::Nothing => Some(self.state.key_get_utf8(code)),
+                    _ => None,
+                },
+            };
+            KeyEvent {
+                time: 0,
+                raw_code: code.raw().saturating_sub(8),
+                keysym,
+                utf8,
+            }
+        }
+
+        fn release_named(&mut self, name: &str) {
+            let code = self.code(name);
+            self.state.update_key(code, xkb::KeyDirection::Up);
+        }
+
+        fn tap_named(&mut self, name: &str) -> (KeyEvent, Modifiers) {
+            let event = self.press_named(name);
+            let modifiers = self.modifiers();
+            self.release_named(name);
+            (event, modifiers)
+        }
+
+        fn with_modifiers(&mut self, held: &[&str], name: &str) -> (KeyEvent, Modifiers) {
+            for modifier in held {
+                self.press_named(modifier);
+            }
+            let result = self.tap_named(name);
+            for modifier in held.iter().rev() {
+                self.release_named(modifier);
+            }
+            result
+        }
+    }
+
+    fn apply(
+        query: &mut String,
+        selected: &mut bool,
+        event: &KeyEvent,
+        modifiers: Modifiers,
+        repeat: bool,
+    ) -> KeyAction {
+        query_key_action(
+            query,
+            selected,
+            modifiers,
+            event.keysym,
+            event.utf8.as_deref(),
+            repeat,
+        )
+    }
+
+    fn type_named_keys(xkb: &mut Xkb, query: &mut String, selected: &mut bool, names: &[&str]) {
+        for name in names {
+            let (event, modifiers) = xkb.tap_named(name);
+            apply(query, selected, &event, modifiers, false);
+        }
+    }
+
+    #[test]
+    fn us_layout_types_edits_and_clears_like_a_single_line_field() {
+        let mut xkb = Xkb::new("us", "", None);
+        let (mut query, mut selected) = (String::new(), false);
+        type_named_keys(
+            &mut xkb,
+            &mut query,
+            &mut selected,
+            &["AD03", "AC03", "AD08", "AD05", "AD09", "AD04"],
+        );
+        assert_eq!(query, "editor");
+        let (event, modifiers) = xkb.with_modifiers(&["LFSH"], "AD03");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "editorE");
+        let (event, modifiers) = xkb.tap_named("BKSP");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "editor");
+        let (event, modifiers) = xkb.tap_named("DELE");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Ignore
+        );
+        assert_eq!(query, "editor");
+
+        let (event, modifiers) = xkb.with_modifiers(&["LCTL"], "AC01");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::SelectionChanged
+        );
+        assert!(selected);
+        let (event, modifiers) = xkb.tap_named("AD03");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "e");
+        assert!(!selected);
+
+        type_named_keys(
+            &mut xkb,
+            &mut query,
+            &mut selected,
+            &["AC03", "AD08", "AD05", "AD09", "AD04"],
+        );
+        assert_eq!(query, "editor");
+        let (event, modifiers) = xkb.with_modifiers(&["LCTL"], "AC01");
+        apply(&mut query, &mut selected, &event, modifiers, false);
+        let (event, modifiers) = xkb.with_modifiers(&["LCTL"], "AD03");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Ignore
+        );
+        assert_eq!(query, "editor");
+        let (event, modifiers) = xkb.with_modifiers(&["LCTL"], "AD03");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Ignore
+        );
+        let (event, modifiers) = xkb.tap_named("BKSP");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "");
+        assert!(!selected);
+    }
+
+    #[test]
+    fn dead_keys_compose_altgr_accents_and_non_latin_layouts_type_text() {
+        // US international: dead acute and dead grave compose with the next key.
+        let mut xkb = Xkb::new("us_intl", "", None);
+        let (mut query, mut selected) = (String::new(), false);
+        let (dead_acute, modifiers) = xkb.tap_named("AC11");
+        assert_eq!(dead_acute.keysym, Keysym::dead_acute);
+        assert_eq!(
+            apply(&mut query, &mut selected, &dead_acute, modifiers, false),
+            KeyAction::Ignore
+        );
+        let (event, modifiers) = xkb.tap_named("AD03");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "é");
+        let (dead_grave, modifiers) = xkb.tap_named("TLDE");
+        assert_eq!(dead_grave.keysym, Keysym::dead_grave);
+        apply(&mut query, &mut selected, &dead_grave, modifiers, false);
+        let (event, modifiers) = xkb.tap_named("AC01");
+        apply(&mut query, &mut selected, &event, modifiers, false);
+        assert_eq!(query, "éà");
+        let (dead_acute, modifiers) = xkb.tap_named("AC11");
+        apply(&mut query, &mut selected, &dead_acute, modifiers, false);
+        let (space, modifiers) = xkb.tap_named("SPCE");
+        apply(&mut query, &mut selected, &space, modifiers, false);
+        assert_eq!(query, "éà'");
+
+        // Compose key sequences via Multi_key.
+        let mut xkb = Xkb::new("us", "", Some("compose:ralt"));
+        let (multi, modifiers) = xkb.tap_named("RALT");
+        assert_eq!(multi.keysym, Keysym::Multi_key);
+        apply(&mut query, &mut selected, &multi, modifiers, false);
+        let (apostrophe, modifiers) = xkb.tap_named("AC11");
+        apply(&mut query, &mut selected, &apostrophe, modifiers, false);
+        let (event, modifiers) = xkb.tap_named("AD03");
+        apply(&mut query, &mut selected, &event, modifiers, false);
+        assert_eq!(query, "éà'é");
+        let (multi, modifiers) = xkb.tap_named("RALT");
+        apply(&mut query, &mut selected, &multi, modifiers, false);
+        let (a, modifiers) = xkb.tap_named("AC01");
+        apply(&mut query, &mut selected, &a, modifiers, false);
+        let (e, modifiers) = xkb.tap_named("AD03");
+        apply(&mut query, &mut selected, &e, modifiers, false);
+        assert_eq!(query, "éà'éæ");
+
+        // French layout direct accented keys.
+        let mut xkb = Xkb::new("fr", "", None);
+        let mut french = String::new();
+        let mut selected = false;
+        for name in ["AE02", "AE07", "AE09", "AE10"] {
+            let (event, modifiers) = xkb.tap_named(name);
+            apply(&mut french, &mut selected, &event, modifiers, false);
+        }
+        assert_eq!(french, "éèçà");
+
+        // German AltGr is Mod5, not Alt; it must still insert text.
+        let mut xkb = Xkb::new("de", "", None);
+        let (event, modifiers) = xkb.with_modifiers(&["RALT"], "AD01");
+        assert!(!modifiers.alt && !modifiers.ctrl && !modifiers.logo);
+        assert_eq!(event.utf8.as_deref(), Some("@"));
+        let mut altgr = String::new();
+        let mut selected = false;
+        assert_eq!(
+            apply(&mut altgr, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(altgr, "@");
+        // Ctrl+Alt is a shortcut modifier, not AltGr, and inserts nothing.
+        let (event, modifiers) = xkb.with_modifiers(&["LCTL", "LALT"], "AD03");
+        assert_eq!(
+            apply(&mut altgr, &mut selected, &event, modifiers, false),
+            KeyAction::Ignore
+        );
+        assert_eq!(altgr, "@");
+
+        // Russian layout produces Cyrillic letters from the same physical keys.
+        let mut xkb = Xkb::new("ru", "", None);
+        let mut russian = String::new();
+        let mut selected = false;
+        for name in ["AC01", "AD03", "AC02"] {
+            let (event, modifiers) = xkb.tap_named(name);
+            apply(&mut russian, &mut selected, &event, modifiers, false);
+        }
+        assert_eq!(russian, "фуы");
+    }
+
+    #[test]
+    fn numpad_enter_escape_and_key_repeat_have_stable_semantics() {
+        let mut xkb = Xkb::new("us", "", None);
+        let (mut query, mut selected) = (String::new(), false);
+        let (kp_enter, modifiers) = xkb.tap_named("KPEN");
+        assert_eq!(kp_enter.keysym, Keysym::KP_Enter);
+        assert_eq!(
+            apply(&mut query, &mut selected, &kp_enter, modifiers, false),
+            KeyAction::Launch
+        );
+        assert_eq!(
+            apply(&mut query, &mut selected, &kp_enter, modifiers, true),
+            KeyAction::Ignore
+        );
+        let (return_key, modifiers) = xkb.tap_named("RTRN");
+        assert_eq!(return_key.keysym, Keysym::Return);
+        assert_eq!(
+            apply(&mut query, &mut selected, &return_key, modifiers, false),
+            KeyAction::Launch
+        );
+        assert_eq!(
+            apply(&mut query, &mut selected, &return_key, modifiers, true),
+            KeyAction::Ignore
+        );
+        let (escape, modifiers) = xkb.tap_named("ESC");
+        assert_eq!(escape.keysym, Keysym::Escape);
+        assert_eq!(
+            apply(&mut query, &mut selected, &escape, modifiers, false),
+            KeyAction::Dismiss
+        );
+        assert_eq!(
+            apply(&mut query, &mut selected, &escape, modifiers, true),
+            KeyAction::Ignore
+        );
+
+        let (event, modifiers) = xkb.tap_named("AD03");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "e");
+        assert_eq!(
+            apply(&mut query, &mut selected, &event, modifiers, true),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "ee");
+        let (down, modifiers) = xkb.tap_named("DOWN");
+        assert_eq!(
+            apply(&mut query, &mut selected, &down, modifiers, true),
+            KeyAction::Navigate(1)
+        );
+        let (up, modifiers) = xkb.tap_named("UP");
+        assert_eq!(
+            apply(&mut query, &mut selected, &up, modifiers, true),
+            KeyAction::Navigate(-1)
+        );
+    }
+
+    #[test]
+    fn paste_mime_selection_and_control_editing_are_bounded() {
+        let mimes = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            pick_paste_mime(&mimes(&["image/png", "TEXT/PLAIN;CHARSET=UTF-8"])),
+            Some("TEXT/PLAIN;CHARSET=UTF-8".into())
+        );
+        assert_eq!(
+            pick_paste_mime(&mimes(&["text/plain;charset=utf-8"])),
+            Some("text/plain;charset=utf-8".into())
+        );
+        assert_eq!(
+            pick_paste_mime(&mimes(&["text/plain;charset=iso-8859-1"])),
+            Some("text/plain;charset=iso-8859-1".into())
+        );
+        assert_eq!(pick_paste_mime(&mimes(&["image/png", "text/html"])), None);
+        assert_eq!(pick_paste_mime(&[]), None);
+
+        let mut query = String::from("old");
+        let mut selected = true;
+        assert!(insert_query_text(
+            &mut query,
+            &mut selected,
+            "line one\nline\ttwo\rcontrol\u{7}",
+            true
+        ));
+        assert_eq!(query, "line one line two control");
+        assert!(!selected);
+        query = "x".repeat(lilt::search::MAX_QUERY - 2);
+        assert!(insert_query_text(&mut query, &mut selected, "abcdef", true));
+        assert_eq!(query.chars().count(), lilt::search::MAX_QUERY);
+        assert!(query.ends_with("ab"));
+        assert!(!insert_query_text(&mut query, &mut selected, "z", true));
+        query.clear();
+        selected = false;
+        assert!(!insert_query_text(
+            &mut query,
+            &mut selected,
+            "\u{7}\n",
+            false
+        ));
+        assert!(query.is_empty());
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let event = |keysym, text: Option<&str>| KeyEvent {
+            time: 0,
+            raw_code: 0,
+            keysym,
+            utf8: text.map(str::to_owned),
+        };
+        let mut query = String::from("alpha beta gamma");
+        let mut selected = false;
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                ctrl,
+                Keysym::BackSpace,
+                None,
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "alpha beta ");
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl, Keysym::w, None, false),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "alpha ");
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl, Keysym::Delete, None, false),
+            KeyAction::CaretReset
+        );
+        assert_eq!(query, "alpha ");
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                Modifiers::default(),
+                Keysym::BackSpace,
+                None,
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "alpha");
+        let v_repeat = query_key_action(&mut query, &mut selected, ctrl, Keysym::v, None, true);
+        assert_eq!(v_repeat, KeyAction::Ignore);
+        let v = query_key_action(&mut query, &mut selected, ctrl, Keysym::v, None, false);
+        assert_eq!(v, KeyAction::Paste);
+        let query_event = event(Keysym::a, Some("a"));
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl, Keysym::a, None, false),
+            KeyAction::SelectionChanged
+        );
+        assert!(selected);
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                ctrl,
+                Keysym::BackSpace,
+                None,
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert!(query.is_empty() && !selected);
+        query = "text".into();
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl, Keysym::a, None, false),
+            KeyAction::SelectionChanged
+        );
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                Modifiers::default(),
+                query_event.keysym,
+                query_event.utf8.as_deref(),
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "a");
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl, Keysym::u, None, false),
+            KeyAction::Edited
+        );
+        assert!(query.is_empty());
+        query = "keep".into();
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl, Keysym::a, None, false),
+            KeyAction::SelectionChanged
+        );
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                Modifiers::default(),
+                Keysym::Delete,
+                None,
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert!(query.is_empty() && !selected);
     }
 }

@@ -1,13 +1,18 @@
 use std::{
     env, fs,
+    io::{Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 
 pub const APP_ID: &str = "local.lilt.Launcher";
 const OWN_ENTRY: &str = "local.lilt.Launcher.desktop";
+/// Desktop entries are tiny text files; cap them so a corrupted or hostile
+/// file cannot grow resident parsing memory without bound.
+const MAX_DESKTOP_BYTES: usize = 512 * 1024;
 
 /// A snapshot of a visible desktop entry with no handles into a live
 /// desktop-file monitor or GIO application objects.
@@ -263,7 +268,7 @@ fn executable_in_path(name: &str, path_dirs: &[PathBuf]) -> bool {
 }
 
 fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = crate::limited::read_to_string_limited(path, MAX_DESKTOP_BYTES).ok()?;
     let mut section = "";
     let mut kind = None;
     let mut has_exec = false;
@@ -358,6 +363,38 @@ fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
     })
 }
 
+/// Cap helper diagnostics so a misbehaving `gio` cannot grow launch errors
+/// without bound, while still surfacing actionable failures such as a missing
+/// terminal helper for `Terminal=true` entries.
+const MAX_HELPER_ERROR_BYTES: usize = 4096;
+
+/// GIO's spawned application inherits the helper's stderr on some systems, so
+/// reading a pipe could wait for the application itself to exit. An unlinked
+/// temporary file captures only bounded diagnostics without keeping a pipe
+/// open or leaving a path behind.
+fn helper_diagnostics_file() -> Option<fs::File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = env::temp_dir();
+    for _ in 0..8 {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("lilt-gio-{}-{sequence}", std::process::id()));
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = fs::remove_file(&path);
+                return Some(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Resolve the selected desktop ID again at dispatch and hand the desktop
 /// file to `gio launch`. Exec fields and query text never reach a shell here.
 pub fn launch(app: &App) -> Result<(), String> {
@@ -373,21 +410,37 @@ pub fn launch(app: &App) -> Result<(), String> {
     if current.name != app.name {
         return Err("The application changed or is no longer available.".to_owned());
     }
-    Command::new("gio")
+    let mut diagnostics = helper_diagnostics_file();
+    let stderr = diagnostics
+        .as_ref()
+        .and_then(|file| file.try_clone().ok())
+        .map_or_else(Stdio::null, Stdio::from);
+    let mut child = Command::new("gio")
         .arg("launch")
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| format!("Could not start gio launch: {error}"))
-        .and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("gio launch failed with {status}"))
-            }
-        })
+        .stderr(stderr)
+        .spawn()
+        .map_err(|error| format!("Could not start gio launch: {error}"))?;
+    let status = child
+        .wait()
+        .map_err(|error| format!("Could not wait for gio launch: {error}"))?;
+    if status.success() {
+        return Ok(());
+    }
+    let mut stderr = Vec::new();
+    if let Some(file) = diagnostics.as_mut() {
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = crate::limited::read_reader_limited(file, MAX_HELPER_ERROR_BYTES, &mut stderr);
+    }
+    let detail = String::from_utf8_lossy(&stderr);
+    let detail = detail.trim();
+    if detail.is_empty() {
+        Err(format!("gio launch failed: {status}"))
+    } else {
+        Err(format!("gio launch failed: {detail}"))
+    }
 }
 
 #[cfg(test)]
