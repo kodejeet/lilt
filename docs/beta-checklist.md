@@ -42,6 +42,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md); unchecked 
 
 - [x] Test real desktop-entry fixtures covering `Terminal=true`, `DBusActivatable=true`, `Actions`, localized `Name[...]`, Flatpak and Snap entries, symlinks, unreadable files and invalid desktop files (`tests/entries.rs`)
 - [x] Verify `gio launch` behavior for terminal applications; no launcher fallback added because GIO delegates to `xdg-terminal-exec`/the terminal helper and reports a clear error when none is available (`tests/launch.rs`)
+- [x] Activate valid `DBusActivatable=true` entries over the session bus with `gdbus` (blocking until acknowledged), falling back to `gio launch` for `Exec` entries, invalid D-Bus IDs, missing `gdbus` or connection failures (`tests/launch.rs`, `src/catalog.rs`)
 - [x] Test rapid double-Enter, missing `gio` and launch-failure recovery
 - [x] Test catalog refresh on installs/removals, including same-second edits and Flatpak changes (`tests/entries.rs`)
 

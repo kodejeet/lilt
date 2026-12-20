@@ -1,6 +1,8 @@
 use std::{
-    env, fs,
-    io::{Seek, SeekFrom},
+    env,
+    ffi::OsStr,
+    fs,
+    io::{ErrorKind, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -188,9 +190,9 @@ impl Catalog {
             if id != OWN_ENTRY
                 && seen.insert(id)
                 && stamp.version.is_some()
-                && let Some(app) = read_entry(&stamp.path, id, self)
+                && let Some(entry) = read_entry(&stamp.path, id, self)
             {
-                apps.push(app);
+                apps.push(entry.app);
             }
         }
         apps
@@ -267,7 +269,12 @@ fn executable_in_path(name: &str, path_dirs: &[PathBuf]) -> bool {
     path_dirs.iter().any(|dir| executable(&dir.join(name)))
 }
 
-fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
+struct ParsedEntry {
+    app: App,
+    dbus_activatable: bool,
+}
+
+fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
     let text = crate::limited::read_to_string_limited(path, MAX_DESKTOP_BYTES).ok()?;
     let mut section = "";
     let mut kind = None;
@@ -356,10 +363,13 @@ fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<App> {
     if !visible_id(id, &name) {
         return None;
     }
-    Some(App {
-        id: id.into(),
-        name: name.trim().into(),
-        icon: icon.map(String::into_boxed_str),
+    Some(ParsedEntry {
+        app: App {
+            id: id.into(),
+            name: name.trim().into(),
+            icon: icon.map(String::into_boxed_str),
+        },
+        dbus_activatable: dbus,
     })
 }
 
@@ -395,8 +405,104 @@ fn helper_diagnostics_file() -> Option<fs::File> {
     None
 }
 
-/// Resolve the selected desktop ID again at dispatch and hand the desktop
-/// file to `gio launch`. Exec fields and query text never reach a shell here.
+enum HelperError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+    Failed {
+        status: std::process::ExitStatus,
+        detail: String,
+    },
+}
+
+fn run_helper(program: &str, args: &[&OsStr]) -> Result<(), HelperError> {
+    let mut diagnostics = helper_diagnostics_file();
+    let stderr = diagnostics
+        .as_ref()
+        .and_then(|file| file.try_clone().ok())
+        .map_or_else(Stdio::null, Stdio::from);
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .map_err(HelperError::Spawn)?;
+    let status = child.wait().map_err(HelperError::Wait)?;
+    if status.success() {
+        return Ok(());
+    }
+    let mut stderr = Vec::new();
+    if let Some(file) = diagnostics.as_mut() {
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = crate::limited::read_reader_limited(file, MAX_HELPER_ERROR_BYTES, &mut stderr);
+    }
+    Err(HelperError::Failed {
+        status,
+        detail: String::from_utf8_lossy(&stderr).trim().to_owned(),
+    })
+}
+
+fn helper_failure(label: &str, error: HelperError) -> String {
+    match error {
+        HelperError::Spawn(error) => format!("Could not start {label}: {error}"),
+        HelperError::Wait(error) => format!("Could not wait for {label}: {error}"),
+        HelperError::Failed { status, detail } if detail.is_empty() => {
+            format!("{label} failed: {status}")
+        }
+        HelperError::Failed { detail, .. } => format!("{label} failed: {detail}"),
+    }
+}
+
+/// GIO derives a D-Bus identity from the desktop file basename when
+/// `DBusActivatable=true`, validates it as a well-known bus name, and maps it
+/// to an object path. Only entries with such an identity use D-Bus activation
+/// in GIO; the rest run `Exec` directly.
+fn dbus_activation_target(id: &str) -> Option<(String, String)> {
+    let name = id.strip_suffix(".desktop")?;
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 || !name.contains('.') {
+        return None;
+    }
+    let valid = name.split('.').all(|element| {
+        let bytes = element.as_bytes();
+        !bytes.is_empty()
+            && !bytes[0].is_ascii_digit()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
+    });
+    if !valid {
+        return None;
+    }
+    let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
+    Some((name.to_owned(), path))
+}
+
+/// GIO's D-Bus activation returns before the application acknowledges
+/// `Activate`, so a short-lived `gio launch` process closes its connection and
+/// the queued call is lost. Keep the bus connection open until the application
+/// replies by calling `Activate` with `gdbus`, which waits for the method
+/// return. Entries without a D-Bus identity, and systems without a session bus
+/// or `gdbus`, keep using `gio launch`.
+fn activate_via_dbus(bus_name: &str, object_path: &str) -> Result<(), HelperError> {
+    let args = [
+        OsStr::new("call"),
+        OsStr::new("--session"),
+        OsStr::new("--dest"),
+        OsStr::new(bus_name),
+        OsStr::new("--object-path"),
+        OsStr::new(object_path),
+        OsStr::new("--method"),
+        OsStr::new("org.freedesktop.Application.Activate"),
+        OsStr::new("{}"),
+    ];
+    run_helper("gdbus", &args)
+}
+
+/// Resolve the selected desktop ID again at dispatch. D-Bus-activatable
+/// applications are activated over the session bus without letting the helper
+/// exit before the call is delivered; everything else is handed to
+/// `gio launch`. Exec fields and query text never reach a shell here.
 pub fn launch(app: &App) -> Result<(), String> {
     let catalog = Catalog::new();
     let path = catalog
@@ -407,40 +513,24 @@ pub fn launch(app: &App) -> Result<(), String> {
         .ok_or_else(|| "The application changed or is no longer available.".to_owned())?;
     let current = read_entry(&path, &app.id, &catalog)
         .ok_or_else(|| "The application changed or is no longer available.".to_owned())?;
-    if current.name != app.name {
+    if current.app.name != app.name {
         return Err("The application changed or is no longer available.".to_owned());
     }
-    let mut diagnostics = helper_diagnostics_file();
-    let stderr = diagnostics
-        .as_ref()
-        .and_then(|file| file.try_clone().ok())
-        .map_or_else(Stdio::null, Stdio::from);
-    let mut child = Command::new("gio")
-        .arg("launch")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .map_err(|error| format!("Could not start gio launch: {error}"))?;
-    let status = child
-        .wait()
-        .map_err(|error| format!("Could not wait for gio launch: {error}"))?;
-    if status.success() {
-        return Ok(());
+    if current.dbus_activatable
+        && let Some((bus_name, object_path)) = dbus_activation_target(&app.id)
+    {
+        match activate_via_dbus(&bus_name, &object_path) {
+            Ok(()) => return Ok(()),
+            // GIO also falls back to spawning Exec when no session bus exists.
+            Err(HelperError::Failed { detail, .. }) if detail.starts_with("Error connecting:") => {}
+            // Minimal GLib installations may omit gdbus; retain the previous
+            // helper-only behavior for them.
+            Err(HelperError::Spawn(error)) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(helper_failure("gdbus activation", error)),
+        }
     }
-    let mut stderr = Vec::new();
-    if let Some(file) = diagnostics.as_mut() {
-        let _ = file.seek(SeekFrom::Start(0));
-        let _ = crate::limited::read_reader_limited(file, MAX_HELPER_ERROR_BYTES, &mut stderr);
-    }
-    let detail = String::from_utf8_lossy(&stderr);
-    let detail = detail.trim();
-    if detail.is_empty() {
-        Err(format!("gio launch failed: {status}"))
-    } else {
-        Err(format!("gio launch failed: {detail}"))
-    }
+    let args = [OsStr::new("launch"), path.as_os_str()];
+    run_helper("gio", &args).map_err(|error| helper_failure("gio launch", error))
 }
 
 #[cfg(test)]
@@ -454,5 +544,39 @@ mod tests {
         assert!(!visible_id("", "Editor"));
         assert!(!visible_id(OWN_ENTRY, "Lilt"));
         assert!(!visible_id(id, "  "));
+    }
+
+    #[test]
+    fn dbus_activation_target_matches_glib_rules() {
+        assert_eq!(
+            dbus_activation_target("org.example.MyApp.desktop"),
+            Some(("org.example.MyApp".into(), "/org/example/MyApp".into()))
+        );
+        assert_eq!(
+            dbus_activation_target("com.example.my-app.desktop"),
+            Some(("com.example.my-app".into(), "/com/example/my_app".into()))
+        );
+        let valid_255 = format!("a.{}", "b".repeat(253));
+        assert_eq!(
+            dbus_activation_target(&format!("{valid_255}.desktop")),
+            Some((valid_255.clone(), format!("/a/{}", "b".repeat(253))))
+        );
+        let too_long = format!("a.{}.desktop", "b".repeat(254));
+        for invalid in [
+            "single.desktop".to_owned(),
+            "no-dot.desktop".to_owned(),
+            ".leading.desktop".to_owned(),
+            "trailing..desktop".to_owned(),
+            "foo..bar.desktop".to_owned(),
+            "1foo.bar.desktop".to_owned(),
+            "foo.1bar.desktop".to_owned(),
+            "foo:bar.desktop".to_owned(),
+            "foo bar.desktop".to_owned(),
+            "foo.\u{e9}.desktop".to_owned(),
+            too_long,
+            "no-suffix".to_owned(),
+        ] {
+            assert_eq!(dbus_activation_target(&invalid), None, "{invalid}");
+        }
     }
 }

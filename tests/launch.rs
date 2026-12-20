@@ -169,6 +169,146 @@ fn terminal_launch_delegates_to_gio_and_reports_missing_terminal_helper() {
 }
 
 #[test]
+fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
+    if let Some(mode) = env::var_os("LILT_DBUS_TEST") {
+        let root = PathBuf::from(env::var_os("XDG_DATA_HOME").unwrap());
+        let apps = lilt::catalog::discover();
+        assert_eq!(apps.len(), 1);
+        let gio_log = root.join("gio.log");
+        let gdbus_log = root.join("gdbus.log");
+        match mode.to_str().unwrap() {
+            "ok" => {
+                lilt::catalog::launch(&apps[0]).expect("gdbus activation succeeds");
+                let log = fs::read_to_string(&gdbus_log).unwrap();
+                assert_eq!(
+                    log.lines().collect::<Vec<_>>(),
+                    [
+                        "call",
+                        "--session",
+                        "--dest",
+                        "com.example.my-app",
+                        "--object-path",
+                        "/com/example/my_app",
+                        "--method",
+                        "org.freedesktop.Application.Activate",
+                        "{}",
+                    ]
+                );
+                assert!(
+                    !gio_log.exists(),
+                    "gio launch must not run for D-Bus entries"
+                );
+            }
+            "error" => {
+                let error =
+                    lilt::catalog::launch(&apps[0]).expect_err("gdbus failure must be reported");
+                assert!(error.contains("gdbus activation failed"), "{error}");
+                assert!(error.contains("ServiceUnknown"), "{error}");
+                assert!(
+                    !gio_log.exists(),
+                    "gio launch must not hide the D-Bus activation error"
+                );
+            }
+            "connect" => {
+                lilt::catalog::launch(&apps[0])
+                    .expect("a missing session bus falls back to gio launch");
+                assert!(gio_log.exists());
+            }
+            "missing" => {
+                lilt::catalog::launch(&apps[0]).expect("a missing gdbus falls back to gio launch");
+                assert!(gio_log.exists());
+            }
+            "exec" => {
+                lilt::catalog::launch(&apps[0]).expect("Exec entries use gio launch");
+                assert!(gio_log.exists());
+                assert!(!gdbus_log.exists());
+            }
+            "invalid" => {
+                lilt::catalog::launch(&apps[0])
+                    .expect("an invalid D-Bus app ID falls back to gio launch");
+                assert!(gio_log.exists());
+                assert!(!gdbus_log.exists());
+            }
+            other => panic!("unknown D-Bus launch test mode {other}"),
+        }
+        return;
+    }
+
+    let run = |mode: &str, id: &str, dbus: bool, gdbus: Option<&str>| {
+        let root = root(&format!("dbus-{mode}"));
+        let apps = root.join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(
+            apps.join(id),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=D-Bus App\nExec=/bin/true\nDBusActivatable={dbus}\n"
+            ),
+        )
+        .unwrap();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let gio_log = root.join("gio.log");
+        script(
+            &bin.join("gio"),
+            &format!(
+                "#!/bin/sh\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit 0\n",
+                gio_log.display(),
+                gio_log.display()
+            ),
+        );
+        if let Some(exit_body) = gdbus {
+            let gdbus_log = root.join("gdbus.log");
+            script(
+                &bin.join("gdbus"),
+                &format!(
+                    "#!/bin/sh\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\n{exit_body}\n",
+                    gdbus_log.display(),
+                    gdbus_log.display()
+                ),
+            );
+        }
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dbus_activation_uses_gdbus_and_falls_back_when_needed",
+            ])
+            .env("LILT_DBUS_TEST", mode)
+            .env("PATH", &bin)
+            .env("XDG_DATA_HOME", &root)
+            .env("XDG_DATA_DIRS", root.join("empty"))
+            .env("XDG_CURRENT_DESKTOP", "GNOME")
+            .env("LC_ALL", "C")
+            .status();
+        assert!(
+            status.unwrap().success(),
+            "D-Bus launch test mode {mode} failed"
+        );
+        fs::remove_dir_all(root).unwrap();
+    };
+
+    run("ok", "com.example.my-app.desktop", true, Some("exit 0"));
+    run(
+        "error",
+        "com.example.my-app.desktop",
+        true,
+        Some(
+            "printf '%s\\n' 'Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name com.example.my-app was not provided by any .service files' >&2\nexit 1",
+        ),
+    );
+    run(
+        "connect",
+        "com.example.my-app.desktop",
+        true,
+        Some(
+            "printf '%s\\n' 'Error connecting: Could not connect: No such file or directory' >&2\nexit 1",
+        ),
+    );
+    run("missing", "com.example.my-app.desktop", true, None);
+    run("exec", "com.example.my-app.desktop", false, Some("exit 0"));
+    run("invalid", "invalid.desktop", true, Some("exit 0"));
+}
+
+#[test]
 fn missing_gio_reports_clear_error() {
     if env::var_os("LILT_NO_GIO_TEST").is_some() {
         let apps = lilt::catalog::discover();
