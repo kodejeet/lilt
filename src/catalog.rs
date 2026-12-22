@@ -276,6 +276,10 @@ struct ParsedEntry {
 
 fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
     let text = crate::limited::read_to_string_limited(path, MAX_DESKTOP_BYTES).ok()?;
+    parse_entry(&text, id, catalog)
+}
+
+fn parse_entry(text: &str, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
     let mut section = "";
     let mut kind = None;
     let mut has_exec = false;
@@ -581,5 +585,156 @@ mod tests {
         ] {
             assert_eq!(dbus_activation_target(&invalid), None, "{invalid}");
         }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            (self.next() % limit as u64) as usize
+        }
+    }
+
+    fn binding_catalog() -> Catalog {
+        Catalog {
+            dirs: Vec::new(),
+            locales: vec!["fr".into(), "fr_FR".into()],
+            desktops: vec!["GNOME".into(), "ubuntu".into()],
+            path_dirs: vec![PathBuf::from("/bin")],
+            stamps: Vec::new(),
+            dir_mtimes: Vec::new(),
+            initialized: false,
+        }
+    }
+
+    fn assert_entry_invariants(entry: Option<ParsedEntry>, id: &str) {
+        if let Some(entry) = entry {
+            assert!(!id.is_empty());
+            assert_ne!(id, OWN_ENTRY);
+            assert_eq!(&*entry.app.id, id);
+            assert!(!entry.app.name.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn desktop_parser_properties_hold_for_malformed_and_perturbed_text() {
+        let catalog = binding_catalog();
+        let seed =
+            b"[Desktop Entry]\nType=Application\nName=Caf\xc3\xa9\nExec=/bin/true\nIcon=editor\n";
+        let seed = std::str::from_utf8(seed).unwrap();
+        assert_entry_invariants(parse_entry(seed, "cafe.desktop", &catalog), "cafe.desktop");
+        let alphabet: Vec<char> = "[]=#\\;:\n\r\t TypeApplicationNameExecHiddenNoDisplayDBusActivatableOnlyShowInNotShowInTryExecIconfr_FRGNOMEé中\u{0}\u{1f600}"
+            .chars()
+            .collect();
+        let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..600 {
+            let length = rng.below(300);
+            let text: String = (0..length)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            assert_entry_invariants(
+                parse_entry(&text, "random.desktop", &catalog),
+                "random.desktop",
+            );
+        }
+        for _ in 0..600 {
+            let mut bytes = seed.as_bytes().to_vec();
+            for _ in 0..1 + rng.below(8) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(bytes.len() + 1);
+                        bytes.insert(at, rng.next() as u8);
+                    }
+                    1 if !bytes.is_empty() => {
+                        let at = rng.below(bytes.len());
+                        bytes.remove(at);
+                    }
+                    _ if !bytes.is_empty() => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] = rng.next() as u8;
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                assert_entry_invariants(
+                    parse_entry(text, "mutated.desktop", &catalog),
+                    "mutated.desktop",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_parser_properties_hold_for_huge_lines_and_weird_ids() {
+        let catalog = binding_catalog();
+        let mut huge = String::from("[Desktop Entry]\nType=Application\nName=Huge\nExec=");
+        huge.push_str(&"a ".repeat(120_000));
+        huge.push_str("\nIcon=");
+        huge.push_str(&"i".repeat(120_000));
+        huge.push('\n');
+        assert!(huge.len() < MAX_DESKTOP_BYTES);
+        let parsed = parse_entry(&huge, "huge.desktop", &catalog).expect("bounded huge line entry");
+        assert_eq!(parsed.app.name.as_ref(), "Huge");
+
+        let mut rng = Rng::new(0x1234_5678_9abc_def0);
+        let id_chars: Vec<char> = "abcXYZ019.-_+@ éЖ中\n\t\0[]=;".chars().collect();
+        for _ in 0..500 {
+            let length = rng.below(80);
+            let id: String = (0..length)
+                .map(|_| id_chars[rng.below(id_chars.len())])
+                .collect();
+            let entry = parse_entry(
+                "[Desktop Entry]\nType=Application\nName=Weird\nExec=/bin/true\n",
+                &id,
+                &catalog,
+            );
+            assert_entry_invariants(entry, &id);
+            let target = dbus_activation_target(&id);
+            if let Some((name, path)) = target {
+                assert!(!name.is_empty() && path.starts_with('/'));
+                assert!(
+                    !path.contains("//")
+                        && path.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_file_reading_rejects_invalid_utf8_and_oversized_lines() {
+        let root = std::env::temp_dir().join(format!("lilt-entry-prop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let catalog = binding_catalog();
+        let invalid = root.join("invalid.desktop");
+        fs::write(&invalid, [b'N', b'a', b'm', b'e', b'=', 0xff, b'\n']).unwrap();
+        assert!(read_entry(&invalid, "invalid.desktop", &catalog).is_none());
+
+        let oversized = root.join("oversized.desktop");
+        let mut data = b"[Desktop Entry]\nType=Application\nName=Big\nExec=/bin/true\n".to_vec();
+        data.resize(MAX_DESKTOP_BYTES + 1, b'\n');
+        fs::write(&oversized, data).unwrap();
+        assert!(read_entry(&oversized, "oversized.desktop", &catalog).is_none());
+
+        let max_line = root.join("max.desktop");
+        let mut data = b"[Desktop Entry]\nType=Application\nName=Max\nExec=/bin/true\n#".to_vec();
+        data.resize(MAX_DESKTOP_BYTES, b'x');
+        fs::write(&max_line, data).unwrap();
+        assert!(read_entry(&max_line, "max.desktop", &catalog).is_some());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

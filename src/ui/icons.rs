@@ -1,17 +1,21 @@
 //! Resolve desktop icons and decode only the small bitmaps the launcher shows.
 //! Raster icons are cached as premultiplied RGBA; SVG files are converted by
-//! the system rsvg-convert on first use on a short-lived worker thread so a
-//! cold panel never waits for a subprocess before its first frame.
+//! the system rsvg-convert on first use on a bounded queue of short-lived
+//! worker threads so a cold panel never waits for a subprocess before its first
+//! frame and many SVGs cannot spawn an unbounded number of converters.
 use lilt::{catalog::data_dirs, limited};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs,
-    io::{self, Read},
+    io::{self, Cursor, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, TryRecvError},
+    sync::{
+        Arc, Mutex, OnceLock,
+        mpsc::{self, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +36,94 @@ const MAX_ICON_SIDE: u32 = 2048;
 const MAX_ICON_PIXELS: u64 = 4 * 1024 * 1024;
 const MAX_ICON_REQUEST: u32 = 512;
 const SVG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Global cap across all caches and worker threads. rsvg-convert processes can
+/// be memory-heavy, so at most two run at once; extra queued conversions wait
+/// without blocking the Wayland loop and the queue itself is bounded.
+const MAX_SVG_WORKERS: usize = 2;
+const MAX_SVG_QUEUE: usize = 32;
+
+struct SvgTask {
+    run: Box<dyn FnOnce() + Send>,
+    fail: Arc<dyn Fn() + Send + Sync>,
+}
+
+struct SvgQueue {
+    active: usize,
+    waiting: VecDeque<SvgTask>,
+}
+
+fn svg_queue() -> &'static Mutex<SvgQueue> {
+    static QUEUE: OnceLock<Mutex<SvgQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        Mutex::new(SvgQueue {
+            active: 0,
+            waiting: VecDeque::new(),
+        })
+    })
+}
+
+fn lock_svg_queue() -> std::sync::MutexGuard<'static, SvgQueue> {
+    svg_queue()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn submit_svg_task(task: SvgTask) -> bool {
+    let mut queue = lock_svg_queue();
+    if queue.active < MAX_SVG_WORKERS {
+        queue.active += 1;
+        drop(queue);
+        if !spawn_svg_worker(task) {
+            finish_svg_task();
+        }
+        true
+    } else if queue.waiting.len() < MAX_SVG_QUEUE {
+        queue.waiting.push_back(task);
+        true
+    } else {
+        false
+    }
+}
+
+fn spawn_svg_worker(task: SvgTask) -> bool {
+    let SvgTask { run, fail } = task;
+    let fail_on_spawn = fail.clone();
+    match thread::Builder::new()
+        .name("lilt-icon".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            if result.is_err() {
+                fail();
+            }
+            finish_svg_task();
+        }) {
+        Ok(_) => true,
+        Err(_) => {
+            fail_on_spawn();
+            false
+        }
+    }
+}
+
+/// Release the finished worker's slot, starting one queued conversion if any.
+fn finish_svg_task() {
+    loop {
+        let next = {
+            let mut queue = lock_svg_queue();
+            match queue.waiting.pop_front() {
+                Some(task) => task,
+                None => {
+                    queue.active = queue.active.saturating_sub(1);
+                    return;
+                }
+            }
+        };
+        if spawn_svg_worker(next) {
+            return;
+        }
+    }
+}
 
 pub struct Icon {
     pub width: u32,
@@ -120,14 +212,23 @@ impl Cache {
                 self.insert(key.clone(), Entry::Pending(reserve));
                 let sender = self.sender.clone();
                 let name = description.to_owned();
-                let spawned = thread::Builder::new()
-                    .name("lilt-icon".into())
-                    .stack_size(128 * 1024)
-                    .spawn(move || {
+                let fail_sender = self.sender.clone();
+                let fail_name = description.to_owned();
+                let fail = Arc::new(move || {
+                    let _ = fail_sender.send(IconEvent {
+                        name: fail_name.clone(),
+                        size,
+                        icon: None,
+                    });
+                });
+                let task = SvgTask {
+                    run: Box::new(move || {
                         let icon = rasterize_svg(&path, size);
                         let _ = sender.send(IconEvent { name, size, icon });
-                    });
-                if spawned.is_err() {
+                    }),
+                    fail,
+                };
+                if !submit_svg_task(task) {
                     self.insert(key.clone(), Entry::Ready(None));
                 }
             }
@@ -333,17 +434,286 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+fn valid_icon_dimensions(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_ICON_SIDE
+        && height <= MAX_ICON_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_ICON_PIXELS
+}
+
 fn decode_png_limited(bytes: &[u8]) -> Option<Pixmap> {
     let (width, height) = png_dimensions(bytes)?;
-    if width == 0
-        || height == 0
-        || width > MAX_ICON_SIDE
-        || height > MAX_ICON_SIDE
-        || u64::from(width) * u64::from(height) > MAX_ICON_PIXELS
-    {
+    if !valid_icon_dimensions(width, height) {
         return None;
     }
     Pixmap::decode_png(bytes).ok()
+}
+
+fn premultiply_pixel(dst: &mut [u8], r: u8, g: u8, b: u8, a: u8) {
+    let color = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+    dst[0] = color.red();
+    dst[1] = color.green();
+    dst[2] = color.blue();
+    dst[3] = color.alpha();
+}
+
+fn decode_rgba_row(
+    row: &[u8],
+    color_type: png::ColorType,
+    width: usize,
+    rgba: &mut [u8],
+) -> Option<()> {
+    if rgba.len() != width.checked_mul(4)? {
+        return None;
+    }
+    match color_type {
+        png::ColorType::Rgb => {
+            if row.len() != width.checked_mul(3)? {
+                return None;
+            }
+            for (dst, source) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(3)) {
+                premultiply_pixel(dst, source[0], source[1], source[2], 255);
+            }
+        }
+        png::ColorType::Rgba => {
+            if row.len() != width.checked_mul(4)? {
+                return None;
+            }
+            for (dst, source) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                premultiply_pixel(dst, source[0], source[1], source[2], source[3]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            if row.len() != width {
+                return None;
+            }
+            for (dst, &gray) in rgba.chunks_exact_mut(4).zip(row) {
+                premultiply_pixel(dst, gray, gray, gray, 255);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if row.len() != width.checked_mul(2)? {
+                return None;
+            }
+            for (dst, source) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(2)) {
+                premultiply_pixel(dst, source[0], source[0], source[0], source[1]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    Some(())
+}
+
+fn scale_png_row(
+    row: &[u8],
+    row_len: usize,
+    color_type: png::ColorType,
+    width: usize,
+    size: u32,
+    rgba: &mut [u8],
+    hrow: &mut [u8],
+) -> Option<()> {
+    if row.len() != row_len {
+        return None;
+    }
+    decode_rgba_row(row, color_type, width, rgba)?;
+    resize_line(rgba, width as u32, size, hrow);
+    Some(())
+}
+
+/// Decode and downscale a PNG in one pass instead of retaining full-size
+/// decoded RGBA buffers (which glibc can keep in its arena afterward).
+fn decode_png_scaled_limited(bytes: &[u8], size: u32) -> Option<Icon> {
+    if size == 0 || size > MAX_ICON_REQUEST {
+        return None;
+    }
+    let (raw_width, raw_height) = png_dimensions(bytes)?;
+    if !valid_icon_dimensions(raw_width, raw_height) {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_limits(png::Limits {
+        bytes: 16 * 1024 * 1024,
+    });
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height, interlaced, animated) = {
+        let info = reader.info();
+        (
+            info.width,
+            info.height,
+            info.interlaced,
+            info.animation_control.is_some(),
+        )
+    };
+    if width != raw_width || height != raw_height || !valid_icon_dimensions(width, height) {
+        return None;
+    }
+    if interlaced || animated {
+        // Keep APNG/interlaced semantics via the existing full decode path.
+        drop(reader);
+        return Some(resize(decode_png_limited(bytes)?, size));
+    }
+    let (color_type, bit_depth) = reader.output_color_type();
+    if bit_depth != png::BitDepth::Eight || color_type == png::ColorType::Indexed {
+        return None;
+    }
+    let row_len = reader.output_line_size(width)?;
+    let width = width as usize;
+    let height = height as usize;
+    let size = size as usize;
+    let dst_row = size.checked_mul(4)?;
+    let mut rgba = vec![0u8; width.checked_mul(4)?];
+    let mut hrow = vec![0u8; dst_row];
+    let mut pixels = vec![0u8; size.checked_mul(dst_row)?];
+    let mut rows = 0usize;
+
+    if height == size {
+        while rows < height {
+            let row = reader.next_row().ok()??;
+            scale_png_row(
+                row.data(),
+                row_len,
+                color_type,
+                width,
+                size as u32,
+                &mut rgba,
+                &mut hrow,
+            )?;
+            let start = rows * dst_row;
+            pixels[start..start + dst_row].copy_from_slice(&hrow);
+            rows += 1;
+        }
+    } else if height > size {
+        struct Accumulator {
+            dest: usize,
+            start: f32,
+            end: f32,
+            sum: Vec<f32>,
+        }
+        let step = height as f32 / size as f32;
+        let normalize = 1.0 / step;
+        let mut active: VecDeque<Accumulator> = VecDeque::new();
+        let mut next_dest = 0usize;
+        while rows < height {
+            let row = reader.next_row().ok()??;
+            scale_png_row(
+                row.data(),
+                row_len,
+                color_type,
+                width,
+                size as u32,
+                &mut rgba,
+                &mut hrow,
+            )?;
+            let y = rows as f32;
+            let y_end = y + 1.0;
+            let last_row = rows + 1 == height;
+            while next_dest < size {
+                let start = next_dest as f32 * step;
+                if start >= y_end && !last_row {
+                    break;
+                }
+                let end = start + step;
+                active.push_back(Accumulator {
+                    dest: next_dest,
+                    start,
+                    end,
+                    sum: vec![0.0; dst_row],
+                });
+                next_dest += 1;
+            }
+            for accumulator in active.iter_mut() {
+                let overlap = accumulator.end.min(y_end) - accumulator.start.max(y);
+                if overlap > 0.0 {
+                    for (sum, &value) in accumulator.sum.iter_mut().zip(&hrow) {
+                        *sum += f32::from(value) * overlap;
+                    }
+                }
+            }
+            while active
+                .front()
+                .is_some_and(|accumulator| last_row || accumulator.end <= y_end)
+            {
+                let accumulator = active.pop_front()?;
+                let start = accumulator.dest * dst_row;
+                for (dst, sum) in pixels[start..start + dst_row]
+                    .iter_mut()
+                    .zip(accumulator.sum)
+                {
+                    *dst = (sum * normalize).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            rows += 1;
+        }
+        if !active.is_empty() || next_dest != size {
+            return None;
+        }
+    } else {
+        let last_source = (height - 1) as f32;
+        let mut previous = vec![0u8; dst_row];
+        let mut next_dest = 0usize;
+        while rows < height {
+            let row = reader.next_row().ok()??;
+            scale_png_row(
+                row.data(),
+                row_len,
+                color_type,
+                width,
+                size as u32,
+                &mut rgba,
+                &mut hrow,
+            )?;
+            loop {
+                if next_dest >= size {
+                    break;
+                }
+                let sy = ((next_dest as f32 + 0.5) * height as f32 / size as f32 - 0.5)
+                    .clamp(0.0, last_source);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(height - 1);
+                if y1 > rows {
+                    break;
+                }
+                let row0 = if y0 == rows {
+                    &hrow[..]
+                } else if rows > 0 && y0 + 1 == rows {
+                    &previous[..]
+                } else {
+                    return None;
+                };
+                let row1 = if y1 == rows {
+                    &hrow[..]
+                } else if rows > 0 && y1 + 1 == rows {
+                    &previous[..]
+                } else {
+                    return None;
+                };
+                let fraction = sy - y0 as f32;
+                let output = &mut pixels[next_dest * dst_row..][..dst_row];
+                for ((dst, &left), &right) in output.iter_mut().zip(row0.iter()).zip(row1.iter()) {
+                    let a = f32::from(left);
+                    *dst = (a + (f32::from(right) - a) * fraction)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                next_dest += 1;
+            }
+            previous.copy_from_slice(&hrow);
+            rows += 1;
+        }
+        if next_dest != size {
+            return None;
+        }
+    }
+    reader.finish().ok()?;
+    let size = size as u32;
+    Some(Icon {
+        width: size,
+        height: size,
+        pixels,
+    })
 }
 
 fn load_png(path: &Path, size: u32) -> Option<Icon> {
@@ -351,8 +721,7 @@ fn load_png(path: &Path, size: u32) -> Option<Icon> {
         return None;
     }
     let bytes = limited::read_file_limited(path, MAX_ICON_INPUT_BYTES).ok()?;
-    let pixmap = decode_png_limited(&bytes)?;
-    Some(resize(pixmap, size))
+    decode_png_scaled_limited(&bytes, size)
 }
 
 fn rasterize_svg(path: &Path, size: u32) -> Option<Icon> {
@@ -360,8 +729,7 @@ fn rasterize_svg(path: &Path, size: u32) -> Option<Icon> {
         return None;
     }
     let bytes = svg_png(path, size)?;
-    let pixmap = decode_png_limited(&bytes)?;
-    Some(resize(pixmap, size))
+    decode_png_scaled_limited(&bytes, size)
 }
 
 fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
@@ -679,6 +1047,7 @@ mod tests {
         huge_header[16..20].copy_from_slice(&5000u32.to_be_bytes());
         huge_header[20..24].copy_from_slice(&20u32.to_be_bytes());
         assert!(decode_png_limited(&huge_header).is_none());
+        assert!(decode_png_scaled_limited(&huge_header, 32).is_none());
 
         let large = root.join("large.png");
         fs::File::create(&large)
@@ -689,8 +1058,12 @@ mod tests {
 
         let mut pixmap = Pixmap::new(2, 2).unwrap();
         pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let encoded = pixmap.encode_png().unwrap();
+        for cut in [12, 33, encoded.len() / 2, encoded.len() - 1] {
+            assert!(decode_png_scaled_limited(&encoded[..cut], 32).is_none());
+        }
         let valid = root.join("valid.png");
-        fs::write(&valid, pixmap.encode_png().unwrap()).unwrap();
+        fs::write(&valid, encoded).unwrap();
         assert!(load_png(&valid, 0).is_none());
         assert!(load_png(&valid, MAX_ICON_REQUEST + 1).is_none());
         let icon = load_png(&valid, 1).expect("small valid PNG decodes");
@@ -805,6 +1178,270 @@ mod tests {
         seen.clear();
         visit_theme("Bad", std::slice::from_ref(&root), &mut chain, &mut seen, 0);
         assert_eq!(chain, ["Bad"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn svg_conversions_share_a_bounded_worker_and_queue_cap() {
+        use std::sync::{
+            Condvar,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let total = MAX_SVG_WORKERS + MAX_SVG_QUEUE;
+        for _ in 0..total {
+            let running = running.clone();
+            let peak = peak.clone();
+            let done_tx = done_tx.clone();
+            let release = release.clone();
+            let fail_tx = done_tx.clone();
+            let fail = Arc::new(move || {
+                let _ = fail_tx.send(false);
+            });
+            let task = SvgTask {
+                run: Box::new(move || {
+                    let active = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(active, Ordering::SeqCst);
+                    let (lock, wake) = &*release;
+                    let mut go = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !*go {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        go = wake.wait_timeout(go, remaining).unwrap().0;
+                    }
+                    drop(go);
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    let _ = done_tx.send(true);
+                }),
+                fail,
+            };
+            assert!(submit_svg_task(task));
+        }
+        // The queue is full: submit refuses another task immediately rather
+        // than growing the waiting list without bound.
+        let rejected = SvgTask {
+            run: Box::new(|| {}),
+            fail: Arc::new(|| {}),
+        };
+        assert!(!submit_svg_task(rejected));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while peak.load(Ordering::SeqCst) < MAX_SVG_WORKERS && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MAX_SVG_WORKERS,
+            "workers exceeded the global SVG cap"
+        );
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        for _ in 0..total {
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                "queued SVG task did not complete"
+            );
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_SVG_WORKERS);
+    }
+
+    fn encode_test_png(
+        width: u32,
+        height: u32,
+        color: png::ColorType,
+        depth: png::BitDepth,
+        palette: Option<&[u8]>,
+        trns: Option<&[u8]>,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut output, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            if let Some(palette) = palette {
+                encoder.set_palette(palette.to_vec());
+            }
+            if let Some(trns) = trns {
+                encoder.set_trns(trns.to_vec());
+            }
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(data).unwrap();
+            writer.finish().unwrap();
+        }
+        output
+    }
+
+    #[test]
+    fn streaming_png_scale_matches_full_decode_and_resize() {
+        let widths = [5u32, 7, 3];
+        let heights = [7u32, 5, 2];
+        for (&width, &height) in widths.iter().zip(&heights) {
+            let count = (width * height) as usize;
+            let mut rgb = Vec::with_capacity(count * 3);
+            let mut rgba = Vec::with_capacity(count * 4);
+            let mut gray = Vec::with_capacity(count);
+            let mut gray_alpha = Vec::with_capacity(count * 2);
+            let mut rgb16 = Vec::with_capacity(count * 6);
+            let mut rgba16 = Vec::with_capacity(count * 8);
+            for i in 0..count {
+                let r = ((i * 73 + 11) % 256) as u8;
+                let g = ((i * 151 + 37) % 256) as u8;
+                let b = ((i * 29 + 97) % 256) as u8;
+                let a = [0, 1, 39, 128, 200, 254, 255][i % 7] as u8;
+                let gray_value = ((i * 83 + 19) % 256) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+                rgba.extend_from_slice(&[r, g, b, a]);
+                gray.push(gray_value);
+                gray_alpha.extend_from_slice(&[gray_value, a]);
+                for channel in [r, g, b] {
+                    rgb16.extend_from_slice(&(u16::from(channel) * 257).to_be_bytes());
+                }
+                for channel in [r, g, b, a] {
+                    rgba16.extend_from_slice(&(u16::from(channel) * 257).to_be_bytes());
+                }
+            }
+            let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 127, 127, 127];
+            let indexed: Vec<u8> = (0..count).map(|i| (i % 4) as u8).collect();
+            let alpha_table = [0, 64, 192, 255];
+            let fixtures = [
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Rgb,
+                    png::BitDepth::Eight,
+                    None,
+                    None,
+                    &rgb,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Rgba,
+                    png::BitDepth::Eight,
+                    None,
+                    None,
+                    &rgba,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Grayscale,
+                    png::BitDepth::Eight,
+                    None,
+                    None,
+                    &gray,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::GrayscaleAlpha,
+                    png::BitDepth::Eight,
+                    None,
+                    None,
+                    &gray_alpha,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Rgb,
+                    png::BitDepth::Sixteen,
+                    None,
+                    None,
+                    &rgb16,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Rgba,
+                    png::BitDepth::Sixteen,
+                    None,
+                    None,
+                    &rgba16,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Indexed,
+                    png::BitDepth::Eight,
+                    Some(&palette),
+                    None,
+                    &indexed,
+                ),
+                encode_test_png(
+                    width,
+                    height,
+                    png::ColorType::Indexed,
+                    png::BitDepth::Eight,
+                    Some(&palette),
+                    Some(&alpha_table),
+                    &indexed,
+                ),
+            ];
+            for bytes in fixtures {
+                for size in [1, 2, 3, 4, 5, 6, 7, 10] {
+                    let expected = resize(decode_png_limited(&bytes).unwrap(), size);
+                    let actual = decode_png_scaled_limited(&bytes, size).unwrap();
+                    assert_eq!(
+                        (actual.width, actual.height, actual.pixels),
+                        (expected.width, expected.height, expected.pixels),
+                        "streaming decode differs for {}x{} at {size}",
+                        width,
+                        height
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_png_and_theme_properties_fail_safely() {
+        let mut state = 0x1319_8a2e_0370_7344u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for _ in 0..256 {
+            let length = (next() % 2048) as usize;
+            let bytes: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+            assert!(decode_png_limited(&bytes).is_none());
+            assert!(decode_png_scaled_limited(&bytes, 32).is_none());
+        }
+        let root = temp_dir("fuzz-themes");
+        for i in 0..48 {
+            let name = format!("Theme{i}");
+            let dir = root.join(&name);
+            fs::create_dir_all(&dir).unwrap();
+            let length = (next() % 4096) as usize;
+            let bytes: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+            fs::write(dir.join("index.theme"), bytes).unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            visit_theme(&name, std::slice::from_ref(&root), &mut chain, &mut seen, 0);
+            assert_eq!(chain, [name]);
+        }
+        // A syntactically valid PNG header with random dimensions must never
+        // allocate pixels beyond the side/pixel limits.
+        let mut header = vec![0u8; 33];
+        header[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        header[8..12].copy_from_slice(&13u32.to_be_bytes());
+        header[12..16].copy_from_slice(b"IHDR");
+        let width = (next() % 4096) as u32;
+        let height = (next() % 4096) as u32;
+        header[16..20].copy_from_slice(&width.to_be_bytes());
+        header[20..24].copy_from_slice(&height.to_be_bytes());
+        assert!(decode_png_limited(&header).is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 

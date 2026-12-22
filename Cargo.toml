@@ -7,15 +7,17 @@ publish = false
 
 [features]
 default = ["ui"]
-ui = ["dep:memmap2", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser"]
+ui = ["dep:memmap2", "dep:png", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
 memmap2 = { version = "0.9", optional = true }
+png = { version = "0.18", default-features = false, optional = true }
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["png-format", "simd", "std"], optional = true }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 unicode-normalization = "0.1"
 
 [dev-dependencies]

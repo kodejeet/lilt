@@ -1,5 +1,7 @@
 //! The headless part of Lilt. No display server or UI main loop is needed here.
 pub mod catalog;
+pub mod frecency;
+pub mod history;
 #[doc(hidden)]
 pub mod limited;
 pub mod search;

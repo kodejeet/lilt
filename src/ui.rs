@@ -181,10 +181,22 @@ enum KeyAction {
     Dismiss,
     Navigate(isize),
     Launch,
+    LaunchResult(usize),
+    LaunchLast,
     Paste,
     Edited,
     SelectionChanged,
     CaretReset,
+}
+
+/// Map top-row and keypad digit keysyms to their numeric value.
+fn digit_key(keysym: Keysym) -> Option<u8> {
+    let raw = keysym.raw();
+    match raw {
+        0x30..=0x39 => Some((raw - 0x30) as u8),
+        0xffb0..=0xffb9 => Some((raw - 0xffb0) as u8),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,6 +226,19 @@ fn query_key_action(
             KeyAction::Ignore
         } else {
             KeyAction::Launch
+        };
+    }
+    if modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.logo
+        && let Some(digit) = digit_key(keysym)
+    {
+        return if repeat {
+            KeyAction::Ignore
+        } else if digit == 0 {
+            KeyAction::LaunchLast
+        } else {
+            KeyAction::LaunchResult(usize::from(digit - 1))
         };
     }
     let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.logo;
@@ -448,6 +473,10 @@ struct State {
     probe_frame_pending: bool,
 }
 
+fn visible_index(hits: &lilt::search::Hits, slot: usize) -> Option<usize> {
+    hits.get(slot).copied().flatten()
+}
+
 impl State {
     fn refresh_hits(&mut self) {
         self.selected = 0;
@@ -496,6 +525,17 @@ impl State {
         }
         #[cfg(feature = "probe")]
         tick("catalog_indexed");
+    }
+
+    /// Load launch scores only when a panel opens. SQLite work and sorting
+    /// happen once per presentation, never inside the search loop.
+    fn reload_history(&mut self) {
+        #[cfg(feature = "probe")]
+        tick("history_start");
+        let scores = lilt::history::load_scores();
+        self.index.apply_frecency(&scores);
+        #[cfg(feature = "probe")]
+        tick("history_loaded");
     }
 
     fn present(&mut self) -> Result<(), String> {
@@ -554,6 +594,7 @@ impl State {
             .flush()
             .map_err(|e| format!("could not flush Wayland requests: {e}"))?;
         self.reload_catalog();
+        self.reload_history();
         self.reset_for_presentation();
         Ok(())
     }
@@ -663,15 +704,28 @@ impl State {
         }
     }
 
-    #[cfg(not(feature = "probe"))]
-    fn selected_app(&self) -> Option<&catalog::App> {
-        let index = self.hits.get(self.selected).copied().flatten()?;
-        Some(self.index.app(index))
+    fn launch_selected(&mut self) {
+        self.launch_slot(self.selected);
     }
 
-    fn launch_selected(&mut self) {
+    fn launch_result(&mut self, slot: usize) {
+        self.launch_slot(slot);
+    }
+
+    fn launch_last_result(&mut self) {
+        let count = self.hits.iter().flatten().count();
+        if count > 0 {
+            self.launch_slot(count - 1);
+        }
+    }
+
+    fn launch_slot(&mut self, slot: usize) {
+        let Some(index) = visible_index(&self.hits, slot) else {
+            return;
+        };
         #[cfg(feature = "probe")]
         {
+            let _ = index;
             self.dismiss();
         }
         #[cfg(not(feature = "probe"))]
@@ -679,9 +733,7 @@ impl State {
             if self.pending_launch.is_some() {
                 return;
             }
-            let Some(app) = self.selected_app().cloned() else {
-                return;
-            };
+            let app = self.index.app(index).clone();
             if let Err(reason) = self.start_launch(app) {
                 self.finish_launch(Err(reason));
             }
@@ -707,7 +759,13 @@ impl State {
         if let Err(error) = std::thread::Builder::new()
             .name("lilt-launch".into())
             .spawn(move || {
-                let _ = tx.send(catalog::launch(&app));
+                let result = catalog::launch(&app);
+                if result.is_ok()
+                    && let Err(error) = lilt::history::record_launch(&app.id)
+                {
+                    eprintln!("Lilt: {error}");
+                }
+                let _ = tx.send(result);
             })
         {
             self.cancel_launch_listener();
@@ -825,6 +883,8 @@ impl State {
             KeyAction::Dismiss => self.dismiss(),
             KeyAction::Navigate(step) => self.navigate(step),
             KeyAction::Launch => self.launch_selected(),
+            KeyAction::LaunchResult(slot) => self.launch_result(slot),
+            KeyAction::LaunchLast => self.launch_last_result(),
             KeyAction::Paste => {
                 if let Err(error) = self.request_paste() {
                     eprintln!("Lilt: {error}");
@@ -1607,6 +1667,11 @@ mod tests {
             env::var_os("XDG_DATA_HOME").as_deref(),
             Some(root.as_os_str())
         );
+        let expected_history = root.join("history.sqlite3");
+        assert_eq!(
+            env::var_os("LILT_HISTORY").as_deref(),
+            Some(expected_history.as_os_str())
+        );
         if env::var_os("PATH").as_deref() != Some(root.as_os_str()) {
             let status = std::process::Command::new(env::current_exe().unwrap())
                 .args([
@@ -1806,12 +1871,64 @@ mod tests {
         assert!(ui.failed && ui.presented.is_some());
         key(&mut ui, Keysym::e, Some("editor"), false);
         assert!(!ui.failed);
-        assert_eq!(ui.selected_app().unwrap().name.as_ref(), "Editor");
+        assert_eq!(
+            ui.index.app(ui.hits[ui.selected].unwrap()).name.as_ref(),
+            "Editor"
+        );
         std::fs::remove_file(root.join("gio")).unwrap();
         std::os::unix::fs::symlink("/bin/true", root.join("gio")).unwrap();
         key(&mut ui, Keysym::KP_Enter, None, false);
         wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
         assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+        let history = lilt::history::History::load_from(&expected_history);
+        assert_eq!(history.len(), 1, "successful launch was not recorded");
+        assert!(
+            lilt::history::load_scores_from(&expected_history, lilt::frecency::now_unix_secs(),)
+                .contains_key("Editor.desktop")
+        );
+
+        // Alt+digit launches the corresponding visible slot, ignores repeats
+        // and out-of-range slots, Alt+0 launches the last visible match and a
+        // successful launch records history.
+        ui.present().unwrap();
+        wait(&mut ui, &mut events, |s| {
+            s.presented.as_ref().is_some_and(|p| p.mapped)
+        });
+        key(&mut ui, Keysym::t, Some("term"), false);
+        assert_eq!(ui.hits.iter().flatten().count(), 1);
+        ui.modifiers.alt = true;
+        key(&mut ui, Keysym::_1, None, true);
+        assert!(ui.pending_launch.is_none() && ui.presented.is_some());
+        key(&mut ui, Keysym::_2, None, false);
+        assert!(ui.pending_launch.is_none() && ui.presented.is_some());
+        assert_eq!(
+            lilt::history::History::load_from(&expected_history).len(),
+            1,
+            "ignored Alt+digit changed launch history"
+        );
+        key(&mut ui, Keysym::_1, None, false);
+        ui.modifiers.alt = false;
+        wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
+        assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+        let history = lilt::history::History::load_from(&expected_history);
+        assert_eq!(history.len(), 2, "Alt+1 launch was not recorded");
+
+        ui.present().unwrap();
+        wait(&mut ui, &mut events, |s| {
+            s.presented.as_ref().is_some_and(|p| p.mapped)
+        });
+        key(&mut ui, Keysym::t, Some("term"), false);
+        ui.modifiers.alt = true;
+        key(&mut ui, Keysym::KP_0, None, false);
+        ui.modifiers.alt = false;
+        wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
+        assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+        let history = lilt::history::History::load_from(&expected_history);
+        assert_eq!(history.len(), 2, "Alt+0 should update the existing entry");
+        assert!(
+            lilt::history::load_scores_from(&expected_history, lilt::frecency::now_unix_secs(),)
+                .contains_key("Terminal.desktop")
+        );
 
         // A second Enter while the first launch is still waiting on gio must
         // not spawn another helper or dismiss a newer presentation.
@@ -1914,6 +2031,197 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "probe"))]
+    #[ignore = "needs a private XDG fixture and a headless or live Wayland session"]
+    fn wayland_lifecycle_soak() {
+        use std::{env, fs, path::Path, time::Duration};
+        let root = std::path::PathBuf::from(
+            env::var_os("LILT_SOAK_FIXTURE").expect("set LILT_SOAK_FIXTURE (run scripts/soak.sh)"),
+        );
+        let expected_history = root.join("history.sqlite3");
+        assert_eq!(
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            Some(root.as_os_str())
+        );
+        assert_eq!(
+            env::var_os("LILT_HISTORY").as_deref(),
+            Some(expected_history.as_os_str())
+        );
+        if env::var_os("PATH").as_deref() != Some(root.as_os_str()) {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::tests::wayland_lifecycle_soak",
+                    "--ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("PATH", &root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cycles: usize = env::var("LILT_SOAK_CYCLES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(600);
+        assert!(
+            (500..=1000).contains(&cycles),
+            "soak cycles must be 500..=1000"
+        );
+        assert_eq!(
+            root.join("gio").read_link().unwrap(),
+            Path::new("/bin/true")
+        );
+
+        #[derive(Clone, Copy)]
+        struct Sample {
+            rss_kib: u64,
+            pss_kib: u64,
+            fds: usize,
+            memfds: usize,
+        }
+        fn sample() -> Sample {
+            let rollup = fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+            let kib = |key: &str| {
+                rollup
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
+            };
+            let fds = fs::read_dir("/proc/self/fd")
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            let maps = fs::read_to_string("/proc/self/maps").unwrap_or_default();
+            let memfds = maps.lines().filter(|line| line.contains("memfd:")).count();
+            Sample {
+                rss_kib: kib("Rss:"),
+                pss_kib: kib("Pss:"),
+                fds,
+                memfds,
+            }
+        }
+
+        let (mut ui, mut events) = setup(false, 7).unwrap();
+        ui.app_id = format!("local.lilt.SoakTest.p{}", std::process::id());
+        ui.resident = true;
+        fn wait(
+            ui: &mut State,
+            events: &mut EventLoop<'static, State>,
+            ready: impl Fn(&State) -> bool,
+        ) {
+            for _ in 0..400 {
+                if ready(ui) {
+                    return;
+                }
+                events.dispatch(Duration::from_millis(10), ui).unwrap();
+                assert!(ui.fatal.is_none(), "{:?}", ui.fatal);
+            }
+            panic!("timed out waiting for a soak lifecycle transition");
+        }
+        fn key(ui: &mut State, keysym: Keysym, text: Option<&str>) {
+            ui.handle_key(
+                KeyEvent {
+                    time: 0,
+                    raw_code: 0,
+                    keysym,
+                    utf8: text.map(str::to_owned),
+                },
+                false,
+            );
+        }
+        let run_cycle = |ui: &mut State, events: &mut EventLoop<'static, State>, i: usize| {
+            ui.present().unwrap();
+            wait(ui, events, |s| {
+                s.presented.as_ref().is_some_and(|p| p.mapped)
+            });
+            assert!(ui.query.is_empty(), "query was not reset before cycle {i}");
+            assert!(!ui.failed);
+            if i.is_multiple_of(2) {
+                key(ui, Keysym::e, Some("e"));
+            } else {
+                key(ui, Keysym::t, Some("t"));
+            }
+            assert!(!ui.query.is_empty());
+            assert!(ui.hits.iter().flatten().count() >= 1);
+            if i.is_multiple_of(3) {
+                ui.modifiers.alt = true;
+                key(ui, Keysym::_1, None);
+                ui.modifiers.alt = false;
+            } else {
+                key(ui, Keysym::Return, None);
+            }
+            wait(ui, events, |s| {
+                s.pending_launch.is_none() && s.presented.is_none()
+            });
+            assert!(!ui.failed, "launch failed in cycle {i}");
+            assert!(!ui.exit, "resident exited in cycle {i}");
+        };
+
+        let warmup = 32.min(cycles / 2);
+        for i in 0..warmup {
+            run_cycle(&mut ui, &mut events, i);
+        }
+        let baseline = sample();
+        assert_eq!(baseline.memfds, 0, "hidden baseline retained memfd buffers");
+        let mut max_memfds = 0usize;
+        let mut max_fds = baseline.fds;
+        for i in warmup..cycles {
+            run_cycle(&mut ui, &mut events, i);
+            let current = sample();
+            assert_eq!(
+                current.memfds, 0,
+                "hidden cycle {i} retained a memfd buffer"
+            );
+            max_memfds = max_memfds.max(current.memfds);
+            max_fds = max_fds.max(current.fds);
+            if (i + 1) % 100 == 0 || i + 1 == cycles {
+                println!(
+                    "soak cycles={} rss_kib={} pss_kib={} fds={} memfds={}",
+                    i + 1,
+                    current.rss_kib,
+                    current.pss_kib,
+                    current.fds,
+                    current.memfds
+                );
+            }
+        }
+        let end = sample();
+        println!(
+            "soak baseline rss_kib={} pss_kib={} fds={} memfds={}",
+            baseline.rss_kib, baseline.pss_kib, baseline.fds, baseline.memfds
+        );
+        println!(
+            "soak end rss_kib={} pss_kib={} fds={} memfds={} max_fds={} max_memfds={}",
+            end.rss_kib, end.pss_kib, end.fds, end.memfds, max_fds, max_memfds
+        );
+        assert_eq!(end.memfds, 0, "hidden resident retained a memfd buffer");
+        assert!(
+            end.fds <= baseline.fds + 2,
+            "file descriptors leaked: baseline {} end {}",
+            baseline.fds,
+            end.fds
+        );
+        assert!(
+            end.rss_kib <= baseline.rss_kib + 4096,
+            "RSS grew by {} KiB over {} cycles",
+            end.rss_kib.saturating_sub(baseline.rss_kib),
+            cycles - warmup
+        );
+        assert!(
+            end.pss_kib <= baseline.pss_kib + 2048,
+            "PSS grew by {} KiB over {} cycles",
+            end.pss_kib.saturating_sub(baseline.pss_kib),
+            cycles - warmup
+        );
+        let history = lilt::history::History::load_from(&expected_history);
+        assert_eq!(history.len(), 2, "soak launches were not persisted");
+    }
+
+    #[test]
     fn duplicate_panel_is_rejected_but_probes_are_independent() {
         let id = format!("local.lilt.Test.p{}", std::process::id());
         let owner = claim_panel(&id).unwrap().unwrap();
@@ -1958,7 +2266,7 @@ mod tests {
     #[test]
     fn empty_index_and_queries_are_reported() {
         let apps = vec![App {
-            id: "terminal.desktop".into(),
+            id: "Terminal.desktop".into(),
             name: "Terminal".into(),
             icon: None,
         }];
@@ -2331,6 +2639,85 @@ mod tests {
             apply(&mut query, &mut selected, &up, modifiers, true),
             KeyAction::Navigate(-1)
         );
+    }
+
+    #[test]
+    fn visible_slot_requires_a_mapped_result() {
+        let mut hits = [None; lilt::search::MAX_RESULTS];
+        hits[0] = Some(4);
+        hits[2] = Some(7);
+        assert_eq!(visible_index(&hits, 0), Some(4));
+        assert_eq!(visible_index(&hits, 1), None);
+        assert_eq!(visible_index(&hits, 2), Some(7));
+        assert_eq!(visible_index(&hits, lilt::search::MAX_RESULTS), None);
+    }
+
+    #[test]
+    fn alt_digits_select_visible_result_slots() {
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let mut query = String::from("keep");
+        let mut selected = true;
+        for (keysym, expected) in [
+            (Keysym::_1, KeyAction::LaunchResult(0)),
+            (Keysym::_2, KeyAction::LaunchResult(1)),
+            (Keysym::_9, KeyAction::LaunchResult(8)),
+            (Keysym::_0, KeyAction::LaunchLast),
+            (Keysym::KP_1, KeyAction::LaunchResult(0)),
+            (Keysym::KP_9, KeyAction::LaunchResult(8)),
+            (Keysym::KP_0, KeyAction::LaunchLast),
+        ] {
+            assert_eq!(
+                query_key_action(
+                    &mut query,
+                    &mut selected,
+                    alt,
+                    keysym,
+                    Some("ignored"),
+                    false
+                ),
+                expected,
+                "{keysym:?}"
+            );
+            assert_eq!(
+                query_key_action(
+                    &mut query,
+                    &mut selected,
+                    alt,
+                    keysym,
+                    Some("ignored"),
+                    true
+                ),
+                KeyAction::Ignore,
+                "repeat {keysym:?}"
+            );
+        }
+        assert_eq!(query, "keep");
+        assert!(selected);
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            query_key_action(&mut query, &mut selected, ctrl_alt, Keysym::_1, None, false),
+            KeyAction::Ignore
+        );
+        let plain = Modifiers::default();
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                plain,
+                Keysym::_1,
+                Some("1"),
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "1");
     }
 
     #[test]

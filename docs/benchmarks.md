@@ -105,6 +105,72 @@ the font candidate list is Ubuntu/Debian-oriented, the Fedora, Arch and
 openSUSE runs set `LILT_FONT` to the distribution's DejaVu Sans path for the
 system-font test.
 
+### Beta-completion feature build, December 22, 2026
+
+The feature-complete tree on top of `79a1829` adds `Alt+1`–`Alt+0`
+launching, bundled-SQLite launch history/frecency, automatic bounded font
+fallback, the global SVG conversion cap and parser property tests. Built with
+the same `scripts/release.sh` profile on the same host:
+
+| Artifact | Bytes |
+| --- | ---: |
+| `lilt` | 54,928 |
+| `lilt-ui` | 2,100,592 |
+| **Both** | **2,155,520** |
+
+`lilt` still links only `libc.so.6`; `lilt-ui` links only
+`libxkbcommon.so.0`, `libm.so.6` and `libc.so.6`, with SQLite compiled in
+statically (no `libsqlite3.so` and no `libgcc_s.so.1`). The increase over the
+1,076,376-byte optimization build is mostly bundled SQLite plus the new
+history, fallback-font and SVG-worker code. The startup, memory, idle-CPU and
+rendering figures above were measured on `79a1829` before these features; the
+new build's hidden-state bounds were checked by the lifecycle soak below, but
+the latency benchmark was not repeated for this change.
+
+A 500-cycle `scripts/soak.sh` run in a private headless Mutter session on the
+feature tree bounded hidden RSS at 8,404 KiB (baseline 8,340), PSS at 4,314 KiB
+(baseline 4,307), file descriptors at 9 (max 9, baseline 9) and `memfd`
+mappings at 0, with persisted history verified. `./scripts/bench.sh search`
+rebuilt against the frecency-aware index reported worst p50/p95 of
+21.3/24.9 µs (`t`) across the 15 inputs, still well under the 1 ms target.
+
+### PNG icon memory fix, December 22, 2026
+
+Querying real applications exposed a retained-memory jump after the
+beta-completion build. Small 30×30 icons were being decoded from source PNGs
+up to 1024×1024 through `tiny-skia::Pixmap::decode_png`, allocating full-size
+decoded and resize buffers that glibc kept in anonymous arena mappings after
+they were freed. `src/ui/icons.rs` now decodes non-interlaced PNGs row-by-row
+with the direct optional `png` 0.18 dependency and downscales directly into
+the cached target; interlaced and APNG inputs retain the full-decode fallback.
+A parity test compares streaming output with full decode plus resize across
+RGB/RGBA/grayscale/alpha/palette/16-bit, equal-size, downscale and upscale
+cases.
+
+Controlled before/after runs used the release test harness in an isolated
+`dbus-run-session`, with the same cloned history, desktop fixtures and real
+application icons, issuing queries `a`, `e` and `m`:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Hidden baseline anonymous, KiB | 900 | 896 |
+| Post-`a` anonymous, KiB | 1,300 | 956 |
+| Post-`e` anonymous, KiB | 2,836 | 1,064 |
+| Post-`m` anonymous, KiB | 3,112 | 1,260 |
+| Post-`m` RSS, KiB | 10,656 | 8,852 |
+| Post-`m` PSS, KiB | 6,862 | 5,058 |
+
+The rebuilt stripped release executables are `lilt` 54,928 bytes and `lilt-ui`
+2,110,576 bytes (**2,165,504 bytes / 2.07 MiB** total). A fresh restarted
+hidden service measured 4,216 KiB RSS, 1,773 KiB PSS, 848 KiB
+anonymous/private-dirty memory, 10 file descriptors and zero `memfd`
+mappings. A post-fix 500-cycle `scripts/soak.sh` run bounded hidden RSS at
+8,112 KiB (baseline 8,048), PSS at 3,456 KiB (baseline 3,450), file
+descriptors at 9 and `memfd` mappings at 0. Locked formatting, Clippy and test
+matrix runs for default, no-default and probe features, the streaming PNG
+parity and malformed-input tests, `scripts/test-wayland.sh`,
+`scripts/test-scales.sh` and the 500-cycle soak all passed.
+
 ## Branch comparison, December 19, 2026
 
 Tested on Ubuntu 26.04 x86-64 in the same GNOME Wayland session. The builds used
