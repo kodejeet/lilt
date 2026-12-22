@@ -6,5 +6,6 @@ fn main() {
         && std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu")
     {
         println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+        println!("cargo:rustc-link-arg-bins=-Wl,--gc-sections");
     }
 }

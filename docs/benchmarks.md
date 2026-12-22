@@ -1,5 +1,110 @@
 # Measurement protocol
 
+## Size, startup and font-mapping pass, December 22, 2026
+
+Measured on Ubuntu 26.04 x86-64 in the same GNOME 50.1 Wayland session.
+"Before" is `feat/beta-completion` at `f64fc4e` built with the previous stable
+release profile (rustc 1.95.0). "After" is the same tree with panic/unwind
+metadata removal, read-only font mapping and the service allocator cap, built
+by `scripts/release.sh` with nightly rustc 1.97.0 and `rust-src`
+(`-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size`).
+Tests used stable rustc 1.95.0. The host had the normal desktop workload and
+power-save CPU frequency scaling, so startup and rendering figures are
+interleaved medians rather than single runs.
+
+### Size and dependencies
+
+| Artifact | Before (bytes) | After (bytes) | Change |
+| --- | ---: | ---: | ---: |
+| `lilt` | 320,496 | 54,928 | -265,568 (-82.9%) |
+| `lilt-ui` | 1,524,880 | 1,021,448 | -503,432 (-33.0%) |
+| **Both** | **1,845,376** | **1,076,376** | **-769,000 (-41.7%)** |
+
+| Section | `lilt` before | `lilt` after | `lilt-ui` before | `lilt-ui` after |
+| --- | ---: | ---: | ---: | ---: |
+| `.text` | 253,506 | 41,056 | 1,098,988 | 801,992 |
+| `.rodata` | 21,192 | 5,184 | 222,632 | 174,472 |
+| `.data.rel.ro` | 6,688 | 840 | 63,288 | 30,344 |
+| `.eh_frame` + `.eh_frame_hdr` | 22,260 | 68 | 114,884 | 68 |
+| `.gcc_except_table` | 4,312 | absent | 5,580 | absent |
+
+`lilt-ui` no longer loads `libgcc_s.so.1`; its remaining dynamic dependencies
+are `libxkbcommon.so.0`, `libm.so.6` and `libc.so.6` (`lilt` needs only
+`libc.so.6`). Strings associated with backtraces or panic symbolization
+(`gimli`, `addr2line`, `rustc_demangle`, `RUST_BACKTRACE`, `panicked at`,
+`/rustc/`) fell from 51 to 0 in `lilt` and from 87 to 0 in `lilt-ui`.
+Bundled `rust-lld` section GC plus ICF contributed only about 3 KiB beyond
+plain stripping; it was kept because it requires no extra host linker package.
+The trade-off is a longer clean build: 151.72 s, 969,696 KiB largest-process
+peak RSS and a 308 MiB scratch target, versus 117.25 s, 529,880 KiB and
+158 MiB before. The full profile details are in
+[build profiles and trade-offs](engineering.md#build-profiles-and-trade-offs).
+
+### Activation, memory and font mapping
+
+Three rounds of 20 cold processes, one resident first presentation and 20 warm
+presentations were interleaved across the three probe builds. The table shows
+the median of each round's summary. All probes used the private `--features
+probe` binaries; the optimized column uses the same nightly release flags as
+`scripts/release.sh`.
+
+| Metric | Before (stable) | After, stable flags | After, optimized flags |
+| --- | ---: | ---: | ---: |
+| Cold one-shot p50 / p95, ms | 123.0 / 133.0 | 118.4 / 134.1 | 108.0 / 132.1 |
+| First resident presentation, ms | 60.6 | 50.9 | 42.0 |
+| Warm resident p50 / p95, ms | 45.7 / 52.4 | 45.1 / 60.1 | 42.6 / 51.3 |
+| Visible RSS / PSS, KiB | 6,964 / 3,135 | 6,420 / 3,177 | 5,852 / 2,902 |
+| Hidden RSS / PSS, KiB | 6,140 / 2,723 | 5,596 / 2,765 | 5,028 / 2,490 |
+| Hidden CPU ticks over 2 s | 0 | 0 | 0 |
+
+Against the before build, the optimized probe improved cold p50 by 12.2%,
+first resident presentation by 30.7%, warm p50 by 6.9%, visible RSS by 16.0%
+and hidden RSS by 18.1%; PSS fell 0.2 MiB visible and 0.2 MiB hidden (shared
+page apportionment varies with desktop processes, while the private
+working-set reduction is stable). Twenty warm opens plus first use took 13,
+12 and 12 resident CPU ticks respectively. Separate 12 s hidden idle runs
+recorded zero ticks.
+
+With `MALLOC_ARENA_MAX=2`, the optimized hidden probe's virtual size was
+72,680 KiB versus 203,752 KiB without the cap (-64.3%), and its read-write
+anonymous mappings totaled 1,490,944 bytes in 12 regions versus 7,331,840
+bytes in 19 regions for the before installed service (-79.7%). Hidden memory
+with the cap was 4,916 KiB RSS, 2,419 KiB PSS, 1,012 KiB anonymous PSS and
+1,896 KiB private dirty. The OS font
+(`/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf`, 879,796 bytes)
+was an 880,640-byte anonymous heap region before and a read-only `r--s`
+mapping after; the mapping had 384 KiB resident after the first frame because
+only touched glyph pages are paged in. User-owned or writable fonts stay on
+the bounded-copy path, covered by tests. The optional service sets
+`MALLOC_ARENA_MAX=2`; launched helpers remove it and the unit uses
+`KillMode=process` so applications launched through Lilt survive restarts
+(both verified in tests).
+
+### Rendering, search and verification
+
+The release render soak (500 frames, 7 rows, rotating selection) preserved
+rendering speed: p50 at 1×, 1.5× and 2× was 0.386 / 0.635 / 0.880 ms before
+and 0.385 / 0.640 / 0.878 ms after. Power-save frequency scaling caused
+roughly ±20% run-to-run spread; the 2× figures are from four CPU-pinned runs.
+Golden snapshots and font tests passed unchanged. The headless search example
+built before and after is byte-identical (SHA-256
+`e476665d911114d806ce0d3e0c00c20293c579954300e5ed8f7f780c5f6a1c30`), so
+search performance did not change.
+
+The default, `--no-default-features` and `--features probe` test suites,
+`--all-targets` Clippy with `-D warnings`, formatting, `scripts/test-wayland.sh`,
+`scripts/test-scales.sh` (100%, 125%, 150%, 200%) and the release render soak
+all passed on the host. Clean Debian 13, Fedora 45, Arch Linux and openSUSE
+Tumbleweed containers passed the full non-Wayland test suite and the optimized
+release build. Their release sizes were: Debian 13 `54,920 + 1,021,424`
+(glibc 2.39), Fedora 45 `55,656 + 1,022,192` (glibc 2.43), Arch
+`54,648 + 1,021,168` (glibc 2.43) and openSUSE Tumbleweed
+`55,392 + 1,022,520` (glibc 2.43). All four dropped `libgcc_s.so.1` and linked
+only `libxkbcommon.so.0`, `libm.so.6` and `libc.so.6` for `lilt-ui`. Because
+the font candidate list is Ubuntu/Debian-oriented, the Fedora, Arch and
+openSUSE runs set `LILT_FONT` to the distribution's DejaVu Sans path for the
+system-font test.
+
 ## Branch comparison, December 19, 2026
 
 Tested on Ubuntu 26.04 x86-64 in the same GNOME Wayland session. The builds used

@@ -1,8 +1,17 @@
 //! Software-rendered midnight launcher panel. Everything is drawn into a
-//! small shared-memory pixmap with tiny-skia and a single cached UI font.
+//! small shared-memory pixmap with tiny-skia and a single mapped OS font.
 use super::icons;
 use lilt::{limited, search::Index};
-use std::{borrow::Cow, collections::HashMap, path::PathBuf};
+use memmap2::{Mmap, MmapOptions};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs::{File, Metadata},
+    io,
+    ops::Deref,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut,
     PremultipliedColorU8, Rect, Stroke, Transform,
@@ -191,8 +200,52 @@ fn font_draws(data: &[u8]) -> bool {
     })
 }
 
+enum FontData {
+    Mapped(Mmap),
+    // Also the fallback for user-owned LILT_FONT files, which are not mapped
+    // because another process could modify or truncate them.
+    Owned(Vec<u8>),
+}
+
+impl Deref for FontData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(map) => map,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+/// Only map immutable, system-installed fonts. User-owned `LILT_FONT` files
+/// (and writable fonts) take the bounded-copy path because another process
+/// could modify or truncate them while they are mapped.
+fn map_eligible(metadata: &Metadata) -> bool {
+    map_eligible_parts(
+        metadata.uid(),
+        metadata.mode(),
+        metadata.len(),
+        metadata.file_type().is_file(),
+    )
+}
+
+fn map_eligible_parts(uid: u32, mode: u32, length: u64, is_file: bool) -> bool {
+    is_file && length > 0 && length <= MAX_FONT_BYTES as u64 && uid == 0 && mode & 0o022 == 0
+}
+
+#[allow(unsafe_code)]
+fn map_read_only(file: &File, length: usize) -> io::Result<Mmap> {
+    // SAFETY: `file` is open read-only and `length` was checked against the
+    // file's current metadata and MAX_FONT_BYTES. Callers only map regular
+    // root-owned system font files with no group/other write permission; those
+    // files are installed data and are not modified or truncated while Lilt
+    // is running. The mapping is read-only and lives only inside FontData.
+    unsafe { MmapOptions::new().len(length).map(file) }
+}
+
 pub struct Renderer {
-    font: Vec<u8>,
+    font: FontData,
     units_per_em: f32,
     ascender: f32,
     descender: f32,
@@ -222,28 +275,58 @@ impl Renderer {
         Err(format!("could not load a UI font ({last_error})"))
     }
 
-    fn from_font_file(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = limited::read_file_limited(path, MAX_FONT_BYTES)
+    fn from_font_file(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|error| format!("could not read font: {error}"))?;
+        let metadata = file
+            .metadata()
             .map_err(|error| format!("could not read font: {error}"))?;
-        Self::from_font_bytes(bytes)
+        let length = metadata.len();
+        if length > MAX_FONT_BYTES as u64 {
+            return Err(format!(
+                "could not read font: input exceeds the {MAX_FONT_BYTES} byte limit"
+            ));
+        }
+        let data = if map_eligible(&metadata) {
+            usize::try_from(length)
+                .ok()
+                .and_then(|length| map_read_only(&file, length).ok())
+                .map_or_else(
+                    || {
+                        limited::read_file_limited(path, MAX_FONT_BYTES)
+                            .map(FontData::Owned)
+                            .map_err(|error| format!("could not read font: {error}"))
+                    },
+                    |map| Ok(FontData::Mapped(map)),
+                )?
+        } else {
+            limited::read_file_limited(path, MAX_FONT_BYTES)
+                .map(FontData::Owned)
+                .map_err(|error| format!("could not read font: {error}"))?
+        };
+        Self::from_font_data(data)
     }
 
-    fn from_font_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let face = Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
-        if !font_draws(&bytes) {
+    fn from_font_data(data: FontData) -> Result<Self, String> {
+        let face = Face::parse(&data, 0).map_err(|error| error.to_string())?;
+        if !font_draws(&data) {
             return Err("font has no visible glyph outlines".into());
         }
         let units_per_em = face.units_per_em() as f32;
         let ascender = face.ascender() as f32;
         let descender = face.descender() as f32;
         Ok(Self {
-            font: bytes,
+            font: data,
             units_per_em,
             ascender,
             descender,
             glyphs: HashMap::new(),
             glyph_bytes: 0,
         })
+    }
+
+    #[cfg(test)]
+    fn from_font_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        Self::from_font_data(FontData::Owned(bytes))
     }
 
     fn line_metrics(&self, px: f32) -> (f32, f32) {
@@ -1218,6 +1301,61 @@ mod tests {
         let corrupt = root.join("corrupt.ttf");
         fs::write(&corrupt, b"\x00\x01\x02definitely not a font").unwrap();
         assert!(Renderer::from_font_file(&corrupt).is_err());
+        let empty = root.join("empty.ttf");
+        fs::write(&empty, b"").unwrap();
+        assert!(Renderer::from_font_file(&empty).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn user_owned_or_writable_fonts_use_bounded_copy_while_immutable_system_fonts_can_map() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("lilt-font-map-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("fixture.ttf");
+        fs::write(&path, TEST_FONT).unwrap();
+        let expected_mapped = map_eligible(&fs::metadata(&path).unwrap());
+        let renderer = Renderer::from_font_file(&path).expect("visible fixture font");
+        assert_eq!(
+            matches!(renderer.font, FontData::Mapped(_)),
+            expected_mapped,
+            "only immutable root-owned system fonts may be mapped"
+        );
+        assert!(font_draws(&renderer.font));
+
+        let writable = root.join("writable.ttf");
+        fs::write(&writable, TEST_FONT).unwrap();
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o666)).unwrap();
+        let renderer = Renderer::from_font_file(&writable).expect("visible writable font");
+        assert!(matches!(renderer.font, FontData::Owned(_)));
+        assert!(font_draws(&renderer.font));
+
+        assert!(map_eligible_parts(0, 0o644, 1024, true));
+        assert!(map_eligible_parts(0, 0o444, 1024, true));
+        assert!(!map_eligible_parts(0, 0o664, 1024, true));
+        assert!(!map_eligible_parts(0, 0o646, 1024, true));
+        assert!(!map_eligible_parts(1000, 0o644, 1024, true));
+        assert!(!map_eligible_parts(0, 0o644, 0, true));
+        assert!(!map_eligible_parts(
+            0,
+            0o644,
+            MAX_FONT_BYTES as u64 + 1,
+            true
+        ));
+        assert!(!map_eligible_parts(0, 0o644, 1024, false));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn read_only_mapping_exposes_the_exact_file_bytes() {
+        let root = std::env::temp_dir().join(format!("lilt-font-mmap-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("fixture.ttf");
+        fs::write(&path, TEST_FONT).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let map = map_read_only(&file, TEST_FONT.len()).expect("map fixture font");
+        assert_eq!(&*map, TEST_FONT);
+        drop(map);
         fs::remove_dir_all(&root).unwrap();
     }
 

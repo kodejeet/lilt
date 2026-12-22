@@ -7,11 +7,12 @@ publish = false
 
 [features]
 default = ["ui"]
-ui = ["dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser"]
+ui = ["dep:memmap2", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
+memmap2 = { version = "0.9", optional = true }
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["png-format", "simd", "std"], optional = true }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
@@ -55,4 +56,6 @@ opt-level = 3
 opt-level = 3
 
 [lints.rust]
-unsafe_code = "forbid"
+# One audited read-only memory map of an immutable system font is allowed in
+# src/ui/draw.rs; every other crate-owned module remains free of unsafe code.
+unsafe_code = "deny"

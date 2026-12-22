@@ -8,6 +8,10 @@ StartLimitBurst=15
 [Service]
 Type=dbus
 BusName=local.lilt.Launcher
+Environment=MALLOC_ARENA_MAX=2
+# Applications launched by Lilt inherit this cgroup; preserve them when the
+# launcher is stopped or restarted.
+KillMode=process
 ExecStart=%h/.local/bin/lilt-ui --resident
 Restart=on-failure
 RestartSec=1

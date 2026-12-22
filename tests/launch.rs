@@ -222,6 +222,11 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
                 lilt::catalog::launch(&apps[0]).expect("Exec entries use gio launch");
                 assert!(gio_log.exists());
                 assert!(!gdbus_log.exists());
+                assert_eq!(
+                    fs::read_to_string(root.join("arena.log")).unwrap().trim(),
+                    "unset",
+                    "launched helpers must not inherit the resident malloc cap"
+                );
             }
             "invalid" => {
                 lilt::catalog::launch(&apps[0])
@@ -248,10 +253,12 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let gio_log = root.join("gio.log");
+        let arena_log = root.join("arena.log");
         script(
             &bin.join("gio"),
             &format!(
-                "#!/bin/sh\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"${{MALLOC_ARENA_MAX-unset}}\" > '{}'\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit 0\n",
+                arena_log.display(),
                 gio_log.display(),
                 gio_log.display()
             ),
@@ -278,6 +285,7 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
             .env("XDG_DATA_DIRS", root.join("empty"))
             .env("XDG_CURRENT_DESKTOP", "GNOME")
             .env("LC_ALL", "C")
+            .env("MALLOC_ARENA_MAX", "2")
             .status();
         assert!(
             status.unwrap().success(),

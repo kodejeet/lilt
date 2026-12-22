@@ -422,6 +422,9 @@ fn run_helper(program: &str, args: &[&OsStr]) -> Result<(), HelperError> {
         .map_or_else(Stdio::null, Stdio::from);
     let mut child = Command::new(program)
         .args(args)
+        // The resident unit caps its own malloc arenas to reduce virtual
+        // reservations. Do not impose that tuning on launched applications.
+        .env_remove("MALLOC_ARENA_MAX")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
