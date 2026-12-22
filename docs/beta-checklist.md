@@ -9,7 +9,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 - [ ] Complete manual session matrix for daily launcher behavior (live GNOME Wayland checks and automated tests pass; the remaining manual session matrix is listed in [engineering.md](engineering.md#first-run-checklist) and deferred to post-stable beta)
 - [x] Safe install, upgrade and uninstall (`tests/install.rs`; real systemd logout/login remains a manual check)
 - [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding, rejection tests and deterministic parser property tests)
-- [x] Predictable resident memory and idle CPU (previously measured hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; a 500-cycle headless Mutter lifecycle soak of the feature tree bounded hidden RSS at 8,404 KiB, PSS at 4,314 KiB, file descriptors at 9 and `memfd` mappings at 0)
+- [x] Predictable resident memory and idle CPU (hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; row-by-row PNG decode/downscale keeps transient decode buffers bounded, with controlled query memory 3,112→1,260 KiB anonymous, 10,656→8,852 KiB RSS and 6,862→5,058 KiB PSS; a 500-cycle headless Mutter lifecycle soak of the feature tree bounded hidden RSS at 8,048→8,112 KiB, PSS at 3,450→3,456 KiB, file descriptors at 9 and `memfd` mappings at 0)
 - [x] Documented limitations (README, engineering notes and troubleshooting)
 - [x] `Alt+1`–`Alt+0` launches the corresponding visible result, with `Alt+0` launching the last visible result; top-row and keypad digits work, repeats/out-of-range slots are ignored and probe builds validate the slot without launching or writing history
 - [x] Persistent SQLite launch history and bounded frequency/recency (frecency) ranking; exact matches still rank ahead, empty queries list top-frecency apps, history is loaded only on presentation and written only after a successful launch
@@ -29,6 +29,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
   - [x] Snapshot 6/7/8-row layouts, selected row, empty results and launch-error state (`tests/fixtures/render/`)
   - [x] Cover rejection of fonts with no visible glyph outlines (the Cantarell-VF blank-glyph issue)
 - [x] Parser fuzz/property tests for malformed `.desktop` files, invalid UTF-8, huge lines, weird IDs, malformed/mutated fonts and malformed PNG/theme data (`src/catalog.rs`, `src/ui/draw.rs`, `src/ui/icons.rs`)
+- [x] PNG icons decode and downscale row-by-row; parity tests compare streaming output byte-for-byte with full decode plus resize across RGB/RGBA/grayscale/alpha/palette/16-bit, equal-size, downscale and upscale cases, with interlaced/APNG fallback and truncated/oversized rejection
 - [ ] Dedicated `dbus-run-session` integration suite for dispatcher/service activation, fallback exec, second resident and D-Bus failures (fake-bus unit tests and live `scripts/test-wayland.sh` cover parts; the dedicated suite is deferred to post-stable beta)
 
 ## 2. Input and UX compatibility
@@ -40,7 +41,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 - [x] Font fallback for app names outside Cantarell coverage (accented, Cyrillic, Greek and CJK names), using bounded read-only system fallback fonts; deterministic fixture and host CJK checks in `src/ui/draw.rs`
 - [x] Optional polish: Ctrl+V paste, Ctrl+U clear and Ctrl+Backspace/Ctrl+W word deletion (`Ctrl+Delete` clears a selection); Page Up/Down remains intentionally out of scope
 - [x] Document accessibility and IME limitations
-- [x] Screenshot/GIF demo (`docs/screenshot.png`, `docs/demo.gif`) and troubleshooting section
+- [x] Animated GIF demo (`docs/demo.gif`) and troubleshooting section
 
 ## 3. Desktop-entry and launch compatibility
 
