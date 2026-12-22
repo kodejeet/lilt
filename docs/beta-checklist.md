@@ -24,6 +24,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
   - [x] Release build
   - [x] `desktop-file-validate packaging/local.lilt.Launcher.desktop`
   - [x] Enforcing `Cargo.lock` / `--locked`
+  - [x] Clean-container Linux compatibility matrix (Debian 13, Fedora 45, Arch Linux and openSUSE Tumbleweed): locked tests as an unprivileged user, optimized release build and desktop-entry validation
 - [x] Renderer regression tests:
   - [x] Assert non-blank text pixels for app names, placeholder, query and Escape state
   - [x] Snapshot 6/7/8-row layouts, selected row, empty results and launch-error state (`tests/fixtures/render/`)

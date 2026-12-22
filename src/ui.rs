@@ -1011,7 +1011,7 @@ impl State {
         renderer.render(&mut pixmap, &frame, icons);
         if !direct {
             // ARGB-only compositors need BGRA bytes on this little-endian target.
-            for pixel in canvas.chunks_exact_mut(4) {
+            for pixel in canvas.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }

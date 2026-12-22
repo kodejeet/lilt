@@ -191,7 +191,9 @@ fn rasterize_glyph(face: &Face<'_>, character: char, px: f32) -> (Metrics, Vec<u
     );
     let bitmap: Vec<u8> = glyph_pixmap
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|pixel| pixel[3])
         .collect();
     (

@@ -52,3 +52,150 @@ jobs:
         run: cargo build --locked --release --bins
       - name: Validate desktop entry
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
+
+  compatibility:
+    name: Linux compatibility (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: Debian 13
+            id: debian
+            image: debian:trixie
+            font: ""
+          - distro: Fedora 45
+            id: fedora
+            image: fedora:45
+            font: /usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf
+          - distro: Arch Linux
+            id: arch
+            image: archlinux:latest
+            font: /usr/share/fonts/TTF/DejaVuSans.ttf
+          - distro: openSUSE Tumbleweed
+            id: opensuse
+            image: opensuse/tumbleweed:latest
+            font: /usr/share/fonts/truetype/DejaVuSans.ttf
+    container:
+      image: ${{ matrix.image }}
+      options: --user 0
+    env:
+      CARGO_HOME: /usr/local/cargo
+      RUSTUP_HOME: /usr/local/rustup
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install distribution build and test packages
+        run: |
+          case "${{ matrix.id }}" in
+            debian)
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential \
+                pkg-config \
+                libxkbcommon-dev \
+                xkb-data \
+                desktop-file-utils \
+                libglib2.0-bin \
+                fonts-dejavu-core \
+                librsvg2-bin \
+                dbus \
+                git \
+                curl \
+                ca-certificates \
+                xz-utils \
+                util-linux
+              ;;
+            fedora)
+              dnf install -y --setopt=install_weak_deps=False \
+                gcc \
+                pkgconf-pkg-config \
+                libxkbcommon-devel \
+                xkeyboard-config \
+                desktop-file-utils \
+                glib2 \
+                dejavu-sans-fonts \
+                librsvg2-tools \
+                dbus \
+                git \
+                curl \
+                ca-certificates \
+                tar \
+                gzip \
+                xz \
+                util-linux
+              ;;
+            arch)
+              pacman -Syu --noconfirm --quiet
+              pacman -S --noconfirm --quiet --needed \
+                base-devel \
+                pkgconf \
+                libxkbcommon \
+                xkeyboard-config \
+                desktop-file-utils \
+                glib2 \
+                ttf-dejavu \
+                librsvg \
+                dbus \
+                git \
+                curl \
+                ca-certificates \
+                util-linux
+              ;;
+            opensuse)
+              zypper --non-interactive --gpg-auto-import-keys refresh
+              zypper --non-interactive install --no-recommends \
+                gcc \
+                pkgconf-pkg-config \
+                libxkbcommon-devel \
+                xkeyboard-config \
+                desktop-file-utils \
+                glib2-tools \
+                dejavu-fonts \
+                rsvg-convert \
+                dbus-1 \
+                git \
+                curl \
+                ca-certificates \
+                tar \
+                gzip \
+                xz \
+                util-linux
+              ;;
+          esac
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Create unprivileged test user
+        run: |
+          useradd -m -U tester
+          mkdir -p target
+          chown -R tester:tester target "$CARGO_HOME" "$RUSTUP_HOME"
+      - name: Test locked suite as unprivileged user
+        run: |
+          env_args=()
+          if [ -n "${{ matrix.font }}" ]; then
+            env_args+=(LILT_FONT="${{ matrix.font }}")
+          fi
+          runuser -u tester -- env \
+            HOME=/home/tester \
+            PATH="$PATH" \
+            CARGO_HOME="$CARGO_HOME" \
+            RUSTUP_HOME="$RUSTUP_HOME" \
+            "${env_args[@]}" \
+            cargo +stable test --locked
+      - name: Build optimized release binaries as unprivileged user
+        run: |
+          runuser -u tester -- env \
+            HOME=/home/tester \
+            PATH="$PATH" \
+            CARGO_HOME="$CARGO_HOME" \
+            RUSTUP_HOME="$RUSTUP_HOME" \
+            ./scripts/release.sh
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/local.lilt.Launcher.desktop

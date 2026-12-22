@@ -450,7 +450,7 @@ fn decode_png_limited(bytes: &[u8]) -> Option<Pixmap> {
     Pixmap::decode_png(bytes).ok()
 }
 
-fn premultiply_pixel(dst: &mut [u8], r: u8, g: u8, b: u8, a: u8) {
+fn premultiply_pixel(dst: &mut [u8; 4], r: u8, g: u8, b: u8, a: u8) {
     let color = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
     dst[0] = color.red();
     dst[1] = color.green();
@@ -472,7 +472,12 @@ fn decode_rgba_row(
             if row.len() != width.checked_mul(3)? {
                 return None;
             }
-            for (dst, source) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(3)) {
+            for (dst, source) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<3>().0)
+            {
                 premultiply_pixel(dst, source[0], source[1], source[2], 255);
             }
         }
@@ -480,7 +485,12 @@ fn decode_rgba_row(
             if row.len() != width.checked_mul(4)? {
                 return None;
             }
-            for (dst, source) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+            for (dst, source) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<4>().0)
+            {
                 premultiply_pixel(dst, source[0], source[1], source[2], source[3]);
             }
         }
@@ -488,7 +498,7 @@ fn decode_rgba_row(
             if row.len() != width {
                 return None;
             }
-            for (dst, &gray) in rgba.chunks_exact_mut(4).zip(row) {
+            for (dst, &gray) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(row) {
                 premultiply_pixel(dst, gray, gray, gray, 255);
             }
         }
@@ -496,7 +506,12 @@ fn decode_rgba_row(
             if row.len() != width.checked_mul(2)? {
                 return None;
             }
-            for (dst, source) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(2)) {
+            for (dst, source) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<2>().0)
+            {
                 premultiply_pixel(dst, source[0], source[0], source[0], source[1]);
             }
         }
@@ -917,7 +932,7 @@ fn resize_line(source: &[u8], src_len: u32, dst_len: u32, output: &mut [u8]) {
     if src_len > dst_len {
         let step = src_len as f32 / dst_len as f32;
         let normalize = 1.0 / step;
-        for (x, pixel) in output.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let start = x as f32 * step;
             let end = start + step;
             let first = start.floor() as usize;
@@ -939,7 +954,7 @@ fn resize_line(source: &[u8], src_len: u32, dst_len: u32, output: &mut [u8]) {
         }
     } else {
         let last = (src_len - 1) as f32;
-        for (x, pixel) in output.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let sx = ((x as f32 + 0.5) * src_len as f32 / dst_len as f32 - 0.5).clamp(0.0, last);
             let x0 = sx.floor() as usize;
             let x1 = (x0 + 1).min(src_len as usize - 1);
