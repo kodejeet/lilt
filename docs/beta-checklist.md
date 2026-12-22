@@ -2,38 +2,42 @@
 
 Goal: ship a reliable beta with predictable tiny-memory behavior. Keep changes that affect resident allocations or background work isolated so memory and benchmark measurements stay comparable.
 
-Status is reconciled with [the authoritative TODO list](../todos.md); unchecked items are not implemented.
+Status is reconciled with [the authoritative TODO list](../todos.md) on December 22, 2026. Unchecked items are intentionally deferred to post-stable beta and are not implemented.
 
 ## Beta bar
 
-- [ ] Reliable daily launcher behavior (live GNOME Wayland checks and automated tests pass; the remaining manual session matrix is listed in [engineering.md](engineering.md#first-run-checklist))
+- [ ] Complete manual session matrix for daily launcher behavior (live GNOME Wayland checks and automated tests pass; the remaining manual session matrix is listed in [engineering.md](engineering.md#first-run-checklist) and deferred to post-stable beta)
 - [x] Safe install, upgrade and uninstall (`tests/install.rs`; real systemd logout/login remains a manual check)
-- [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding and rejection tests)
-- [x] Predictable resident memory and idle CPU (previously measured hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; a long lifecycle soak is still open)
+- [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding, rejection tests and deterministic parser property tests)
+- [x] Predictable resident memory and idle CPU (previously measured hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; a 500-cycle headless Mutter lifecycle soak of the feature tree bounded hidden RSS at 8,404 KiB, PSS at 4,314 KiB, file descriptors at 9 and `memfd` mappings at 0)
 - [x] Documented limitations (README, engineering notes and troubleshooting)
+- [x] `Alt+1`–`Alt+0` launches the corresponding visible result, with `Alt+0` launching the last visible result; top-row and keypad digits work, repeats/out-of-range slots are ignored and probe builds validate the slot without launching or writing history
+- [x] Persistent SQLite launch history and bounded frequency/recency (frecency) ranking; exact matches still rank ahead, empty queries list top-frecency apps, history is loaded only on presentation and written only after a successful launch
+- [x] Automatic bounded font fallback for missing glyphs (up to six read-only system fonts, primary glyphs/metrics preserved)
 
 ## 1. Test suite and CI
 
-- [ ] Add a GitHub Actions workflow for:
-  - [ ] `cargo fmt --all -- --check`
-  - [ ] Locked Clippy with and without `probe` (`-D warnings`)
-  - [ ] Locked tests with default features, `--no-default-features` and `probe`
-  - [ ] Release build
-  - [ ] `desktop-file-validate packaging/local.lilt.Launcher.desktop`
-  - [ ] Enforcing `Cargo.lock` / `--locked`
-- [x] Add renderer regression tests:
+- [x] GitHub Actions workflow (`.github/workflows/ci.yml`):
+  - [x] `cargo fmt --all -- --check`
+  - [x] Locked Clippy for default, no-default and `probe` features (`-D warnings`)
+  - [x] Locked tests with default features, `--no-default-features` and `probe`
+  - [x] Release build
+  - [x] `desktop-file-validate packaging/local.lilt.Launcher.desktop`
+  - [x] Enforcing `Cargo.lock` / `--locked`
+- [x] Renderer regression tests:
   - [x] Assert non-blank text pixels for app names, placeholder, query and Escape state
   - [x] Snapshot 6/7/8-row layouts, selected row, empty results and launch-error state (`tests/fixtures/render/`)
   - [x] Cover rejection of fonts with no visible glyph outlines (the Cantarell-VF blank-glyph issue)
-- [ ] Add `dbus-run-session` integration tests for dispatcher/service activation, fallback exec, second resident and D-Bus failures (fake-bus service tests and live `scripts/test-wayland.sh` cover parts; a dedicated `dbus-run-session` suite is not present)
-- [ ] Add parser fuzz/property tests for malformed `.desktop` files, invalid UTF-8, huge lines, weird IDs and malformed fonts/icons (bounded/malformed fixture tests exist; fuzzing/property coverage is not present)
+- [x] Parser fuzz/property tests for malformed `.desktop` files, invalid UTF-8, huge lines, weird IDs, malformed/mutated fonts and malformed PNG/theme data (`src/catalog.rs`, `src/ui/draw.rs`, `src/ui/icons.rs`)
+- [ ] Dedicated `dbus-run-session` integration suite for dispatcher/service activation, fallback exec, second resident and D-Bus failures (fake-bus unit tests and live `scripts/test-wayland.sh` cover parts; the dedicated suite is deferred to post-stable beta)
 
 ## 2. Input and UX compatibility
 
+- [x] `Alt+1`–`Alt+0` result shortcuts implemented and covered by keyboard/Wayland tests
 - [x] Decide pointer support for beta: out of scope for keyboard-only beta; click-result/click-outside are not implemented and the limitation is documented
 - [x] Test keyboard layouts: US, dead keys, compose, AltGr, non-Latin layouts (French, German, Russian), accents, numpad Enter, Escape and key repeat
 - [x] Verify modifier state resets correctly after focus loss (direct `KeyboardHandler::leave` regression)
-- [ ] Add font fallback for app names outside Cantarell coverage (accented, Cyrillic, Greek and CJK names); a single loaded `LILT_FONT` can be chosen manually
+- [x] Font fallback for app names outside Cantarell coverage (accented, Cyrillic, Greek and CJK names), using bounded read-only system fallback fonts; deterministic fixture and host CJK checks in `src/ui/draw.rs`
 - [x] Optional polish: Ctrl+V paste, Ctrl+U clear and Ctrl+Backspace/Ctrl+W word deletion (`Ctrl+Delete` clears a selection); Page Up/Down remains intentionally out of scope
 - [x] Document accessibility and IME limitations
 - [x] Screenshot/GIF demo (`docs/screenshot.png`, `docs/demo.gif`) and troubleshooting section
@@ -49,46 +53,48 @@ Status is reconciled with [the authoritative TODO list](../todos.md); unchecked 
 ## 4. Wayland and window behavior matrix
 
 - [x] Test fractional scales at 100%, 125%, 150% and 200% (`scripts/test-scales.sh`, private headless Mutter)
-- [ ] Test mixed-DPI multi-monitor setups, monitor hotplug and scale changes while the resident is running
-- [ ] Test overview, workspace switch, Alt+Tab, lock screen, fullscreen windows, rapid repeated Alt+Space and immediate reopen after launch
-- [ ] Verify each case ends hidden with `memfd=0`, query reset and normal focus on next presentation (the live Wayland script covers warm fresh surfaces, `memfd=0` and reset for two presentable cycles)
+- [x] Two warm fresh-surface cycles, hidden `memfd=0`, query reset and Alt+digit launch/history checks (`scripts/test-wayland.sh` and `src/ui.rs` tests)
+- [ ] Mixed-DPI multi-monitor setups, monitor hotplug and runtime scale changes (deferred to post-stable beta)
+- [ ] Overview, workspace switch, Alt+Tab, lock screen, fullscreen windows, rapid repeated Alt+Space and immediate reopen after launch (deferred manual/automated matrix work)
+- [ ] Verify each matrix case ends hidden with `memfd=0`, query reset and normal focus on next presentation
 
 ## 5. Resident and service resilience
 
 - [x] Service lifecycle: fake-bus tests cover restart, missing session bus, rejected auth, Hello/RequestName failures, occupied name and D-Bus method handling; second resident and bus-name conflict are covered live; real logout/login is a documented manual check
 - [x] Verify missing `rsvg-convert` falls back to neutral icons and missing `gio` shows a clear error
-- [x] Bound external inputs: huge/corrupt font, icon, theme, SVG, desktop-entry, helper-diagnostic and clipboard reads are limited and tested
-- [ ] Cap concurrent `rsvg-convert` conversions (per-conversion timeout/kill and size bounds are implemented and tested)
-- [ ] Soak test 500–1,000 open/filter/launch/dismiss cycles while tracking RSS, PSS, file descriptor count and `memfd` count for leaks (only the optional offscreen `render_soak` exists)
+- [x] Bound external inputs: huge/corrupt font, icon, theme, SVG, desktop-entry, helper-diagnostic, launch-history and clipboard reads are limited and tested
+- [x] Cap concurrent `rsvg-convert` conversions at two active workers plus a 32-task wait queue (per-conversion timeout/kill and size bounds are implemented and tested; queue overflow falls back to neutral icons)
+- [x] Soak test 500–1,000 open/filter/launch/dismiss cycles while tracking RSS, PSS, file descriptor count and `memfd` count (`scripts/soak.sh`; 500-cycle run passed with bounded hidden memory, 9 fds, 0 `memfd` and persisted history)
 
 ## 6. Packaging and release readiness
 
-- [ ] Choose and add a `LICENSE` and third-party notices
-- [ ] Add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1`
+- [ ] Choose and add a `LICENSE` and third-party notices (deferred to post-stable beta)
+- [ ] Add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1` (deferred; no tag was created)
 - [x] Test clean install → upgrade → uninstall, including modified config preservation and modified unit refusal/retention (`tests/install.rs`)
-- [ ] Publish checksummed source/binary release artifacts, or a `.deb` if broader testing is wanted
+- [ ] Publish checksummed source/binary release artifacts, or a `.deb` if broader testing is wanted (deferred; nothing was published)
 - [x] Document supported GNOME/Wayland versions, optional dependencies and beta limitations (README compatibility table, Linux distribution packages, limitations and troubleshooting)
 
 ## Useful beta polish
 
-- [ ] Light theme / system accent support
 - [x] Blinking caret and selection highlight (hover omitted because pointer support is out of scope)
-- [x] More keyboard shortcuts and clear error/empty-state copy (extra editing shortcuts and tested empty/error states)
+- [x] More keyboard shortcuts and clear error/empty-state copy (Alt+digit shortcuts plus editing shortcuts and tested empty/error states)
+- [ ] Light theme / system accent support (deferred to post-stable beta)
+
+## Explicitly deferred to post-stable beta
+
+- Full mixed-DPI/multi-monitor/hotplug/runtime-scale and session-switch Wayland matrix
+- Dedicated `dbus-run-session` integration suite
+- Pointer support (hover, click-to-launch and click-outside dismissal) for the keyboard-only beta
+- `LICENSE`, third-party notices, `--version`, changelog/release notes and version/tag scheme
+- Checksummed source/binary release artifacts or a `.deb`
+- Light theme and system accent support
 
 ## Explicitly out of scope for beta
 
 - Full AT-SPI screen-reader tree
 - Complete IME/text-input-v3 and HarfBuzz shaping
-- Plugins, search providers, history, custom themes, GUI settings and X11 support
+- Plugins, search providers, query history, custom themes, GUI settings and X11 support
 - GNOME Shell integration or layer-shell positioning
 - Page Up/Down
-- Alt+1–Alt+0 result shortcuts (planned feature in `todos.md`)
-- SQLite persistent launch/frecency ranking (planned beta feature in `todos.md`)
 
-## Suggested order
-
-1. CI + persistent fuzz/property tests + `dbus-run-session` integration tests
-2. Font fallback, pointer decision follow-up, remaining Wayland matrix
-3. SVG worker concurrency cap, lifecycle soak
-4. Packaging, license and versioning
-5. Tag beta
+No release, tag or artifact was created by the beta-completion work.

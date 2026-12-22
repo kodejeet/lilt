@@ -1,17 +1,21 @@
 //! Resolve desktop icons and decode only the small bitmaps the launcher shows.
 //! Raster icons are cached as premultiplied RGBA; SVG files are converted by
-//! the system rsvg-convert on first use on a short-lived worker thread so a
-//! cold panel never waits for a subprocess before its first frame.
+//! the system rsvg-convert on first use on a bounded queue of short-lived
+//! worker threads so a cold panel never waits for a subprocess before its first
+//! frame and many SVGs cannot spawn an unbounded number of converters.
 use lilt::{catalog::data_dirs, limited};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, TryRecvError},
+    sync::{
+        Arc, Mutex, OnceLock,
+        mpsc::{self, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +36,94 @@ const MAX_ICON_SIDE: u32 = 2048;
 const MAX_ICON_PIXELS: u64 = 4 * 1024 * 1024;
 const MAX_ICON_REQUEST: u32 = 512;
 const SVG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Global cap across all caches and worker threads. rsvg-convert processes can
+/// be memory-heavy, so at most two run at once; extra queued conversions wait
+/// without blocking the Wayland loop and the queue itself is bounded.
+const MAX_SVG_WORKERS: usize = 2;
+const MAX_SVG_QUEUE: usize = 32;
+
+struct SvgTask {
+    run: Box<dyn FnOnce() + Send>,
+    fail: Arc<dyn Fn() + Send + Sync>,
+}
+
+struct SvgQueue {
+    active: usize,
+    waiting: VecDeque<SvgTask>,
+}
+
+fn svg_queue() -> &'static Mutex<SvgQueue> {
+    static QUEUE: OnceLock<Mutex<SvgQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        Mutex::new(SvgQueue {
+            active: 0,
+            waiting: VecDeque::new(),
+        })
+    })
+}
+
+fn lock_svg_queue() -> std::sync::MutexGuard<'static, SvgQueue> {
+    svg_queue()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn submit_svg_task(task: SvgTask) -> bool {
+    let mut queue = lock_svg_queue();
+    if queue.active < MAX_SVG_WORKERS {
+        queue.active += 1;
+        drop(queue);
+        if !spawn_svg_worker(task) {
+            finish_svg_task();
+        }
+        true
+    } else if queue.waiting.len() < MAX_SVG_QUEUE {
+        queue.waiting.push_back(task);
+        true
+    } else {
+        false
+    }
+}
+
+fn spawn_svg_worker(task: SvgTask) -> bool {
+    let SvgTask { run, fail } = task;
+    let fail_on_spawn = fail.clone();
+    match thread::Builder::new()
+        .name("lilt-icon".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            if result.is_err() {
+                fail();
+            }
+            finish_svg_task();
+        }) {
+        Ok(_) => true,
+        Err(_) => {
+            fail_on_spawn();
+            false
+        }
+    }
+}
+
+/// Release the finished worker's slot, starting one queued conversion if any.
+fn finish_svg_task() {
+    loop {
+        let next = {
+            let mut queue = lock_svg_queue();
+            match queue.waiting.pop_front() {
+                Some(task) => task,
+                None => {
+                    queue.active = queue.active.saturating_sub(1);
+                    return;
+                }
+            }
+        };
+        if spawn_svg_worker(next) {
+            return;
+        }
+    }
+}
 
 pub struct Icon {
     pub width: u32,
@@ -120,14 +212,23 @@ impl Cache {
                 self.insert(key.clone(), Entry::Pending(reserve));
                 let sender = self.sender.clone();
                 let name = description.to_owned();
-                let spawned = thread::Builder::new()
-                    .name("lilt-icon".into())
-                    .stack_size(128 * 1024)
-                    .spawn(move || {
+                let fail_sender = self.sender.clone();
+                let fail_name = description.to_owned();
+                let fail = Arc::new(move || {
+                    let _ = fail_sender.send(IconEvent {
+                        name: fail_name.clone(),
+                        size,
+                        icon: None,
+                    });
+                });
+                let task = SvgTask {
+                    run: Box::new(move || {
                         let icon = rasterize_svg(&path, size);
                         let _ = sender.send(IconEvent { name, size, icon });
-                    });
-                if spawned.is_err() {
+                    }),
+                    fail,
+                };
+                if !submit_svg_task(task) {
                     self.insert(key.clone(), Entry::Ready(None));
                 }
             }
@@ -805,6 +906,120 @@ mod tests {
         seen.clear();
         visit_theme("Bad", std::slice::from_ref(&root), &mut chain, &mut seen, 0);
         assert_eq!(chain, ["Bad"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn svg_conversions_share_a_bounded_worker_and_queue_cap() {
+        use std::sync::{
+            Condvar,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let total = MAX_SVG_WORKERS + MAX_SVG_QUEUE;
+        for _ in 0..total {
+            let running = running.clone();
+            let peak = peak.clone();
+            let done_tx = done_tx.clone();
+            let release = release.clone();
+            let fail_tx = done_tx.clone();
+            let fail = Arc::new(move || {
+                let _ = fail_tx.send(false);
+            });
+            let task = SvgTask {
+                run: Box::new(move || {
+                    let active = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(active, Ordering::SeqCst);
+                    let (lock, wake) = &*release;
+                    let mut go = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !*go {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        go = wake.wait_timeout(go, remaining).unwrap().0;
+                    }
+                    drop(go);
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    let _ = done_tx.send(true);
+                }),
+                fail,
+            };
+            assert!(submit_svg_task(task));
+        }
+        // The queue is full: submit refuses another task immediately rather
+        // than growing the waiting list without bound.
+        let rejected = SvgTask {
+            run: Box::new(|| {}),
+            fail: Arc::new(|| {}),
+        };
+        assert!(!submit_svg_task(rejected));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while peak.load(Ordering::SeqCst) < MAX_SVG_WORKERS && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MAX_SVG_WORKERS,
+            "workers exceeded the global SVG cap"
+        );
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        for _ in 0..total {
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                "queued SVG task did not complete"
+            );
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_SVG_WORKERS);
+    }
+
+    #[test]
+    fn malformed_png_and_theme_properties_fail_safely() {
+        let mut state = 0x1319_8a2e_0370_7344u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for _ in 0..256 {
+            let length = (next() % 2048) as usize;
+            let bytes: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+            assert!(decode_png_limited(&bytes).is_none());
+        }
+        let root = temp_dir("fuzz-themes");
+        for i in 0..48 {
+            let name = format!("Theme{i}");
+            let dir = root.join(&name);
+            fs::create_dir_all(&dir).unwrap();
+            let length = (next() % 4096) as usize;
+            let bytes: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+            fs::write(dir.join("index.theme"), bytes).unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            visit_theme(&name, std::slice::from_ref(&root), &mut chain, &mut seen, 0);
+            assert_eq!(chain, [name]);
+        }
+        // A syntactically valid PNG header with random dimensions must never
+        // allocate pixels beyond the side/pixel limits.
+        let mut header = vec![0u8; 33];
+        header[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        header[8..12].copy_from_slice(&13u32.to_be_bytes());
+        header[12..16].copy_from_slice(b"IHDR");
+        let width = (next() % 4096) as u32;
+        let height = (next() % 4096) as u32;
+        header[16..20].copy_from_slice(&width.to_be_bytes());
+        header[20..24].copy_from_slice(&height.to_be_bytes());
+        assert!(decode_png_limited(&header).is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 

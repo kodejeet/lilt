@@ -1,5 +1,5 @@
 //! Normalize names once, then retain just the best visible rows.
-use crate::catalog::App;
+use crate::{catalog::App, history::Scores};
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_RESULTS: usize = 8;
@@ -13,8 +13,16 @@ struct Key {
     short: u64,
 }
 
+struct Entry {
+    key: Key,
+    app: App,
+    /// Frecency separates equal search ranks; entries are kept ordered by
+    /// descending score so the search loop only compares the existing rank.
+    score: u32,
+}
+
 pub struct Index {
-    entries: Vec<(Key, App)>,
+    entries: Vec<Entry>,
 }
 
 pub type Hits = [Option<usize>; MAX_RESULTS];
@@ -25,17 +33,42 @@ impl Index {
         apps.dedup_by(|a, b| a.id == b.id);
         let mut entries: Vec<_> = apps
             .into_iter()
-            .map(|app| (Key::new(&app.name), app))
+            .map(|app| Entry {
+                key: Key::new(&app.name),
+                app,
+                score: 0,
+            })
             .collect();
         // Sort only on snapshot changes. An ordered index doubles as the
         // stable tie-breaker and as the empty-query result list.
-        entries
-            .sort_unstable_by(|(a, x), (b, y)| a.text.cmp(&b.text).then_with(|| x.id.cmp(&y.id)));
+        entries.sort_unstable_by(|a, b| {
+            a.key
+                .text
+                .cmp(&b.key.text)
+                .then_with(|| a.app.id.cmp(&b.app.id))
+        });
         Self { entries }
     }
 
+    /// Apply launch frecency computed from persisted history. Reordering once
+    /// per history change keeps every keystroke on the same rank-only scan.
+    pub fn apply_frecency(&mut self, scores: &Scores) {
+        if self.entries.is_empty() {
+            return;
+        }
+        for entry in &mut self.entries {
+            entry.score = scores.get(&*entry.app.id).copied().unwrap_or(0);
+        }
+        self.entries.sort_unstable_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.key.text.cmp(&b.key.text))
+                .then_with(|| a.app.id.cmp(&b.app.id))
+        });
+    }
+
     pub fn app(&self, index: usize) -> &App {
-        &self.entries[index].1
+        &self.entries[index].app
     }
 
     pub fn is_empty(&self) -> bool {
@@ -79,11 +112,11 @@ impl Index {
             _ => 0,
         };
         let mut ranks = [Rank::WORST; MAX_RESULTS];
-        for (i, (key, _)) in self.entries.iter().enumerate() {
-            if required & !key.short != 0 {
+        for (i, entry) in self.entries.iter().enumerate() {
+            if required & !entry.key.short != 0 {
                 continue;
             }
-            let Some(rank) = key.rank(query, mask, ranks[limit - 1]) else {
+            let Some(rank) = entry.key.rank(query, mask, ranks[limit - 1]) else {
                 continue;
             };
             if rank >= ranks[limit - 1] {
@@ -437,8 +470,10 @@ mod tests {
                 .entries
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (k, _))| {
-                    k.rank(&key.text, key.mask, Rank::WORST)
+                .filter_map(|(i, entry)| {
+                    entry
+                        .key
+                        .rank(&key.text, key.mask, Rank::WORST)
                         .map(|rank| (rank, i))
                 })
                 .collect();
@@ -453,6 +488,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn frecency_tie_breaks_equal_ranks_and_exact_stays_first() {
+        let app = |name: &str| App {
+            id: format!("{name}.desktop").into(),
+            name: name.into(),
+            icon: None,
+        };
+        let mut apps = Index::new(["Alpha", "Alpen", "Term", "Terminal"].map(app).into());
+        let results = |index: &Index, input: &str| -> Vec<String> {
+            index
+                .top(input, MAX_RESULTS)
+                .into_iter()
+                .flatten()
+                .map(|i| index.app(i).name.to_string())
+                .collect()
+        };
+        let mut scores = Scores::new();
+        scores.insert("Alpha.desktop".into(), 100);
+        scores.insert("Alpen.desktop".into(), 900);
+        scores.insert("Term.desktop".into(), 1);
+        scores.insert("Terminal.desktop".into(), 800);
+        apps.apply_frecency(&scores);
+        assert_eq!(results(&apps, ""), ["Alpen", "Terminal", "Alpha", "Term"]);
+        // "al" gives both names the same prefix rank, so frecency decides.
+        assert_eq!(results(&apps, "al"), ["Alpen", "Alpha", "Terminal"]);
+        // A much more frequent prefix match cannot push out an exact match.
+        assert_eq!(results(&apps, "term"), ["Term", "Terminal"]);
+
+        let equal = Scores::from([("Alpha.desktop".into(), 10), ("Alpen.desktop".into(), 10)]);
+        apps.apply_frecency(&equal);
+        assert_eq!(results(&apps, "al"), ["Alpen", "Alpha", "Terminal"]);
+        assert_eq!(results(&apps, ""), ["Alpen", "Alpha", "Term", "Terminal"]);
     }
 
     #[test]

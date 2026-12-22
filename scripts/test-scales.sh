@@ -113,6 +113,7 @@ while read -r scale expected width; do
         LC_ALL=C \
         LILT_PROBE_GROUP=$$ \
         LILT_PROBE_SCALE=1 \
+        LILT_HISTORY="$root/history.sqlite3" \
         timeout 10s "$ui" 2>"$root/probe.err")
     printf '%s\n' "$output" | grep -Eq "^scale $expected width $width height [1-9][0-9]*$" || {
         printf 'scale %s did not render at %s px:\n%s\n' "$scale" "$width" "$output" >&2

@@ -1,5 +1,5 @@
 //! Software-rendered midnight launcher panel. Everything is drawn into a
-//! small shared-memory pixmap with tiny-skia and a single mapped OS font.
+//! small shared-memory pixmap with tiny-skia and mapped OS fonts.
 use super::icons;
 use lilt::{limited, search::Index};
 use memmap2::{Mmap, MmapOptions};
@@ -26,6 +26,24 @@ pub const MESSAGE_HEIGHT: u32 = 70;
 
 /// Keep a corrupted or unusually large font file from being loaded wholesale.
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
+/// System fallback collections such as Noto Sans CJK are larger than a single
+/// UI font, but are only mapped read-only and paged in on demand.
+const MAX_FALLBACK_FONT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FALLBACK_FONTS: usize = 6;
+const FALLBACK_FONT_PATHS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+];
+/// A fallback font is useful when it parses and maps at least one script
+/// sample, even if it has no Latin letters (for example a CJK-only collection).
+const FALLBACK_SAMPLE: &[char] = &['A', 'é', 'Ω', 'Ж', '中', 'あ', '한', 'א', 'ع', 'क', 'ก'];
 const MAX_GLYPH_SIDE: u32 = 512;
 const MAX_GLYPH_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GLYPHS: usize = 512;
@@ -59,6 +77,7 @@ pub struct Frame<'a> {
     pub message: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Metrics {
     xmin: i32,
     top: i32,
@@ -200,6 +219,16 @@ fn font_draws(data: &[u8]) -> bool {
     })
 }
 
+fn fallback_usable(data: &[u8]) -> bool {
+    let Ok(face) = Face::parse(data, 0) else {
+        return false;
+    };
+    face.number_of_glyphs() > 1
+        && FALLBACK_SAMPLE
+            .iter()
+            .any(|&character| face.glyph_index(character).is_some())
+}
+
 enum FontData {
     Mapped(Mmap),
     // Also the fallback for user-owned LILT_FONT files, which are not mapped
@@ -221,17 +250,49 @@ impl Deref for FontData {
 /// Only map immutable, system-installed fonts. User-owned `LILT_FONT` files
 /// (and writable fonts) take the bounded-copy path because another process
 /// could modify or truncate them while they are mapped.
-fn map_eligible(metadata: &Metadata) -> bool {
-    map_eligible_parts(
+fn map_eligible_parts_limited(
+    uid: u32,
+    mode: u32,
+    length: u64,
+    is_file: bool,
+    max_bytes: u64,
+) -> bool {
+    is_file && length > 0 && length <= max_bytes && uid == 0 && mode & 0o022 == 0
+}
+
+fn map_eligible_limit(metadata: &Metadata, max_bytes: usize) -> bool {
+    map_eligible_parts_limited(
         metadata.uid(),
         metadata.mode(),
         metadata.len(),
         metadata.file_type().is_file(),
+        max_bytes as u64,
     )
 }
 
-fn map_eligible_parts(uid: u32, mode: u32, length: u64, is_file: bool) -> bool {
-    is_file && length > 0 && length <= MAX_FONT_BYTES as u64 && uid == 0 && mode & 0o022 == 0
+fn load_font_data(path: &Path, max_bytes: usize, allow_copy: bool) -> Result<FontData, String> {
+    let file = File::open(path).map_err(|error| format!("could not read font: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not read font: {error}"))?;
+    let length = metadata.len();
+    if length > max_bytes as u64 {
+        return Err(format!(
+            "could not read font: input exceeds the {max_bytes} byte limit"
+        ));
+    }
+    if map_eligible_limit(&metadata, max_bytes)
+        && let Ok(length) = usize::try_from(length)
+        && let Ok(map) = map_read_only(&file, length)
+    {
+        return Ok(FontData::Mapped(map));
+    }
+    if !allow_copy {
+        return Err("could not map fallback font read-only".into());
+    }
+    limited::read_file_limited(path, max_bytes)
+        .map(FontData::Owned)
+        .map_err(|error| format!("could not read font: {error}"))
 }
 
 #[allow(unsafe_code)]
@@ -246,6 +307,7 @@ fn map_read_only(file: &File, length: usize) -> io::Result<Mmap> {
 
 pub struct Renderer {
     font: FontData,
+    fallbacks: Vec<FontData>,
     units_per_em: f32,
     ascender: f32,
     descender: f32,
@@ -268,7 +330,10 @@ impl Renderer {
         let mut last_error = "no UI font found".to_owned();
         for path in candidates {
             match Self::from_font_file(&path) {
-                Ok(renderer) => return Ok(renderer),
+                Ok(mut renderer) => {
+                    renderer.load_system_fallbacks(&path);
+                    return Ok(renderer);
+                }
                 Err(error) => last_error = format!("{}: {error}", path.display()),
             }
         }
@@ -276,34 +341,25 @@ impl Renderer {
     }
 
     fn from_font_file(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| format!("could not read font: {error}"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| format!("could not read font: {error}"))?;
-        let length = metadata.len();
-        if length > MAX_FONT_BYTES as u64 {
-            return Err(format!(
-                "could not read font: input exceeds the {MAX_FONT_BYTES} byte limit"
-            ));
-        }
-        let data = if map_eligible(&metadata) {
-            usize::try_from(length)
-                .ok()
-                .and_then(|length| map_read_only(&file, length).ok())
-                .map_or_else(
-                    || {
-                        limited::read_file_limited(path, MAX_FONT_BYTES)
-                            .map(FontData::Owned)
-                            .map_err(|error| format!("could not read font: {error}"))
-                    },
-                    |map| Ok(FontData::Mapped(map)),
-                )?
-        } else {
-            limited::read_file_limited(path, MAX_FONT_BYTES)
-                .map(FontData::Owned)
-                .map_err(|error| format!("could not read font: {error}"))?
-        };
+        let data = load_font_data(path, MAX_FONT_BYTES, true)?;
         Self::from_font_data(data)
+    }
+
+    fn load_system_fallbacks(&mut self, primary_path: &Path) {
+        for path in FALLBACK_FONT_PATHS.iter().map(Path::new) {
+            if self.fallbacks.len() >= MAX_FALLBACK_FONTS {
+                break;
+            }
+            if path == primary_path {
+                continue;
+            }
+            let Ok(data) = load_font_data(path, MAX_FALLBACK_FONT_BYTES, false) else {
+                continue;
+            };
+            if fallback_usable(&data) {
+                self.fallbacks.push(data);
+            }
+        }
     }
 
     fn from_font_data(data: FontData) -> Result<Self, String> {
@@ -316,6 +372,7 @@ impl Renderer {
         let descender = face.descender() as f32;
         Ok(Self {
             font: data,
+            fallbacks: Vec::new(),
             units_per_em,
             ascender,
             descender,
@@ -327,6 +384,19 @@ impl Renderer {
     #[cfg(test)]
     fn from_font_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         Self::from_font_data(FontData::Owned(bytes))
+    }
+
+    #[cfg(test)]
+    fn with_fallback_bytes(primary: Vec<u8>, fallbacks: Vec<Vec<u8>>) -> Result<Self, String> {
+        let mut renderer = Self::from_font_bytes(primary)?;
+        for bytes in fallbacks {
+            let data = FontData::Owned(bytes);
+            if !fallback_usable(&data) {
+                return Err("fallback font has no usable glyph outlines".into());
+            }
+            renderer.fallbacks.push(data);
+        }
+        Ok(renderer)
     }
 
     fn line_metrics(&self, px: f32) -> (f32, f32) {
@@ -350,16 +420,40 @@ impl Renderer {
             self.glyphs.clear();
             self.glyph_bytes = 0;
         }
-        let Ok(face) = Face::parse(&self.font, 0) else {
-            return;
-        };
-        let (metrics, bitmap) = rasterize_glyph(&face, c, px);
+        let (metrics, bitmap) = self.rasterize_char(c, px);
         if self.glyph_bytes.saturating_add(bitmap.len()) > MAX_GLYPH_CACHE_BYTES {
             self.glyphs.clear();
             self.glyph_bytes = 0;
         }
         self.glyph_bytes += bitmap.len();
         self.glyphs.insert(key, Glyph { metrics, bitmap });
+    }
+
+    /// Use the primary font whenever it covers the character so single-font
+    /// metrics and glyph shapes stay unchanged. Only missing characters search
+    /// the read-only system fallback chain.
+    fn rasterize_char(&self, c: char, px: f32) -> (Metrics, Vec<u8>) {
+        if let Ok(face) = Face::parse(&self.font, 0)
+            && face.glyph_index(c).is_some()
+        {
+            return rasterize_glyph(&face, c, px);
+        }
+        for fallback in &self.fallbacks {
+            let Ok(face) = Face::parse(fallback, 0) else {
+                continue;
+            };
+            if face.glyph_index(c).is_none() {
+                continue;
+            }
+            let (metrics, bitmap) = rasterize_glyph(&face, c, px);
+            if !bitmap.is_empty() || (c.is_whitespace() && metrics.advance_width > 0.0) {
+                return (metrics, bitmap);
+            }
+        }
+        Face::parse(&self.font, 0).map_or_else(
+            |_| (Metrics::zero(0.0), Vec::new()),
+            |face| rasterize_glyph(&face, c, px),
+        )
     }
 
     fn glyph_width(&mut self, c: char, px: f32) -> f32 {
@@ -954,6 +1048,7 @@ mod tests {
     use std::{fs, path::Path};
 
     const TEST_FONT: &[u8] = include_bytes!("../../tests/fixtures/ui-test.ttf");
+    const LATIN_FONT: &[u8] = include_bytes!("../../tests/fixtures/ui-latin.ttf");
     const BLANK_FONT: &[u8] = include_bytes!("../../tests/fixtures/ui-blank.ttf");
 
     #[test]
@@ -1314,7 +1409,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("fixture.ttf");
         fs::write(&path, TEST_FONT).unwrap();
-        let expected_mapped = map_eligible(&fs::metadata(&path).unwrap());
+        let expected_mapped = map_eligible_limit(&fs::metadata(&path).unwrap(), MAX_FONT_BYTES);
         let renderer = Renderer::from_font_file(&path).expect("visible fixture font");
         assert_eq!(
             matches!(renderer.font, FontData::Mapped(_)),
@@ -1330,19 +1425,35 @@ mod tests {
         assert!(matches!(renderer.font, FontData::Owned(_)));
         assert!(font_draws(&renderer.font));
 
-        assert!(map_eligible_parts(0, 0o644, 1024, true));
-        assert!(map_eligible_parts(0, 0o444, 1024, true));
-        assert!(!map_eligible_parts(0, 0o664, 1024, true));
-        assert!(!map_eligible_parts(0, 0o646, 1024, true));
-        assert!(!map_eligible_parts(1000, 0o644, 1024, true));
-        assert!(!map_eligible_parts(0, 0o644, 0, true));
-        assert!(!map_eligible_parts(
+        let max = MAX_FONT_BYTES as u64;
+        assert!(map_eligible_parts_limited(0, 0o644, 1024, true, max));
+        assert!(map_eligible_parts_limited(0, 0o444, 1024, true, max));
+        assert!(!map_eligible_parts_limited(0, 0o664, 1024, true, max));
+        assert!(!map_eligible_parts_limited(0, 0o646, 1024, true, max));
+        assert!(!map_eligible_parts_limited(1000, 0o644, 1024, true, max));
+        assert!(!map_eligible_parts_limited(0, 0o644, 0, true, max));
+        assert!(!map_eligible_parts_limited(
             0,
             0o644,
             MAX_FONT_BYTES as u64 + 1,
-            true
+            true,
+            max
         ));
-        assert!(!map_eligible_parts(0, 0o644, 1024, false));
+        assert!(!map_eligible_parts_limited(0, 0o644, 1024, false, max));
+        assert!(map_eligible_parts_limited(
+            0,
+            0o644,
+            MAX_FALLBACK_FONT_BYTES as u64,
+            true,
+            MAX_FALLBACK_FONT_BYTES as u64,
+        ));
+        assert!(!map_eligible_parts_limited(
+            0,
+            0o644,
+            MAX_FALLBACK_FONT_BYTES as u64 + 1,
+            true,
+            MAX_FALLBACK_FONT_BYTES as u64,
+        ));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1404,5 +1515,172 @@ mod tests {
     fn renderer_loads_a_visible_fixture_font() {
         let renderer = Renderer::new().expect("visible system font");
         assert!(font_draws(&renderer.font));
+    }
+
+    #[test]
+    fn fallback_fonts_render_missing_scripts_and_keep_primary_glyphs() {
+        let mut renderer =
+            Renderer::with_fallback_bytes(LATIN_FONT.to_vec(), vec![TEST_FONT.to_vec()])
+                .expect("fallback fixture font");
+        let primary = Renderer::from_font_bytes(LATIN_FONT.to_vec()).unwrap();
+        assert_eq!(renderer.line_metrics(15.0), primary.line_metrics(15.0));
+        assert_eq!(renderer.baseline(20.0, 15.0), primary.baseline(20.0, 15.0));
+
+        let primary_face = Face::parse(LATIN_FONT, 0).unwrap();
+        let fallback_face = Face::parse(TEST_FONT, 0).unwrap();
+        for (character, from_fallback) in [
+            ('A', false),
+            ('é', false),
+            ('€', false),
+            ('Ω', true),
+            ('Ж', true),
+            ('я', true),
+            ('中', true),
+            ('…', false),
+        ] {
+            let face = if from_fallback {
+                &fallback_face
+            } else {
+                &primary_face
+            };
+            let (expected_metrics, expected_bitmap) = rasterize_glyph(face, character, 15.0);
+            renderer.ensure_glyph(character, 15.0);
+            let key = (character, 15.0f32.to_bits());
+            let glyph = renderer.glyphs.get(&key).expect("cached glyph");
+            assert_eq!(glyph.metrics, expected_metrics, "{character}");
+            assert_eq!(glyph.bitmap, expected_bitmap, "{character}");
+            assert!(glyph.metrics.width > 0, "{character} has no width");
+            assert!(
+                glyph.bitmap.iter().any(|&coverage| coverage != 0),
+                "{character} rendered blank"
+            );
+        }
+
+        // A character missing from every font keeps the previous primary
+        // font notdef behavior instead of failing.
+        let mut lone = Renderer::from_font_bytes(LATIN_FONT.to_vec()).unwrap();
+        let mut with_fallback =
+            Renderer::with_fallback_bytes(LATIN_FONT.to_vec(), vec![TEST_FONT.to_vec()]).unwrap();
+        let missing = '漢';
+        assert!(
+            Face::parse(LATIN_FONT, 0)
+                .unwrap()
+                .glyph_index(missing)
+                .is_none()
+        );
+        assert!(
+            Face::parse(TEST_FONT, 0)
+                .unwrap()
+                .glyph_index(missing)
+                .is_none()
+        );
+        lone.ensure_glyph(missing, 15.0);
+        with_fallback.ensure_glyph(missing, 15.0);
+        let key = (missing, 15.0f32.to_bits());
+        assert_eq!(
+            with_fallback.glyphs[&key].metrics,
+            lone.glyphs[&key].metrics
+        );
+        assert_eq!(with_fallback.glyphs[&key].bitmap, lone.glyphs[&key].bitmap);
+    }
+
+    #[test]
+    fn fallback_font_renders_visible_accents_greek_cyrillic_and_cjk() {
+        let index = Index::new(vec![App {
+            id: "unicode.desktop".into(),
+            name: "Café Ω Ж 中".into(),
+            icon: None,
+        }]);
+        let hits = index.top("", 7);
+        let height = super::super::layout_height(&hits);
+        let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
+        let mut renderer =
+            Renderer::with_fallback_bytes(LATIN_FONT.to_vec(), vec![TEST_FONT.to_vec()]).unwrap();
+        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let mut icons = icons::Cache::new(sender);
+        let frame = Frame {
+            width: WIDTH,
+            height,
+            scale: 1.0,
+            hits: &hits,
+            index: &index,
+            query: "",
+            query_selected: false,
+            caret_visible: true,
+            selected: 0,
+            message: "",
+        };
+        renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
+        let y = HEADER + 1 + LIST_PAD;
+        assert!(
+            bright_in(&pixmap, (72, y + 6, 400, y + 28)) > 80,
+            "fallback app-name glyphs were blank"
+        );
+        for character in ['Ω', 'Ж', '中'] {
+            assert!(
+                Face::parse(LATIN_FONT, 0)
+                    .unwrap()
+                    .glyph_index(character)
+                    .is_none()
+            );
+            let key = (character, 14.0f32.to_bits());
+            let glyph = renderer.glyphs.get(&key).expect("fallback glyph cached");
+            assert!(
+                glyph.metrics.width > 0 && glyph.bitmap.iter().any(|&coverage| coverage != 0),
+                "{character} had no fallback pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_and_mutated_font_bytes_never_escape_bounds() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for _ in 0..256 {
+            let length = (next() % 1024) as usize;
+            let bytes: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+            assert!(Renderer::from_font_bytes(bytes).is_err());
+        }
+        for _ in 0..256 {
+            let mut bytes = LATIN_FONT.to_vec();
+            for _ in 0..1 + next() % 4 {
+                let at = (next() as usize) % bytes.len();
+                bytes[at] ^= 1 << (next() % 8);
+            }
+            if let Ok(renderer) = Renderer::from_font_bytes(bytes) {
+                assert!(font_draws(&renderer.font));
+            }
+        }
+    }
+
+    #[test]
+    fn host_fallback_renders_cjk_when_a_system_font_is_available() {
+        let mut renderer = Renderer::new().expect("visible system font");
+        let fallback = renderer.fallbacks.iter().any(|data| {
+            Face::parse(data, 0)
+                .ok()
+                .is_some_and(|face| face.glyph_index('中').is_some())
+        });
+        if !fallback {
+            // Minimal containers may contain only the primary Latin font.
+            return;
+        }
+        if Face::parse(&renderer.font, 0)
+            .ok()
+            .is_some_and(|face| face.glyph_index('中').is_some())
+        {
+            return;
+        }
+        renderer.ensure_glyph('中', 15.0);
+        let glyph = &renderer.glyphs[&('中', 15.0f32.to_bits())];
+        assert!(
+            glyph.metrics.width > 0 && glyph.bitmap.iter().any(|&coverage| coverage != 0),
+            "host fallback did not draw CJK"
+        );
     }
 }

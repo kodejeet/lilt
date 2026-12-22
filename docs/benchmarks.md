@@ -105,6 +105,35 @@ the font candidate list is Ubuntu/Debian-oriented, the Fedora, Arch and
 openSUSE runs set `LILT_FONT` to the distribution's DejaVu Sans path for the
 system-font test.
 
+### Beta-completion feature build, December 22, 2026
+
+The feature-complete tree on top of `79a1829` adds `Alt+1`–`Alt+0`
+launching, bundled-SQLite launch history/frecency, automatic bounded font
+fallback, the global SVG conversion cap and parser property tests. Built with
+the same `scripts/release.sh` profile on the same host:
+
+| Artifact | Bytes |
+| --- | ---: |
+| `lilt` | 54,928 |
+| `lilt-ui` | 2,100,592 |
+| **Both** | **2,155,520** |
+
+`lilt` still links only `libc.so.6`; `lilt-ui` links only
+`libxkbcommon.so.0`, `libm.so.6` and `libc.so.6`, with SQLite compiled in
+statically (no `libsqlite3.so` and no `libgcc_s.so.1`). The increase over the
+1,076,376-byte optimization build is mostly bundled SQLite plus the new
+history, fallback-font and SVG-worker code. The startup, memory, idle-CPU and
+rendering figures above were measured on `79a1829` before these features; the
+new build's hidden-state bounds were checked by the lifecycle soak below, but
+the latency benchmark was not repeated for this change.
+
+A 500-cycle `scripts/soak.sh` run in a private headless Mutter session on the
+feature tree bounded hidden RSS at 8,404 KiB (baseline 8,340), PSS at 4,314 KiB
+(baseline 4,307), file descriptors at 9 (max 9, baseline 9) and `memfd`
+mappings at 0, with persisted history verified. `./scripts/bench.sh search`
+rebuilt against the frecency-aware index reported worst p50/p95 of
+21.3/24.9 µs (`t`) across the 15 inputs, still well under the 1 ms target.
+
 ## Branch comparison, December 19, 2026
 
 Tested on Ubuntu 26.04 x86-64 in the same GNOME Wayland session. The builds used

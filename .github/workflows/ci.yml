@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Format, lint, test and release build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libxkbcommon-dev \
+            xkb-data \
+            desktop-file-utils \
+            libglib2.0-bin \
+            fonts-dejavu-core \
+            fonts-cantarell \
+            librsvg2-bin \
+            dbus
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Enforce locked dependencies
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          git diff --exit-code -- Cargo.lock
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Clippy (probe)
+        run: cargo clippy --locked --features probe --all-targets -- -D warnings
+      - name: Test (default features)
+        run: cargo test --locked
+      - name: Test (no default features)
+        run: cargo test --locked --no-default-features
+      - name: Test (probe)
+        run: cargo test --locked --features probe
+      - name: Build release binaries
+        run: cargo build --locked --release --bins
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/local.lilt.Launcher.desktop
