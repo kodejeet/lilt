@@ -80,6 +80,10 @@ jobs:
     container:
       image: ${{ matrix.image }}
       options: --user 0
+      env:
+        # Some base images (openSUSE Tumbleweed) omit PATH from Config.Env.
+        # The runner reads PATH from Config.Env when handling GITHUB_PATH updates.
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     env:
       CARGO_HOME: /usr/local/cargo
       RUSTUP_HOME: /usr/local/rustup
@@ -168,9 +172,15 @@ jobs:
           esac
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        env:
+          # The container runner sets HOME to /github/home while running as root.
+          # rustup refuses that mismatch unless HOME matches root's home directory.
+          HOME: /root
         with:
           components: rust-src
       - uses: dtolnay/rust-toolchain@stable
+        env:
+          HOME: /root
       - name: Create unprivileged test user
         run: |
           useradd -m -U tester
