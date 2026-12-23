@@ -1,6 +1,6 @@
 # Lilt
 
-A keyboard-driven application launcher for GNOME on Wayland, written in Rust.
+A keyboard-driven Rust launcher for Linux on Wayland. GNOME is the reference desktop.
 
 ![Animated demo of Lilt filtering applications, moving the selection and selecting the query](./docs/demo.gif)
 
@@ -29,6 +29,14 @@ The compatibility workflow builds one x86-64 binary pair on AlmaLinux 9 and runs
 In a separate local test, the same portable pair loaded on all four distributions and each container opened a launcher window on a private Mutter 50.1 compositor running on Ubuntu 26.04.1. The portable pair also passed the private GNOME Shell session matrix, including delivery of a Wayland activation token to the selected application. Full desktop sessions on the four container distributions remain untested.
 
 **Binary compatibility.** A normal release optimizes for the build host. Packed relocations need glibc 2.36 or newer, and the Ubuntu 26.04 build imports symbols from glibc 2.43. The [portable build](#portable-x86-64-build) targets glibc 2.34 and newer. Both builds need a compatible Wayland session and system libraries.
+
+The portable pair uses the same code on every distribution. It still needs a conventional glibc loader and the runtime libraries below. Stock NixOS, musl and X11 sessions are outside this build’s tested scope.
+
+| Desktop feature | How Lilt adapts |
+| --- | --- |
+| Fonts | Tries `LILT_FONT` and known system fonts, then asks Fontconfig’s `fc-match` for installed alternatives. |
+| Icons | Reads the active GNOME, KDE or GTK icon theme and follows inherited themes down to `hicolor`. Set `LILT_ICON_THEME` to override the theme name. |
+| Focus | Forwards the shortcut’s activation token to the panel and requests a fresh one for the selected app. Launch still works without a token. The compositor decides focus. |
 
 **Runtime requirements.** Install `libxkbcommon.so.0`, the `gio` and `gdbus` commands (GLib/GIO) for launching apps, a supported UI font such as Cantarell or DejaVu Sans, and optionally `rsvg-convert` for SVG icons. D-Bus-activatable entries use `gdbus` to keep the activation call connected; Lilt falls back to `gio launch` if `gdbus` or a session bus is unavailable. Install Fontconfig for automatic discovery outside the usual paths. Set `LILT_FONT` to override the primary font. Immutable root-owned font files are mapped read-only; user-owned or writable `LILT_FONT` files and mapping failures use the bounded read path. When the primary font lacks a character, Lilt checks up to six read-only system fallback fonts from the common DejaVu, Noto, Droid, Noto CJK, WenQuanYi and FreeSans paths (each up to 32 MiB); install a CJK font package such as Noto Sans CJK for CJK app names. Successful launches are recorded in a bundled-SQLite history at `$LILT_HISTORY` or `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3`; no system SQLite library is required. `Terminal=true` entries also need a terminal helper that GIO can invoke, such as `xdg-terminal-exec` or a configured desktop terminal; Lilt has no terminal fallback. Resident mode needs a D-Bus session bus. The optional login service uses systemd; its unit sets `MALLOC_ARENA_MAX=2` for Lilt itself and strips that variable from helpers so launched applications keep their normal allocator defaults. See [Linux distribution packages](#linux-distribution-packages) for package names.
 
