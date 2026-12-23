@@ -4,7 +4,7 @@ A keyboard-driven application launcher for GNOME on Wayland, written in Rust.
 
 ![Animated demo of Lilt filtering applications, moving the selection and selecting the query](./docs/demo.gif)
 
-The GIF is rendered with the same software renderer from representative fixture entries.
+The GIF is a trimmed screen recording of Lilt on GNOME Wayland, showing application filtering and the light palette toggle (`Ctrl+S`).
 
 Type an app name or abbreviation, use **↑** / **↓** (or **Ctrl+K** / **Ctrl+J**) to move through results, and press **Enter** or **Alt+1**–**Alt+0** to launch. **Alt+1**–**Alt+9** launch the corresponding visible result and **Alt+0** launches the last visible result; top-row and keypad digits work, repeats are ignored and unavailable slots do nothing. **Ctrl+A** selects the query; typing, **Backspace** and **Delete** edit or replace it, **Ctrl+Backspace** / **Ctrl+W** delete the previous word, **Ctrl+U** discards the line and **Ctrl+V** pastes text from the Wayland clipboard (text/plain, capped at 64 KiB). **Ctrl+S** toggles between the default dark Midnight palette and the light warm-cream palette (press again to return to dark). The caret blinks while editing. Moving the pointer over a result highlights it, and left-clicking a result launches it; right/middle buttons and scrolling are ignored. **Esc**, losing keyboard focus, or clicking outside the panel when the compositor moves keyboard focus closes the panel. Lilt keeps no query history. Successful launches are stored locally in SQLite and used as a frecency tie-breaker; exact matches still rank first. See [Accessibility, pointer and text limitations](docs/engineering.md#accessibility-pointer-and-text-limitations).
 
