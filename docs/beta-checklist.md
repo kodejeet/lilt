@@ -2,11 +2,11 @@
 
 Goal: ship a reliable beta with predictable tiny-memory behavior. Keep changes that affect resident allocations or background work isolated so memory and benchmark measurements stay comparable.
 
-Status is reconciled with [the authoritative TODO list](../todos.md) on December 23, 2026. Unchecked items are intentionally deferred to post-stable beta and are not implemented.
+See the [project TODO list](../todos.md) for release planning. Unchecked entries below identify remaining verification or implementation work.
 
 ## Beta bar
 
-- [x] Complete daily launcher session matrix coverage (live GNOME Wayland checks and automated suites pass, including `scripts/test-matrix.sh` in a private headless GNOME Shell 50 session for mixed-DPI/multi-monitor placement, monitor hotplug, runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch; real logout/login and other compositors remain manual/untested)
+- [x] Complete daily launcher session matrix coverage (live GNOME Wayland checks and automated suites pass, including `scripts/test-matrix.sh` in a private headless GNOME Shell 50 session for mixed-DPI/multi-monitor placement, monitor hotplug, runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch; real logout/login remains a manual check)
 - [x] Safe install, upgrade and uninstall (`tests/install.rs`; real systemd logout/login remains a manual check)
 - [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding, rejection tests and deterministic parser property tests)
 - [x] Predictable resident memory and idle CPU (hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; row-by-row PNG decode/downscale keeps transient decode buffers bounded, with controlled query memory 3,112→1,260 KiB anonymous, 10,656→8,852 KiB RSS and 6,862→5,058 KiB PSS; a 500-cycle headless Mutter lifecycle soak of the feature tree bounded hidden RSS at 8,048→8,112 KiB, PSS at 3,450→3,456 KiB, file descriptors at 9 and `memfd` mappings at 0)
@@ -57,6 +57,9 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 
 ## 4. Wayland and window behavior matrix
 
+- [x] Automatic Layer Shell selection and forced xdg-shell on headless Sway, nested KWin and nested Niri. See [verification notes](engineering.md#layer-shell-verification).
+- [ ] Check keyboard focus, launch, dismissal and repeat activation on a running Hyprland session. Only the legacy binding has passed config validation.
+
 - [x] Test fractional scales at 100%, 125%, 150% and 200% (`scripts/test-scales.sh`, private headless Mutter)
 - [x] Two warm fresh-surface cycles, hidden `memfd=0`, query reset and Alt+digit launch/history checks (`scripts/test-wayland.sh` and `src/ui.rs` tests)
 - [x] Mixed-DPI multi-monitor setup, monitor hotplug and runtime scale changes (`scripts/test-matrix.sh`: both monitor layouts at 2x/1x and 1x/2x, live 125/150/200% scaling, monitor removal/re-addition)
@@ -97,7 +100,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 - Full AT-SPI screen-reader tree
 - Complete IME/text-input-v3 and HarfBuzz shaping
 - Plugins, search providers, query history, custom themes, GUI settings and X11 support
-- GNOME Shell integration or layer-shell positioning
+- GNOME Shell extension integration
 - Page Up/Down
 
 No release, tag or artifact was created by the beta-completion work.

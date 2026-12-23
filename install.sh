@@ -44,4 +44,4 @@ if [[ ${1:-} == --with-service ]]; then
     install -Dm 0644 -- packaging/lilt.service "$unit"
     echo "Installed the optional unit without enabling it."
 fi
-printf 'GNOME shortcut command: %s\n' "$binary"
+printf 'Shortcut command: %s\n' "$binary"

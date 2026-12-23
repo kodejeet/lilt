@@ -1,8 +1,7 @@
 //! A small software-rendered Wayland panel. Each presentation creates a fresh
-//! xdg toplevel so the compositor gives it normal new-window focus, including
-//! after a warm resident reactivation. Hiding destroys the surface, viewport
-//! and shared-memory pool; while hidden the resident retains only the sorted
-//! application index and font/icon caches.
+//! layer surface or xdg toplevel, including after a warm resident reactivation.
+//! Hiding releases the role, surface, viewport and shared-memory pool.
+//! A resident keeps the application index and bounded font and icon caches.
 use lilt::catalog;
 use lilt::search::{Hits, Index, MAX_RESULTS};
 use smithay_client_toolkit::registry_handlers;
@@ -46,13 +45,7 @@ use smithay_client_toolkit::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
     },
-    shell::{
-        WaylandSurface,
-        xdg::{
-            XdgShell, XdgSurface,
-            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
-        },
-    },
+    shell::WaylandSurface,
     shm::{
         Shm, ShmHandler,
         slot::{Buffer, SlotPool},
@@ -72,6 +65,9 @@ mod draw;
 mod helper;
 mod icons;
 mod service;
+mod shell;
+
+use shell::{Panel, Shell};
 
 use draw::{HEADER, LIST_PAD, MESSAGE_HEIGHT, ROW, Renderer, WIDTH};
 
@@ -114,9 +110,12 @@ fn application_id() -> String {
 }
 
 fn layout_height(hits: &Hits) -> u32 {
-    let count = hits.iter().flatten().count() as u32;
+    panel_height(hits.iter().flatten().count())
+}
+
+fn panel_height(count: usize) -> u32 {
     if count > 0 {
-        HEADER + 1 + LIST_PAD * 2 + count * ROW
+        HEADER + 1 + LIST_PAD * 2 + count as u32 * ROW
     } else {
         HEADER + 1 + MESSAGE_HEIGHT
     }
@@ -434,7 +433,7 @@ fn claim_panel(app_id: &str) -> Result<Option<std::os::unix::net::UnixDatagram>,
 }
 
 struct Presented {
-    window: Window,
+    window: Panel,
     activation_token: Option<String>,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
@@ -451,7 +450,7 @@ struct State {
     output_state: OutputState,
     seat_state: SeatState,
     compositor: CompositorState,
-    xdg_shell: XdgShell,
+    shell: Shell,
     activation: Option<XdgActivationV1>,
     #[cfg(not(feature = "probe"))]
     pending_token: Option<activation::Pending>,
@@ -664,15 +663,15 @@ impl State {
         } else {
             (None, None)
         };
-        let window =
-            self.xdg_shell
-                .create_window(surface.clone(), WindowDecorations::None, &self.qh);
-        window.set_title("Lilt");
-        window.set_app_id(self.app_id.clone());
-        // Keep the logical width fixed while allowing the height to follow
-        // the number of results. A zero dimension means "unset" in xdg-shell.
-        window.set_min_size(Some((WIDTH, 0)));
-        window.set_max_size(Some((WIDTH, 0)));
+        let window = self
+            .shell
+            .create(surface, &self.qh, &self.app_id, panel_height(self.rows));
+        // Layer surfaces have their own focus policy. Incoming xdg activation
+        // applies only to a toplevel. Launching a result uses a fresh token.
+        let activation_token = match window {
+            Panel::Xdg(_) => activation_token,
+            Panel::Layer { .. } => None,
+        };
         window.commit();
         self.presented = Some(Presented {
             window,
@@ -722,9 +721,7 @@ impl State {
         if let Some(scale) = fractional_scale {
             scale.destroy();
         }
-        // Dropping the window destroys its toplevel, xdg surface and
-        // wl_surface. The next presentation creates a fresh toplevel, so the
-        // compositor treats it as a new window and focuses it normally.
+        // Release the role and keyboard focus before another presentation.
         drop(window);
         drop(buffer);
         drop(pool);
@@ -1134,7 +1131,7 @@ impl State {
         }
 
         let surface = presented.window.wl_surface().clone();
-        presented.window.set_window_geometry(0, 0, WIDTH, height);
+        presented.window.resize(height);
         if let Some(viewport) = presented.viewport.as_ref() {
             viewport.set_destination(WIDTH as i32, height as i32);
         } else {
@@ -1297,64 +1294,6 @@ impl OutputHandler for State {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-}
-
-impl WindowHandler for State {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
-        let matches = self
-            .presented
-            .as_ref()
-            .is_some_and(|presented| &presented.window == window);
-        if matches {
-            self.dismiss();
-        }
-    }
-
-    fn configure(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        window: &Window,
-        _configure: WindowConfigure,
-        _serial: u32,
-    ) {
-        #[cfg(feature = "probe")]
-        if env::var_os("LILT_TIMING").is_some() {
-            eprintln!(
-                "timing configure serial={_serial} size={:?} bounds={:?} state={:?} deco={:?}",
-                _configure.new_size,
-                _configure.suggested_bounds,
-                _configure.state,
-                _configure.decoration_mode
-            );
-        }
-        let matches = self
-            .presented
-            .as_ref()
-            .is_some_and(|presented| &presented.window == window);
-        if !matches {
-            return;
-        }
-        let draw = if let Some(presented) = self.presented.as_mut() {
-            presented.configured = true;
-            !presented.mapped
-        } else {
-            false
-        };
-        #[cfg(feature = "probe")]
-        tick(if draw {
-            "configure_draw"
-        } else {
-            "configure_skip"
-        });
-        if draw {
-            if let Err(error) = self.draw_surface() {
-                self.fail(error);
-            }
-        } else {
-            let _ = self.conn.flush();
-        }
-    }
 }
 
 impl SeatHandler for State {
@@ -1723,8 +1662,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
     let loop_handle = event_loop.handle();
     let compositor = CompositorState::bind(&globals, &qh)
         .map_err(|error| format!("Wayland compositor unavailable: {error}"))?;
-    let xdg_shell =
-        XdgShell::bind(&globals, &qh).map_err(|error| format!("xdg-shell unavailable: {error}"))?;
+    let shell = Shell::bind(&globals, &qh)?;
     let shm =
         Shm::bind(&globals, &qh).map_err(|error| format!("shared memory unavailable: {error}"))?;
     let (fractional_manager, viewporter) = bind_optional(&globals, &qh);
@@ -1760,7 +1698,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         output_state,
         seat_state,
         compositor,
-        xdg_shell,
+        shell,
         activation: globals.bind(&qh, 1..=1, NoEvents).ok(),
         #[cfg(not(feature = "probe"))]
         pending_token: None,

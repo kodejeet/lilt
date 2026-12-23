@@ -8,7 +8,7 @@
 | Thin dispatcher, resident GTK4 UI (previous revision) | Warm activations skipped the dispatcher's UI startup | The UI process still kept GTK, GIO, font and renderer resources resident; warm p50 was about 20 ms, but the memory and RSS cost stayed high. |
 | Pure-Rust Wayland client with software rendering (`tiny-skia`/`ttf-parser`, current) | No GTK/GIO/GLib/Cairo/Pango/GSK mapped in either binary; direct control of shared-memory buffers and allocations; lazy glyph outlines avoid preloading outline geometry for every glyph; one source language across dispatcher, catalog, search, D-Bus service and UI | Must handle Wayland lifecycle, keyboard events, fractional scaling, text shaping-free glyph drawing, icon lookup and desktop-entry parsing directly. No screen-reader accessibility or IME text-input integration yet. |
 | Direct Wayland with Cairo or pixman | Existing 2D APIs | Adds a large shared-library dependency and does not remove the toolkit/RSS concerns as effectively. |
-| Layer-shell popup | A compositor supporting the protocol can anchor a launcher to the screen | GNOME on Wayland does not expose `wlr-layer-shell`; placement remains compositor-controlled. |
+| Layer Shell overlay | A centered panel can take keyboard focus without occupying a tile | Compositors can keep keyboard focus on the overlay after an outside click. Escape always dismisses it. |
 | Separate fuzzy matcher such as [Nucleo](https://github.com/helix-editor/nucleo) | Reusable matcher for large candidate sets | The small application index already has explicit word scores and bounded transposition handling; a second engine would add dependencies and a ranking policy. |
 
 [Fuzzel](https://manpages.ubuntu.com/manpages/noble/man1/fuzzel.1.html) informed the bounded result list and conservative fuzzy matching. [Rofi's desktop-entry mode](https://davatorium.github.io/rofi/current/rofi.1/) demonstrates the usefulness of searching installed applications as a separate action. Lilt has a single purpose.
@@ -34,13 +34,17 @@ Repeated activations while Lilt is opening or visible keep the current surface, 
 
 While the panel has focus, typing filters and `↑`/`↓` or `Ctrl+K`/`Ctrl+J` move through results. In the query, `Ctrl+A` selects all (typing replaces it, while `Backspace` and `Delete` clear it), `Ctrl+U` discards the line, and `Ctrl+W` kills the previous word using readline semantics. Dismissing resets the query and selection.
 
-Opening Lilt from the hidden state creates a fresh `xdg_toplevel` with a new `wl_surface`, `xdg_surface` and `xdg_toplevel`, fixed logical width and result-dependent height. It flushes the initial xdg-shell request before checking the catalog. The compositor can prepare its configure event while Lilt reads metadata. Drawing starts only after configuration. The next presentation creates another fresh toplevel, so Mutter treats it as a new window and gives it normal new-window focus even after a warm resident reactivation. Hiding destroys the toplevel, xdg surface, wl_surface, fractional-scale/viewport objects and the shared-memory pool. The resident keeps no mapped surface and no retained shm buffer while hidden.
+`src/ui/shell.rs` selects a role from the Wayland registry once per connection. In automatic mode, binding `zwlr_layer_shell_v1` takes priority, with `xdg_wm_base` as the fallback. The protocol choice is independent of the distribution and `XDG_CURRENT_DESKTOP`. A forced role fails explicitly if unavailable. The resident and one-shot UI share this code.
+
+**Layer Shell.** Each presentation creates an overlay in the `lilt` namespace. The compositor picks the output. No edge anchors request centering, the exclusive zone is zero, and exclusive keyboard interactivity lasts only until dismissal. The initial request specifies both dimensions. Filtering updates the logical height on the same surface only when it changes. SCTK acknowledges configure events. Both roles ignore stale events, wait for the first configure before drawing and release the surface and pixel buffers on dismissal.
+
+**xdg-shell.** Opening Lilt from the hidden state creates a fresh `xdg_toplevel` with a new `wl_surface`, `xdg_surface` and `xdg_toplevel`, fixed logical width and result-dependent height. It flushes the initial xdg-shell request before checking the catalog. The compositor can prepare its configure event while Lilt reads metadata. Drawing starts only after configuration. The next presentation creates another fresh toplevel, so Mutter treats it as a new window and gives it normal new-window focus even after a warm resident reactivation. Hiding destroys the toplevel, xdg surface, wl_surface, fractional-scale/viewport objects and the shared-memory pool. The resident keeps no mapped surface and no retained shm buffer while hidden.
 
 This replaces the earlier GTK window reuse approach. Reusing an unmapped configured Wayland surface from a hidden resident proved unreliable: Mutter's `xdg_activation` validation requires a valid seat/serial activation token, and without a token a remapped old window is treated as demanding attention rather than activating. The one-shot path has the same fresh-toplevel lifecycle. The trade-off is a compositor configure round trip on every presentation (visible in warm latency measurements), which is part of the reason warm p50 is higher than the previous GTK resident while hidden memory is roughly an order of magnitude lower.
 
 The normal command is the tiny `lilt` dispatcher; it never loads the Wayland UI itself. The resident starts hidden and creates no catalog scan or Wayland surface until the first presentation. On dismissal it destroys the surface and returns to the event loop; on Escape or focus loss it resets the query for the next presentation. Enter, an application shortcut or a matching left-button release launches the selection.
 
-When the compositor advertises `xdg_activation_v1`, the one-shot UI reads `XDG_ACTIVATION_TOKEN` and the resident receives the D-Bus `activation-token` platform field. Lilt consumes the token on the first buffer commit. An input event that launches an application requests a fresh token with the seat, serial, surface and target application ID. The existing launch guard covers this request and the helper. The UI continues dispatching events while waiting, and after 150 ms it falls back to launching without a token. Dismissal destroys pending requests. The helper receives the fresh token through GVariant platform data for D-Bus or through the environment for `gio launch`. Child processes never inherit the panel’s own token.
+When the compositor advertises `xdg_activation_v1`, the one-shot UI reads `XDG_ACTIVATION_TOKEN` and the resident receives the D-Bus `activation-token` platform field. Lilt consumes the incoming token on the first xdg-shell buffer commit. Layer Shell handles focus through its keyboard interactivity setting. An input event that launches an application requests a fresh token with the seat, serial, surface and target application ID. The existing launch guard covers this request and the helper. The UI continues dispatching events while waiting, and after 150 ms it falls back to launching without a token. Dismissal destroys pending requests. The helper receives the fresh token through GVariant platform data for D-Bus or through the environment for `gio launch`. Child processes never inherit the panel’s own token.
 
 ## Application discovery and lifecycle
 
@@ -129,7 +133,7 @@ The optional [Cranelift](https://github.com/rust-lang/rust/blob/main/compiler/ru
 
 ## Portable build verification
 
-The December 24, 2026 x86-64 build used AlmaLinux 9. Both executables ran there and required at most `GLIBC_2.34`, with no `DT_RELR`. The dispatcher was 60,424 bytes and the UI was 2,219,536 bytes. Together they used 76,520 bytes more disk space than the local Ubuntu build. These sizes describe these builds only.
+The Phase 1 x86-64 build from December 24, 2026 used AlmaLinux 9. Both executables ran there and required at most `GLIBC_2.34`, with no `DT_RELR`. The dispatcher was 60,424 bytes and the UI was 2,219,536 bytes. Together they used 76,520 bytes more disk space than the local Ubuntu build. These sizes describe these builds only.
 
 | Check | Result |
 | --- | --- |
@@ -137,7 +141,15 @@ The December 24, 2026 x86-64 build used AlmaLinux 9. Both executables ran there 
 | Portable GNOME Shell session | 23 presentations and 24 dismissal checks passed. With `LILT_MATRIX_REQUIRE_TOKEN=1`, the launched fixture confirmed receipt of a fresh token without recording its value. |
 | Input and scaling | Private Mutter checks passed for keyboard, pointer, clipboard and 100%, 125%, 150% and 200% scales. |
 
-Container checks exercise each distribution’s userspace. Native sessions on those distributions and other Wayland compositors need their own checks. See the [portable build commands](../README.md#portable-x86-64-build).
+Container checks exercise each distribution’s userspace. These checks are separate from the compositor tests below. See the [portable build commands](../README.md#portable-x86-64-build).
+
+## Layer Shell verification
+
+The native x86-64 release grew from 2,203,440 to 2,217,008 bytes for the pair. No Cargo dependencies or shared libraries were added. The 56,512-byte dispatcher stayed the same size. The portable pair grew by 16,000 bytes to 2,295,960 bytes. Both executables still pass the glibc 2.34 checks. The same portable pair passed the four distribution startup checks and the Sway, KWin and Niri resident tests.
+
+- `scripts/test-layer-shell.sh` uses headless Sway, a private D-Bus session, a virtual keyboard and a fixture application. Probe frames verify automatic and forced roles. The release resident must reopen after Escape, launch the filtered application and release its buffer when hidden.
+- Separate nested KWin 6.6.7 and Niri 26.04 checks exercised keyboard focus, filtering from seven visible rows to one (293 to 89 logical pixels), dismissal, reopening and launch. Both also displayed the forced xdg-shell probe.
+- GNOME Shell 50.1 continued using xdg-shell. The private matrix passed 23 presentations, 24 hidden checks and the activation-token assertion. Hyprland 0.53.3 validated the binding only. A running Hyprland session still needs verification.
 
 ## First-run checklist
 

@@ -1,6 +1,6 @@
 [package]
 name = "lilt"
-description = "An on-demand Wayland application launcher for GNOME"
+description = "An on-demand Wayland application launcher for Linux"
 version = "0.1.0"
 license = "MIT"
 edition = "2024"
