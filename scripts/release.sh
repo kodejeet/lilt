@@ -2,6 +2,16 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+dest=target/release
+unset LILT_PORTABLE
+if [ "$#" -eq 1 ] && [ "$1" = --portable ]; then
+    export LILT_PORTABLE=1
+    dest=target/portable
+elif [ "$#" -ne 0 ]; then
+    echo "Usage: ./scripts/release.sh [--portable]" >&2
+    exit 2
+fi
+
 # Production release builds use nightly Rust's build-std so panic
 # immediate-abort removes unwinding metadata, backtrace symbolization and
 # location/debug formatting from both binaries. The stable toolchain remains
@@ -34,8 +44,11 @@ cargo +nightly build --locked --release --target "$target" \
     -Zbuild-std-features=optimize_for_size \
     --bins
 
-# Keep the existing target/release layout used by install and benchmark scripts.
+# Keep the local install intact if the portable ABI check fails.
 out="target/$target/release"
-mkdir -p target/release
-rm -f target/release/lilt target/release/lilt-ui
-cp "$out/lilt" "$out/lilt-ui" target/release/
+if [ -n "${LILT_PORTABLE:-}" ]; then
+    ./scripts/check-portable.sh "$out"
+fi
+mkdir -p "$dest"
+rm -f "$dest/lilt" "$dest/lilt-ui"
+cp "$out/lilt" "$out/lilt-ui" "$dest/"

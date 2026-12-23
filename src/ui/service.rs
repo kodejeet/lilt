@@ -3,16 +3,16 @@
 //! Wayland loop through a channel. No GIO or GLib main loop is involved.
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
-    env, fs,
+    fs,
     io::{self, Read, Write},
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::PathBuf,
     thread,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Present,
+    Present(Option<String>),
     Quit,
 }
 
@@ -49,45 +49,6 @@ const INTROSPECTION_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-
   </interface>
 </node>
 "#;
-
-fn bus_path() -> Option<PathBuf> {
-    if let Ok(address) = env::var("DBUS_SESSION_BUS_ADDRESS") {
-        for entry in address.split(';') {
-            let Some(rest) = entry.strip_prefix("unix:") else {
-                continue;
-            };
-            for pair in rest.split(',') {
-                if let Some(path) = pair.strip_prefix("path=") {
-                    return Some(PathBuf::from(percent_decode(path)?));
-                }
-            }
-        }
-    }
-    let uid = fs::metadata("/proc/self").ok()?.uid();
-    let fallback = PathBuf::from(format!("/run/user/{uid}/bus"));
-    fallback.is_file().then_some(fallback)
-}
-
-fn percent_decode(value: &str) -> Option<String> {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let hex = |value: u8| -> Option<u8> {
-                Some(match value {
-                    b'0'..=b'9' => value - b'0',
-                    b'a'..=b'f' => value - b'a' + 10,
-                    b'A'..=b'F' => value - b'A' + 10,
-                    _ => return None,
-                })
-            };
-            decoded.push(hex(bytes.next()?)? << 4 | hex(bytes.next()?)?);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
 
 fn read_auth_line(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut line = Vec::with_capacity(48);
@@ -312,6 +273,7 @@ fn read_u32(bytes: &[u8], at: usize) -> io::Result<u32> {
 
 #[derive(Debug, Default)]
 struct Header {
+    signature: Option<String>,
     member: Option<String>,
     interface: Option<String>,
     reply_serial: Option<u32>,
@@ -369,6 +331,12 @@ fn parse_fields(fields: &[u8]) -> io::Result<Header> {
                     .get(at)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short signature"))?
                     as usize;
+                if code == 8 {
+                    header.signature = fields
+                        .get(at + 1..at + 1 + len)
+                        .and_then(|raw| std::str::from_utf8(raw).ok())
+                        .map(str::to_owned);
+                }
                 at += 1 + len + 1;
             }
             _ => {
@@ -390,7 +358,7 @@ struct Message {
     body: Vec<u8>,
 }
 
-fn read_message(stream: &mut UnixStream) -> io::Result<Message> {
+fn read_message(stream: &mut impl Read) -> io::Result<Message> {
     let mut fixed = [0u8; 12];
     stream.read_exact(&mut fixed)?;
     if fixed[0] != b'l' || fixed[3] != 1 {
@@ -447,6 +415,67 @@ fn write(stream: &mut UnixStream, message: &[u8]) -> io::Result<()> {
     stream.flush()
 }
 
+// Parse only the platform-data we use. D-Bus offsets are relative to
+// the aligned body. Ignore malformed or unsupported fields without losing
+// the presentation request or retaining the previous activation token.
+fn activation_token(message: &Message) -> Option<String> {
+    fn string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+        let offset = (*pos + 3) & !3;
+        let length = read_u32(bytes, offset).ok()? as usize;
+        let start = offset + 4;
+        let end = start.checked_add(length)?;
+        if *bytes.get(end)? != 0 {
+            return None;
+        }
+        *pos = end + 1;
+        std::str::from_utf8(&bytes[start..end]).ok()
+    }
+
+    let body = &message.body;
+    let mut pos = 0;
+    match (
+        message.header.member.as_deref()?,
+        message.header.signature.as_deref()?,
+    ) {
+        ("Activate", "a{sv}") => {}
+        ("Open", "asa{sv}") => {
+            pos = 4usize.checked_add(read_u32(body, 0).ok()? as usize)?;
+        }
+        ("ActivateAction", "sava{sv}") => {
+            string(body, &mut pos)?;
+            pos = (pos + 3) & !3;
+            pos = (pos + 4).checked_add(read_u32(body, pos).ok()? as usize)?;
+        }
+        _ => return None,
+    }
+    pos = (pos + 3) & !3;
+    let bytes = read_u32(body, pos).ok()? as usize;
+    pos = (pos + 4 + 7) & !7;
+    if pos.checked_add(bytes)? != body.len() {
+        return None;
+    }
+    while pos < body.len() {
+        pos = (pos + 7) & !7;
+        let key = string(body, &mut pos)?;
+        let sig = body.get(pos..pos + 3)?;
+        pos += 3;
+        match sig {
+            [1, b's' | b'o', 0] => {
+                let value = string(body, &mut pos)?;
+                if key == "activation-token"
+                    && sig[1] == b's'
+                    && lilt::session::valid_activation_token(value)
+                {
+                    return Some(value.to_owned());
+                }
+            }
+            [1, b'b' | b'u' | b'i', 0] => pos = ((pos + 3) & !3) + 4,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn respond_to(stream: &mut UnixStream, serial: &mut u32, message: &Message) -> io::Result<bool> {
     let member = message.header.member.as_deref().unwrap_or_default();
     let interface = message.header.interface.as_deref().unwrap_or_default();
@@ -487,7 +516,7 @@ fn respond_to(stream: &mut UnixStream, serial: &mut u32, message: &Message) -> i
 }
 
 pub fn start(name: &str, sender: Sender<Command>) -> Result<(), String> {
-    let path = bus_path().ok_or_else(|| "no session bus address".to_owned())?;
+    let path = lilt::session::bus_path().ok_or_else(|| "no session bus address".to_owned())?;
     start_at(path, name, sender)
 }
 
@@ -537,7 +566,10 @@ fn start_at(path: PathBuf, name: &str, sender: Sender<Command>) -> Result<(), St
                 }
                 match respond_to(&mut stream, &mut serial, &message) {
                     Ok(true) => {
-                        if sender.send(Command::Present).is_err() {
+                        if sender
+                            .send(Command::Present(activation_token(&message)))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -788,16 +820,56 @@ mod tests {
 
     #[test]
     fn oversized_dbus_message_is_rejected() {
-        let (mut writer, mut reader) = UnixStream::pair().unwrap();
         let mut header = Vec::new();
         header.extend_from_slice(b"l\x01\x00\x01");
         push_u32(&mut header, 0);
         push_u32(&mut header, 1);
         push_u32(&mut header, (1 << 20) + 1);
-        writer.write_all(&header).unwrap();
-        let error = read_message(&mut reader).unwrap_err();
+        let error = read_message(&mut header.as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn reads_aligned_platform_data_and_rejects_incomplete_tokens() {
+        for (method, signature) in [
+            ("Activate", "a{sv}"),
+            ("Open", "asa{sv}"),
+            ("ActivateAction", "sava{sv}"),
+        ] {
+            let mut body = Vec::new();
+            if method == "ActivateAction" {
+                push_string(&mut body, "show");
+                align_to(&mut body, 4);
+            }
+            if method != "Activate" {
+                push_u32(&mut body, 0);
+            }
+            let len_at = body.len();
+            push_u32(&mut body, 0);
+            align_to(&mut body, 8);
+            let first = body.len();
+            for (key, value) in [
+                ("desktop-startup-id", "other"),
+                ("activation-token", "fresh-Σ"),
+            ] {
+                align_to(&mut body, 8);
+                push_string(&mut body, key);
+                push_signature(&mut body, "s");
+                push_string(&mut body, value);
+            }
+            let len = (body.len() - first) as u32;
+            body[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+            let call = method_call(42, "/test", APP_INTERFACE, method, Some(signature), &body);
+            let mut msg = read_message(&mut call.as_slice()).unwrap();
+            assert_eq!(activation_token(&msg).as_deref(), Some("fresh-Σ"));
+            msg.body[first..first + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(activation_token(&msg), None);
+            for len in 0..body.len() {
+                msg.body = body[..len].to_vec();
+                assert_eq!(activation_token(&msg), None);
+            }
+        }
     }
 
     #[test]
@@ -866,9 +938,9 @@ mod tests {
             let (sender, mut channel) = dummy_sender();
             start_at(bus.path.clone(), "local.lilt.Test", sender).unwrap();
             // Three application methods each wake the Wayland loop.
-            assert_eq!(recv_command(&mut channel), Command::Present);
-            assert_eq!(recv_command(&mut channel), Command::Present);
-            assert_eq!(recv_command(&mut channel), Command::Present);
+            assert_eq!(recv_command(&mut channel), Command::Present(None));
+            assert_eq!(recv_command(&mut channel), Command::Present(None));
+            assert_eq!(recv_command(&mut channel), Command::Present(None));
             assert_eq!(recv_command(&mut channel), Command::Quit);
             eprintln!("service lifecycle pass {pass} complete");
         }

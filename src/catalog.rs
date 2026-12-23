@@ -418,13 +418,18 @@ enum HelperError {
     },
 }
 
-fn run_helper(program: &str, args: &[&OsStr]) -> Result<(), HelperError> {
+fn run_helper(program: &str, args: &[&OsStr], token: Option<&str>) -> Result<(), HelperError> {
     let mut diagnostics = helper_diagnostics_file();
     let stderr = diagnostics
         .as_ref()
         .and_then(|file| file.try_clone().ok())
         .map_or_else(Stdio::null, Stdio::from);
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command.env_remove("XDG_ACTIVATION_TOKEN");
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    let mut child = command
         .args(args)
         // The resident unit caps its own malloc arenas to reduce virtual
         // reservations. Do not impose that tuning on launched applications.
@@ -491,7 +496,16 @@ fn dbus_activation_target(id: &str) -> Option<(String, String)> {
 /// replies by calling `Activate` with `gdbus`, which waits for the method
 /// return. Entries without a D-Bus identity, and systems without a session bus
 /// or `gdbus`, keep using `gio launch`.
-fn activate_via_dbus(bus_name: &str, object_path: &str) -> Result<(), HelperError> {
+fn activate_via_dbus(
+    bus_name: &str,
+    object_path: &str,
+    token: Option<&str>,
+) -> Result<(), HelperError> {
+    // gdbus takes a GVariant literal in one argv item, never shell text.
+    let platform = token.map(|token| {
+        let escaped = token.replace('\\', "\\\\").replace('\'', "\\'");
+        format!("{{'activation-token': <'{escaped}'>}}")
+    });
     let args = [
         OsStr::new("call"),
         OsStr::new("--session"),
@@ -501,9 +515,9 @@ fn activate_via_dbus(bus_name: &str, object_path: &str) -> Result<(), HelperErro
         OsStr::new(object_path),
         OsStr::new("--method"),
         OsStr::new("org.freedesktop.Application.Activate"),
-        OsStr::new("{}"),
+        OsStr::new(platform.as_deref().unwrap_or("{}")),
     ];
-    run_helper("gdbus", &args)
+    run_helper("gdbus", &args, None)
 }
 
 /// Resolve the selected desktop ID again at dispatch. D-Bus-activatable
@@ -511,6 +525,12 @@ fn activate_via_dbus(bus_name: &str, object_path: &str) -> Result<(), HelperErro
 /// exit before the call is delivered; everything else is handed to
 /// `gio launch`. Exec fields and query text never reach a shell here.
 pub fn launch(app: &App) -> Result<(), String> {
+    launch_with_token(app, None)
+}
+
+/// Pass a fresh compositor-issued activation token only to the selected app.
+pub fn launch_with_token(app: &App, token: Option<&str>) -> Result<(), String> {
+    let token = token.filter(|value| crate::session::valid_activation_token(value));
     let catalog = Catalog::new();
     let path = catalog
         .dirs
@@ -526,7 +546,7 @@ pub fn launch(app: &App) -> Result<(), String> {
     if current.dbus_activatable
         && let Some((bus_name, object_path)) = dbus_activation_target(&app.id)
     {
-        match activate_via_dbus(&bus_name, &object_path) {
+        match activate_via_dbus(&bus_name, &object_path, token) {
             Ok(()) => return Ok(()),
             // GIO also falls back to spawning Exec when no session bus exists.
             Err(HelperError::Failed { detail, .. }) if detail.starts_with("Error connecting:") => {}
@@ -537,7 +557,7 @@ pub fn launch(app: &App) -> Result<(), String> {
         }
     }
     let args = [OsStr::new("launch"), path.as_os_str()];
-    run_helper("gio", &args).map_err(|error| helper_failure("gio launch", error))
+    run_helper("gio", &args, token).map_err(|error| helper_failure("gio launch", error))
 }
 
 #[cfg(test)]

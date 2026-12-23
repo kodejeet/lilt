@@ -26,7 +26,7 @@ jobs:
             xkb-data \
             desktop-file-utils \
             libglib2.0-bin \
-            fonts-dejavu-core \
+            fontconfig fonts-dejavu-core \
             fonts-cantarell \
             librsvg2-bin \
             dbus
@@ -53,7 +53,26 @@ jobs:
       - name: Validate desktop entry
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
 
+  portable:
+    name: Portable x86-64 release (glibc 2.34)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and load both binaries on the baseline system
+        run: docker build -f packaging/portable.Dockerfile --output type=local,dest=target/portable .
+      - name: Recheck the exported ABI and exercise the rejection cases
+        run: |
+          ./scripts/check-portable.sh
+          ./scripts/test-portable.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-linux-x86_64
+          path: target/portable/
+          if-no-files-found: error
+
   compatibility:
+    needs: portable
     name: Linux compatibility (${{ matrix.distro }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -64,19 +83,15 @@ jobs:
           - distro: Debian 13
             id: debian
             image: debian:trixie
-            font: ""
           - distro: Fedora 45
             id: fedora
             image: fedora:45
-            font: /usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf
           - distro: Arch Linux
             id: arch
             image: archlinux:latest
-            font: /usr/share/fonts/TTF/DejaVuSans.ttf
           - distro: openSUSE Tumbleweed
             id: opensuse
             image: opensuse/tumbleweed:latest
-            font: /usr/share/fonts/truetype/DejaVuSans.ttf
     container:
       image: ${{ matrix.image }}
       options: --user 0
@@ -104,7 +119,7 @@ jobs:
                 xkb-data \
                 desktop-file-utils \
                 libglib2.0-bin \
-                fonts-dejavu-core \
+                fontconfig fonts-dejavu-core \
                 librsvg2-bin \
                 dbus \
                 git \
@@ -121,7 +136,7 @@ jobs:
                 xkeyboard-config \
                 desktop-file-utils \
                 glib2 \
-                dejavu-sans-fonts \
+                fontconfig dejavu-sans-fonts \
                 librsvg2-tools \
                 dbus \
                 git \
@@ -141,7 +156,7 @@ jobs:
                 xkeyboard-config \
                 desktop-file-utils \
                 glib2 \
-                ttf-dejavu \
+                fontconfig ttf-dejavu \
                 librsvg \
                 dbus \
                 git \
@@ -158,7 +173,7 @@ jobs:
                 xkeyboard-config \
                 desktop-file-utils \
                 glib2-tools \
-                dejavu-fonts \
+                fontconfig dejavu-fonts \
                 rsvg-convert \
                 dbus-1 \
                 git \
@@ -186,18 +201,22 @@ jobs:
           useradd -m -U tester
           mkdir -p target
           chown -R tester:tester target "$CARGO_HOME" "$RUSTUP_HOME"
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-linux-x86_64
+          path: target/portable
+      - name: Load the same portable binaries on each distribution
+        run: |
+          chmod +x target/portable/lilt target/portable/lilt-ui
+          runuser -u tester -- target/portable/lilt --help
+          runuser -u tester -- target/portable/lilt-ui --help
       - name: Test locked suite as unprivileged user
         run: |
-          env_args=()
-          if [ -n "${{ matrix.font }}" ]; then
-            env_args+=(LILT_FONT="${{ matrix.font }}")
-          fi
           runuser -u tester -- env \
             HOME=/home/tester \
             PATH="$PATH" \
             CARGO_HOME="$CARGO_HOME" \
             RUSTUP_HOME="$RUSTUP_HOME" \
-            "${env_args[@]}" \
             cargo +stable test --locked
       - name: Build optimized release binaries as unprivileged user
         run: |

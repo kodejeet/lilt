@@ -9,15 +9,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs,
-    io::{self, Cursor, Read},
+    io::Cursor,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        Arc, Mutex, OnceLock,
-        mpsc::{self, TryRecvError},
-    },
+    process::Command,
+    sync::{Arc, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tiny_skia::Pixmap;
 
@@ -161,7 +158,7 @@ enum Resolved {
 pub struct Cache {
     entries: HashMap<(String, u32), Entry>,
     bytes: usize,
-    dirs: Vec<PathBuf>,
+    dirs: Vec<Vec<PathBuf>>,
     roots: Vec<PathBuf>,
     prepared: bool,
     sender: Sender<IconEvent>,
@@ -185,7 +182,7 @@ impl Cache {
         }
         self.prepared = true;
         self.roots = icon_roots();
-        let themes = theme_chain(&self.roots);
+        let themes = theme_chain(&self.roots, active_theme().as_deref());
         self.dirs = icon_dirs(&self.roots, &themes);
     }
 
@@ -277,24 +274,89 @@ const CONTEXTS: &[&str] = &[
     "status",
     "mimetypes",
 ];
-const SEED_THEMES: &[&str] = &[
-    "Yaru-purple-dark",
-    "Yaru-dark",
-    "Yaru",
-    "Adwaita",
-    "hicolor",
-    "gnome",
-    "Humanity",
-    "HighContrast",
-];
+fn valid_theme(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
+}
 
-/// Expand each seed theme together with the `Inherits=` parents declared in
-/// its index.theme, preferring the configured dark flavor first.
-fn theme_chain(roots: &[PathBuf]) -> Vec<String> {
+fn setting<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
+    let mut found = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            found = line == group;
+        } else if found
+            && let Some((k, value)) = line.split_once('=')
+            && k.trim() == key
+        {
+            return Some(value.trim().trim_matches(['\'', '"']));
+        }
+    }
+    None
+}
+
+fn configured_theme(
+    config: &Path,
+    desktop: &str,
+    gnome: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let read = |file: &str, group, key| {
+        let text = limited::read_to_string_limited(&config.join(file), MAX_THEME_BYTES).ok()?;
+        setting(&text, group, key)
+            .filter(|v| valid_theme(v))
+            .map(str::to_owned)
+    };
+    let has = |name: &str| desktop.split(':').any(|s| s.eq_ignore_ascii_case(name));
+    if has("KDE") {
+        return Some(read("kdeglobals", "[Icons]", "Theme").unwrap_or_else(|| "breeze".into()));
+    }
+    if has("GNOME")
+        && let Some(theme) = gnome()
+    {
+        let theme = theme.trim().trim_matches(['\'', '"']);
+        if valid_theme(theme) {
+            return Some(theme.to_owned());
+        }
+    }
+    ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"]
+        .into_iter()
+        .find_map(|file| read(file, "[Settings]", "gtk-icon-theme-name"))
+}
+
+fn active_theme() -> Option<String> {
+    std::env::var("LILT_ICON_THEME")
+        .ok()
+        .filter(|name| valid_theme(name))
+        .or_else(|| {
+            configured_theme(
+                &crate::config::config_dir(),
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+                || {
+                    super::helper::query(
+                        "gsettings",
+                        &["get", "org.gnome.desktop.interface", "icon-theme"],
+                        1024,
+                    )
+                },
+            )
+        })
+}
+
+fn theme_chain(roots: &[PathBuf], active: Option<&str>) -> Vec<String> {
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
-    for seed in SEED_THEMES {
-        visit_theme(seed, roots, &mut chain, &mut seen, 0);
+    if let Some(theme) = active {
+        visit_theme(theme, roots, &mut chain, &mut seen, 0);
+    } else {
+        for seed in ["Yaru", "Adwaita", "breeze"] {
+            visit_theme(seed, roots, &mut chain, &mut seen, 0);
+        }
+    }
+    if !seen.contains("hicolor") {
+        chain.push("hicolor".to_owned());
     }
     chain
 }
@@ -306,7 +368,11 @@ fn visit_theme(
     seen: &mut HashSet<String>,
     depth: usize,
 ) {
-    if depth > 8 || !seen.insert(name.to_ascii_lowercase()) {
+    if depth > 8
+        || chain.len() >= 32
+        || !valid_theme(name)
+        || !seen.insert(name.to_ascii_lowercase())
+    {
         return;
     }
     chain.push(name.to_owned());
@@ -334,34 +400,62 @@ fn visit_theme(
     }
 }
 
-/// List only existing theme directories once, in preference order. Missing
-/// roots and sizes are skipped before probing individual icon names.
-fn icon_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+// Keep each theme together so a parent PNG cannot shadow a child SVG.
+// Breeze uses apps/48, while hicolor uses 48x48/apps. The index can also
+// declare custom subdirectories. Only accept paths within the theme.
+fn icon_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<Vec<PathBuf>> {
+    let mut groups = Vec::new();
     for theme in themes {
+        let mut dirs = Vec::new();
         for root in roots {
-            let theme_dir = root.join(theme);
-            if !theme_dir.is_dir() {
+            let base = root.join(theme);
+            if !base.is_dir() {
                 continue;
             }
-            for dimensions in SIZES {
-                let size_dir = theme_dir.join(dimensions);
-                if !size_dir.is_dir() {
-                    continue;
+            for size in SIZES {
+                let size_dir = base.join(size);
+                if size_dir.is_dir() {
+                    dirs.extend(
+                        CONTEXTS
+                            .iter()
+                            .map(|context| size_dir.join(context))
+                            .filter(|dir| dir.is_dir()),
+                    );
                 }
-                for context in CONTEXTS {
-                    let dir = size_dir.join(context);
-                    if dir.is_dir() {
-                        dirs.push(dir);
+            }
+            if let Ok(text) =
+                limited::read_to_string_limited(&base.join("index.theme"), MAX_THEME_BYTES)
+            {
+                for key in ["Directories", "ScaledDirectories"] {
+                    for entry in setting(&text, "[Icon Theme]", key)
+                        .unwrap_or_default()
+                        .split(',')
+                        .take(512)
+                    {
+                        let relative = Path::new(entry.trim());
+                        if relative.as_os_str().is_empty()
+                            || !relative
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        {
+                            continue;
+                        }
+                        let dir = base.join(relative);
+                        if !dirs.contains(&dir) && dir.is_dir() {
+                            dirs.push(dir);
+                        }
                     }
                 }
             }
         }
+        if !dirs.is_empty() {
+            groups.push(dirs);
+        }
     }
-    dirs
+    groups
 }
 
-fn resolve(description: &str, size: u32, dirs: &[PathBuf], roots: &[PathBuf]) -> Resolved {
+fn resolve(description: &str, size: u32, dirs: &[Vec<PathBuf>], roots: &[PathBuf]) -> Resolved {
     if description.starts_with('/') {
         let path = Path::new(description);
         return if path.is_file() {
@@ -370,18 +464,19 @@ fn resolve(description: &str, size: u32, dirs: &[PathBuf], roots: &[PathBuf]) ->
             Resolved::None
         };
     }
-    let name = description;
-    // Prefer any pre-rendered PNG over an SVG: resolving the SVG later would
-    // launch rsvg-convert when an inherited theme already has a bitmap.
-    for extension in ["png", "svg", "svgz"] {
-        let file = format!("{name}.{extension}");
-        // Also search flat pixmap directories after themed candidates.
-        for base in dirs.iter().chain(roots) {
-            let path = base.join(&file);
-            if path.is_file() {
-                match inspect(&path, size) {
-                    Resolved::None => continue,
-                    found => return found,
+    if description.contains('/') {
+        return Resolved::None;
+    }
+    let files = ["png", "svg", "svgz"].map(|ext| format!("{description}.{ext}"));
+    for group in dirs.iter().map(Vec::as_slice).chain(std::iter::once(roots)) {
+        for file in &files {
+            for base in group {
+                let path = base.join(file);
+                if path.is_file() {
+                    match inspect(&path, size) {
+                        Resolved::None => continue,
+                        found => return found,
+                    }
                 }
             }
         }
@@ -757,62 +852,6 @@ fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
     )
 }
 
-fn wait_deadline(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-fn collect_svg_output(
-    child: &mut Child,
-    receiver: &mpsc::Receiver<Option<Vec<u8>>>,
-    deadline: Instant,
-    max_output: usize,
-) -> Option<Vec<u8>> {
-    let mut received = None;
-    loop {
-        if received.is_none() {
-            match receiver.try_recv() {
-                Ok(result) => received = Some(result),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => return None,
-            }
-        }
-        if let Some(result) = received {
-            let data = result?;
-            let status = wait_deadline(child, deadline)?;
-            return (status.success() && data.len() <= max_output).then_some(data);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return None;
-                }
-                return match receiver.recv_timeout(remaining) {
-                    Ok(Some(data)) if status.success() && data.len() <= max_output => Some(data),
-                    _ => None,
-                };
-            }
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-
 fn svg_png_from(
     program: &OsStr,
     path: &Path,
@@ -826,57 +865,13 @@ fn svg_png_from(
     }
     // With no `-o`, rsvg-convert writes the PNG to stdout. `-o -` would be
     // taken literally as a file named "-" in the service working directory.
-    let mut child = Command::new(program)
-        .args(["-w", &size.to_string(), "-h", &size.to_string()])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let (sender, receiver) = mpsc::channel();
-    let reader = thread::Builder::new()
-        .name("lilt-svg-read".into())
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            let mut file = stdout;
-            let mut data = Vec::new();
-            let mut buffer = [0u8; 8192];
-            loop {
-                match file.read(&mut buffer) {
-                    Ok(0) => {
-                        let _ = sender.send((data.len() <= max_output).then_some(data));
-                        break;
-                    }
-                    Ok(count) => {
-                        if data.len().saturating_add(count) > max_output {
-                            let _ = sender.send(None);
-                            break;
-                        }
-                        data.extend_from_slice(&buffer[..count]);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        let _ = sender.send(None);
-                        break;
-                    }
-                }
-            }
-        });
-    if reader.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    let deadline = Instant::now().checked_add(timeout)?;
-    let result = collect_svg_output(&mut child, &receiver, deadline, max_output);
-    if result.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    drop(reader);
-    result
+    super::helper::capture(
+        Command::new(program)
+            .args(["-w", &size.to_string(), "-h", &size.to_string()])
+            .arg(path),
+        max_output,
+        timeout,
+    )
 }
 
 fn resize(source: Pixmap, size: u32) -> Icon {
@@ -974,6 +969,7 @@ fn resize_line(source: &[u8], src_len: u32, dst_len: u32, output: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::mpsc, time::Instant};
 
     #[test]
     fn svg_icons_rasterize_to_stdout() {
@@ -1458,6 +1454,59 @@ mod tests {
         header[20..24].copy_from_slice(&height.to_be_bytes());
         assert!(decode_png_limited(&header).is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn desktop_settings_and_custom_theme_layouts() {
+        let root = temp_dir("desktop-themes");
+        fs::create_dir_all(root.join("gtk-3.0")).unwrap();
+        fs::write(
+            root.join("kdeglobals"),
+            "[Other]\nTheme=Wrong\n[Icons]\nTheme=BreezeCustom\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("gtk-3.0/settings.ini"),
+            "[Settings]\ngtk-icon-theme-name=Papirus\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_theme(&root, "KDE", || panic!()).as_deref(),
+            Some("BreezeCustom")
+        );
+        assert_eq!(
+            configured_theme(&root, "ubuntu:GNOME", || Some("'Yaru'\n".into())).as_deref(),
+            Some("Yaru")
+        );
+        assert_eq!(
+            configured_theme(&root, "sway", || panic!()).as_deref(),
+            Some("Papirus")
+        );
+        let theme = root.join("BreezeCustom");
+        fs::create_dir_all(theme.join("apps/48")).unwrap();
+        fs::write(
+            theme.join("index.theme"),
+            "[Icon Theme]\nDirectories=apps/48,../outside\nInherits=../../bad,Parent\n",
+        )
+        .unwrap();
+        let svg = theme.join("apps/48/test.svg");
+        fs::write(&svg, "<svg/>").unwrap();
+        let fallback = root.join("Parent/48x48/apps");
+        fs::create_dir_all(&fallback).unwrap();
+        Pixmap::new(4, 4)
+            .unwrap()
+            .save_png(fallback.join("test.png"))
+            .unwrap();
+        let roots = std::slice::from_ref(&root);
+        let chain = theme_chain(roots, Some("BreezeCustom"));
+        assert_eq!(chain, ["BreezeCustom", "Parent", "hicolor"]);
+        let dirs = icon_dirs(roots, &chain);
+        assert!(matches!(resolve("test", 32, &dirs, roots), Resolved::Svg(path) if path == svg));
+        assert!(matches!(
+            resolve("../test", 32, &dirs, roots),
+            Resolved::None
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

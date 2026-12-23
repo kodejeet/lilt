@@ -3,7 +3,7 @@ use std::{env, fs, io, path::PathBuf};
 
 const DEFAULT: usize = 7;
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

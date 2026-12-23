@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const APP_ID: &str = "local.lilt.Launcher";
+use lilt::catalog::APP_ID;
 const ABSENT_ERRORS: [&str; 2] = [
     "org.freedesktop.DBus.Error.ServiceUnknown",
     "org.freedesktop.DBus.Error.NameHasNoOwner",
@@ -65,40 +65,6 @@ fn application_id() -> String {
     {
         APP_ID.to_owned()
     }
-}
-
-fn bus_path() -> Option<PathBuf> {
-    let address = env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
-    for entry in address.split(';') {
-        let Some(rest) = entry.strip_prefix("unix:") else {
-            continue;
-        };
-        for pair in rest.split(',') {
-            if let Some(path) = pair.strip_prefix("path=") {
-                let mut decoded = Vec::with_capacity(path.len());
-                let mut bytes = path.bytes();
-                while let Some(byte) = bytes.next() {
-                    if byte == b'%' {
-                        let hi = bytes.next()?;
-                        let lo = bytes.next()?;
-                        let hex = |value: u8| -> Option<u8> {
-                            Some(match value {
-                                b'0'..=b'9' => value - b'0',
-                                b'a'..=b'f' => value - b'a' + 10,
-                                b'A'..=b'F' => value - b'A' + 10,
-                                _ => return None,
-                            })
-                        };
-                        decoded.push(hex(hi)? << 4 | hex(lo)?);
-                    } else {
-                        decoded.push(byte);
-                    }
-                }
-                return Some(PathBuf::from(String::from_utf8(decoded).ok()?));
-            }
-        }
-    }
-    None
 }
 
 fn read_auth_line(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
@@ -226,7 +192,7 @@ fn hello_message() -> Vec<u8> {
 fn activation_message(id: &str, token: Option<&str>) -> Vec<u8> {
     // The a{sv} length excludes padding before the first eight-byte-aligned entry.
     let mut body = vec![0; 8];
-    if let Some(value) = token.filter(|s| !s.is_empty()) {
+    if let Some(value) = token.filter(|s| lilt::session::valid_activation_token(s)) {
         push_string(&mut body, "activation-token");
         push_signature(&mut body, "s");
         push_string(&mut body, value);
@@ -323,7 +289,7 @@ fn parse_reply(fields: &[u8]) -> io::Result<Reply> {
     })
 }
 
-fn read_message(stream: &mut UnixStream) -> io::Result<Reply> {
+fn read_message(stream: &mut impl Read) -> io::Result<Reply> {
     let mut fixed = [0u8; 12];
     stream.read_exact(&mut fixed)?;
     if fixed[0] != b'l' || fixed[3] != 1 {
@@ -372,7 +338,7 @@ fn wait_for_reply(stream: &mut UnixStream, serial: u32) -> io::Result<Reply> {
 }
 
 fn call_resident(id: &str) -> io::Result<Result<(), String>> {
-    let path = bus_path().ok_or_else(|| {
+    let path = lilt::session::bus_path().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "no unix session bus path in DBUS_SESSION_BUS_ADDRESS",
@@ -454,7 +420,7 @@ mod tests {
             let body = &raw[offset..];
             assert_eq!(read_u32(&raw, 4).unwrap() as usize, body.len());
             assert_eq!(read_u32(body, 0).unwrap() as usize, body.len() - 8);
-            if let Some(value) = token.filter(|s| !s.is_empty()) {
+            if let Some(value) = token.filter(|s| lilt::session::valid_activation_token(s)) {
                 assert_eq!(&body[12..29], b"activation-token\0");
                 assert_eq!(&body[29..32], b"\x01s\0");
                 assert_eq!(read_u32(body, 32).unwrap() as usize, value.len());
@@ -467,14 +433,11 @@ mod tests {
 
     #[test]
     fn invalid_headers_fail_without_reading_a_payload() {
-        let (mut tx, mut rx) = UnixStream::pair().unwrap();
         let mut header = [0_u8; 16];
         header[..4].copy_from_slice(&[b'l', 2, 0, 1]);
         header[12..].copy_from_slice(&u32::MAX.to_le_bytes());
-        tx.write_all(&header).unwrap();
-        drop(tx);
         assert_eq!(
-            read_message(&mut rx).err().unwrap().kind(),
+            read_message(&mut header.as_slice()).err().unwrap().kind(),
             io::ErrorKind::InvalidData
         );
         for n in 1..=128 {

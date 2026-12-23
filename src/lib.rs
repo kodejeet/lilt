@@ -5,6 +5,7 @@ pub mod history;
 #[doc(hidden)]
 pub mod limited;
 pub mod search;
+pub mod session;
 
 /// Read rollup counters only in probe builds, after taking the latency stamp.
 #[cfg(feature = "probe")]

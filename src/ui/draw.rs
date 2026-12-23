@@ -372,6 +372,24 @@ pub struct Renderer {
     glyph_bytes: usize,
 }
 
+// Most installations can still use the original direct paths. When those
+// fail, ask Fontconfig once, and reuse the sorted list for fallback glyphs.
+fn fontconfig_paths(output: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for path in output.lines().map(Path::new) {
+        if path.is_absolute()
+            && !path.as_os_str().as_encoded_bytes().contains(&0)
+            && !paths.iter().any(|p: &PathBuf| p == path)
+        {
+            paths.push(path.to_owned());
+            if paths.len() == 64 {
+                break;
+            }
+        }
+    }
+    paths
+}
+
 impl Renderer {
     pub fn new() -> Result<Self, String> {
         let mut candidates = Vec::new();
@@ -384,17 +402,38 @@ impl Renderer {
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         ]);
-        let mut last_error = "no UI font found".to_owned();
+        Self::discover(&candidates, || {
+            super::helper::query(
+                "fc-match",
+                &["-s", "-f", "%{file}\n", "sans-serif"],
+                128 * 1024,
+            )
+            .map(|output| fontconfig_paths(&output))
+            .unwrap_or_default()
+        })
+    }
+
+    fn discover(
+        candidates: &[PathBuf],
+        lookup: impl FnOnce() -> Vec<PathBuf>,
+    ) -> Result<Self, String> {
         for path in candidates {
-            match Self::from_font_file(&path) {
-                Ok(mut renderer) => {
-                    renderer.load_system_fallbacks(&path);
-                    return Ok(renderer);
-                }
-                Err(error) => last_error = format!("{}: {error}", path.display()),
+            if let Ok(mut renderer) = Self::from_font_file(path) {
+                renderer.load_system_fallbacks(path, &[]);
+                return Ok(renderer);
             }
         }
-        Err(format!("could not load a UI font ({last_error})"))
+        let matches = lookup();
+        for path in &matches {
+            if let Ok(mut renderer) = Self::from_font_file(path) {
+                renderer.load_system_fallbacks(path, &matches);
+                return Ok(renderer);
+            }
+        }
+        Err(
+            "could not load a UI font. Install Fontconfig and a sans-serif font, or set LILT_FONT"
+                .into(),
+        )
     }
 
     fn from_font_file(path: &Path) -> Result<Self, String> {
@@ -402,8 +441,13 @@ impl Renderer {
         Self::from_font_data(data)
     }
 
-    fn load_system_fallbacks(&mut self, primary_path: &Path) {
-        for path in FALLBACK_FONT_PATHS.iter().map(Path::new) {
+    fn load_system_fallbacks(&mut self, primary_path: &Path, discovered: &[PathBuf]) {
+        let known = FALLBACK_FONT_PATHS.iter().map(Path::new);
+        for path in known.chain(discovered.iter().map(PathBuf::as_path).filter(|p| {
+            !FALLBACK_FONT_PATHS
+                .iter()
+                .any(|known| Path::new(known) == *p)
+        })) {
             if self.fallbacks.len() >= MAX_FALLBACK_FONTS {
                 break;
             }
@@ -1650,6 +1694,27 @@ mod tests {
             painted > 100,
             "neutral icon fallback was not drawn ({painted} pixels)"
         );
+    }
+
+    #[test]
+    fn font_discovery_is_lazy_and_skips_bad_matches() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let good = root.join("ui-test.ttf");
+        let blank = root.join("ui-blank.ttf");
+        let paths = fontconfig_paths(&format!(
+            "relative.ttf\n{}\n{}\n{}\n",
+            blank.display(),
+            good.display(),
+            good.display()
+        ));
+        assert_eq!(paths, [blank.clone(), good.clone()]);
+        let direct = Renderer::discover(std::slice::from_ref(&good), || {
+            panic!("unnecessary fc-match")
+        })
+        .unwrap();
+        let discovered = Renderer::discover(&[blank], || paths).unwrap();
+        assert_eq!(&*direct.font, &*discovered.font);
+        assert!(Renderer::discover(&[], Vec::new).is_err());
     }
 
     #[test]

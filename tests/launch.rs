@@ -177,6 +177,29 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
         let gio_log = root.join("gio.log");
         let gdbus_log = root.join("gdbus.log");
         match mode.to_str().unwrap() {
+            "token" => {
+                lilt::catalog::launch_with_token(&apps[0], Some(r"quoted'\token")).unwrap();
+                let log = fs::read_to_string(&gdbus_log).unwrap();
+                assert_eq!(
+                    log.lines().last(),
+                    Some(r"{'activation-token': <'quoted\'\\token'>}")
+                );
+                assert!(!gio_log.exists());
+            }
+            "token-exec" | "token-fallback" => {
+                lilt::catalog::launch_with_token(&apps[0], Some("fresh")).unwrap();
+                assert_eq!(fs::read_to_string(root.join("token.log")).unwrap(), "fresh");
+                for invalid in [
+                    None,
+                    Some(""),
+                    Some("\0"),
+                    Some("a\nb"),
+                    Some(&"a".repeat(4097)),
+                ] {
+                    lilt::catalog::launch_with_token(&apps[0], invalid).unwrap();
+                    assert_eq!(fs::read_to_string(root.join("token.log")).unwrap(), "unset");
+                }
+            }
             "ok" => {
                 lilt::catalog::launch(&apps[0]).expect("gdbus activation succeeds");
                 let log = fs::read_to_string(&gdbus_log).unwrap();
@@ -257,7 +280,7 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
         script(
             &bin.join("gio"),
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"${{MALLOC_ARENA_MAX-unset}}\" > '{}'\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit 0\n",
+                "#!/bin/sh\nprintf '%s' \"${{XDG_ACTIVATION_TOKEN-unset}}\" > \"$XDG_DATA_HOME/token.log\"\nprintf '%s\\n' \"${{MALLOC_ARENA_MAX-unset}}\" > '{}'\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit 0\n",
                 arena_log.display(),
                 gio_log.display(),
                 gio_log.display()
@@ -286,6 +309,7 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
             .env("XDG_CURRENT_DESKTOP", "GNOME")
             .env("LC_ALL", "C")
             .env("MALLOC_ARENA_MAX", "2")
+            .env("XDG_ACTIVATION_TOKEN", "stale")
             .status();
         assert!(
             status.unwrap().success(),
@@ -294,6 +318,9 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
         fs::remove_dir_all(root).unwrap();
     };
 
+    run("token", "com.example.my-app.desktop", true, Some("exit 0"));
+    run("token-exec", "com.example.my-app.desktop", false, None);
+    run("token-fallback", "com.example.my-app.desktop", true, None);
     run("ok", "com.example.my-app.desktop", true, Some("exit 0"));
     run(
         "error",

@@ -38,6 +38,7 @@ use smithay_client_toolkit::{
             },
             viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
         },
+        protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1,
     },
     registry::{ProvidesRegistryState, RegistryState},
     seat::{
@@ -66,7 +67,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, io, io::Write};
 use tiny_skia::PixmapMut;
 
+mod activation;
 mod draw;
+mod helper;
 mod icons;
 mod service;
 
@@ -432,6 +435,7 @@ fn claim_panel(app_id: &str) -> Result<Option<std::os::unix::net::UnixDatagram>,
 
 struct Presented {
     window: Window,
+    activation_token: Option<String>,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
     configured: bool,
@@ -448,6 +452,9 @@ struct State {
     seat_state: SeatState,
     compositor: CompositorState,
     xdg_shell: XdgShell,
+    activation: Option<XdgActivationV1>,
+    #[cfg(not(feature = "probe"))]
+    pending_token: Option<activation::Pending>,
     shm: Shm,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
@@ -625,18 +632,22 @@ impl State {
         tick("history_loaded");
     }
 
-    fn present(&mut self) -> Result<(), String> {
+    fn present(&mut self, token: Option<String>) -> Result<(), String> {
         // The shortcut is an open request, including while awaiting configure.
         if self.presented.is_some() {
             return Ok(());
         }
         if let Some(owner) = claim_panel(&self.app_id)? {
-            self.show_surface(owner)?;
+            self.show_surface(owner, token)?;
         }
         Ok(())
     }
 
-    fn show_surface(&mut self, owner: std::os::unix::net::UnixDatagram) -> Result<(), String> {
+    fn show_surface(
+        &mut self,
+        owner: std::os::unix::net::UnixDatagram,
+        activation_token: Option<String>,
+    ) -> Result<(), String> {
         #[cfg(feature = "probe")]
         {
             tick("present");
@@ -665,6 +676,7 @@ impl State {
         window.commit();
         self.presented = Some(Presented {
             window,
+            activation_token,
             fractional_scale,
             viewport,
             configured: false,
@@ -802,28 +814,13 @@ impl State {
         }
     }
 
-    fn launch_selected(&mut self) {
-        self.launch_slot(self.selected);
-    }
-
-    fn launch_result(&mut self, slot: usize) {
-        self.launch_slot(slot);
-    }
-
-    fn launch_last_result(&mut self) {
-        let count = self.hits.iter().flatten().count();
-        if count > 0 {
-            self.launch_slot(count - 1);
-        }
-    }
-
-    fn launch_slot(&mut self, slot: usize) {
+    fn launch_slot(&mut self, slot: usize, input: Option<(wl_seat::WlSeat, u32)>) {
         let Some(index) = visible_index(&self.hits, slot) else {
             return;
         };
         #[cfg(feature = "probe")]
         {
-            let _ = index;
+            let _ = (index, input);
             self.dismiss();
         }
         #[cfg(not(feature = "probe"))]
@@ -832,16 +829,18 @@ impl State {
                 return;
             }
             let app = self.index.app(index).clone();
-            if let Err(reason) = self.start_launch(app) {
-                self.finish_launch(Err(reason));
-            }
+            self.request_launch(app, input);
         }
     }
 
     // Wait for the helper off the Wayland loop. Removing the listener when
     // dismissed prevents a late completion from hiding a newer presentation.
     #[cfg(not(feature = "probe"))]
-    fn start_launch(&mut self, app: catalog::App) -> Result<(), String> {
+    fn start_launch(
+        &mut self,
+        app: catalog::App,
+        activation_token: Option<String>,
+    ) -> Result<(), String> {
         let (tx, rx) = calloop::channel::channel();
         let token = self
             .loop_handle
@@ -857,7 +856,7 @@ impl State {
         if let Err(error) = std::thread::Builder::new()
             .name("lilt-launch".into())
             .spawn(move || {
-                let result = catalog::launch(&app);
+                let result = catalog::launch_with_token(&app, activation_token.as_deref());
                 if result.is_ok()
                     && let Err(error) = lilt::history::record_launch(&app.id)
                 {
@@ -874,6 +873,9 @@ impl State {
 
     #[cfg(not(feature = "probe"))]
     fn cancel_launch_listener(&mut self) {
+        if let Some(pending) = self.pending_token.take() {
+            pending.cancel();
+        }
         if let Some(token) = self.pending_launch.take() {
             self.loop_handle.remove(token);
         }
@@ -964,7 +966,7 @@ impl State {
         }
     }
 
-    fn handle_key(&mut self, event: KeyEvent, repeat: bool) {
+    fn handle_key(&mut self, event: KeyEvent, repeat: bool, input: Option<(wl_seat::WlSeat, u32)>) {
         if self.presented.is_none() {
             return;
         }
@@ -980,9 +982,13 @@ impl State {
             KeyAction::Ignore => {}
             KeyAction::Dismiss => self.dismiss(),
             KeyAction::Navigate(step) => self.navigate(step),
-            KeyAction::Launch => self.launch_selected(),
-            KeyAction::LaunchResult(slot) => self.launch_result(slot),
-            KeyAction::LaunchLast => self.launch_last_result(),
+            KeyAction::Launch => self.launch_slot(self.selected, input),
+            KeyAction::LaunchResult(slot) => self.launch_slot(slot, input),
+            KeyAction::LaunchLast => {
+                if let Some(slot) = self.hits.iter().rposition(Option::is_some) {
+                    self.launch_slot(slot, input);
+                }
+            }
             KeyAction::Paste => {
                 if let Err(error) = self.request_paste() {
                     eprintln!("Lilt: {error}");
@@ -1147,6 +1153,11 @@ impl State {
             );
         }
         presented.window.commit();
+        if let (Some(activation), Some(token)) =
+            (&self.activation, presented.activation_token.take())
+        {
+            activation.activate(token, &surface);
+        }
         presented.mapped = true;
         #[cfg(feature = "probe")]
         tick("commit_flushed");
@@ -1382,7 +1393,7 @@ impl SeatHandler for State {
                     &seat,
                     None,
                     loop_handle,
-                    Box::new(|state, _, event| state.handle_key(event, true)),
+                    Box::new(|state, _, event| state.handle_key(event, true, None)),
                 ) {
                     Ok(keyboard) => self.keyboards.push((seat, keyboard)),
                     Err(error) => eprintln!("Lilt: could not create keyboard: {error}"),
@@ -1562,11 +1573,16 @@ impl KeyboardHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        keyboard: &wl_keyboard::WlKeyboard,
+        serial: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, false);
+        let input = self
+            .keyboards
+            .iter()
+            .find(|(_, key)| key == keyboard)
+            .map(|(seat, _)| (seat.clone(), serial));
+        self.handle_key(event, false, input);
     }
 
     fn repeat_key(
@@ -1577,7 +1593,7 @@ impl KeyboardHandler for State {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_key(event, true);
+        self.handle_key(event, true, None);
     }
 
     fn release_key(
@@ -1618,7 +1634,7 @@ impl PointerHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
         let Some(surface) = self
@@ -1643,7 +1659,17 @@ impl PointerHandler for State {
             match action {
                 PointerAction::None => {}
                 PointerAction::Select(slot) => self.select_row(slot),
-                PointerAction::Launch(slot) => self.launch_slot(slot),
+                PointerAction::Launch(slot) => {
+                    let input = if let PointerEventKind::Release { serial, .. } = event.kind {
+                        self.pointers
+                            .iter()
+                            .find(|(_, p)| p == pointer)
+                            .map(|(seat, _)| (seat.clone(), serial))
+                    } else {
+                        None
+                    };
+                    self.launch_slot(slot, input);
+                }
             }
             if self.presented.is_none() || self.fatal.is_some() {
                 break;
@@ -1735,6 +1761,9 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         seat_state,
         compositor,
         xdg_shell,
+        activation: globals.bind(&qh, 1..=1, NoEvents).ok(),
+        #[cfg(not(feature = "probe"))]
+        pending_token: None,
         shm,
         fractional_manager,
         viewporter,
@@ -1782,8 +1811,8 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
             calloop::channel::channel();
         loop_handle
             .insert_source(channel, |event, _, state: &mut State| match event {
-                Event::Msg(service::Command::Present) => {
-                    if let Err(error) = state.present() {
+                Event::Msg(service::Command::Present(token)) => {
+                    if let Err(error) = state.present(token) {
                         state.fail(error);
                     }
                 }
@@ -1818,7 +1847,10 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
     }
 
     if let Some(owner) = owner {
-        state.show_surface(owner)?;
+        let token = std::env::var("XDG_ACTIVATION_TOKEN")
+            .ok()
+            .filter(|s| lilt::session::valid_activation_token(s));
+        state.show_surface(owner, token)?;
     }
 
     while !state.exit {
@@ -1875,11 +1907,11 @@ mod tests {
         // Skip registration of the real session-bus service.
         ui.app_id = "local.lilt.KeyTest".into();
         ui.resident = true;
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         let original = ui.presented.as_ref().unwrap().window.wl_surface().clone();
         assert!(claim_panel(&ui.app_id).unwrap().is_none());
         // Repeat before the compositor sends the initial configure.
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         assert_eq!(
             ui.presented.as_ref().unwrap().window.wl_surface(),
             &original
@@ -1910,6 +1942,7 @@ mod tests {
                     utf8: text.map(str::to_owned),
                 },
                 repeat,
+                None,
             );
         };
         assert!(
@@ -2029,7 +2062,7 @@ mod tests {
         // A repeated shortcut must not reset selection or clear a query.
         ui.modifiers.alt = true;
         for _ in 0..20 {
-            ui.present().unwrap();
+            ui.present(None).unwrap();
             assert_eq!(
                 ui.presented.as_ref().unwrap().window.wl_surface(),
                 &original
@@ -2046,7 +2079,7 @@ mod tests {
         assert_eq!(ui.selected, 0);
         ui.modifiers.ctrl = false;
         key(&mut ui, Keysym::e, Some("e"), false);
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         assert_eq!(ui.query, "e");
         key(&mut ui, Keysym::BackSpace, None, false);
         ui.modifiers.ctrl = true;
@@ -2144,12 +2177,12 @@ mod tests {
         key(&mut ui, Keysym::Return, None, false);
         assert!(ui.pending_launch.is_none());
         // Escape dismissal goes through the same hide path and clears modifiers.
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         ui.modifiers.alt = true;
         key(&mut ui, Keysym::Escape, None, false);
         assert!(ui.presented.is_none() && !ui.modifiers.alt);
         // A dismissal releases ownership immediately, without a debounce delay.
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         assert!(ui.presented.is_some());
         assert!(ui.query.is_empty() && !ui.query_selected);
         key(&mut ui, Keysym::Return, None, true);
@@ -2178,7 +2211,7 @@ mod tests {
         // Alt+digit launches the corresponding visible slot, ignores repeats
         // and out-of-range slots, Alt+0 launches the last visible match and a
         // successful launch records history.
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         wait(&mut ui, &mut events, |s| {
             s.presented.as_ref().is_some_and(|p| p.mapped)
         });
@@ -2201,7 +2234,7 @@ mod tests {
         let history = lilt::history::History::load_from(&expected_history);
         assert_eq!(history.len(), 2, "Alt+1 launch was not recorded");
 
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         wait(&mut ui, &mut events, |s| {
             s.presented.as_ref().is_some_and(|p| p.mapped)
         });
@@ -2232,7 +2265,7 @@ mod tests {
             std::fs::set_permissions(root.join("gio"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         wait(&mut ui, &mut events, |s| {
             s.presented.as_ref().is_some_and(|p| p.mapped)
         });
@@ -2268,7 +2301,7 @@ mod tests {
             std::fs::set_permissions(root.join("gio"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
-        ui.present().unwrap();
+        ui.present(None).unwrap();
         wait(&mut ui, &mut events, |s| {
             s.presented.as_ref().is_some_and(|p| p.mapped)
         });
@@ -2346,7 +2379,7 @@ mod tests {
             let mut pasted = false;
             for _ in 0..5 {
                 if ui.presented.is_none() {
-                    ui.present().unwrap();
+                    ui.present(None).unwrap();
                 }
                 wait(&mut ui, &mut events, |s| {
                     s.presented.as_ref().is_some_and(|p| p.mapped)
@@ -2489,10 +2522,11 @@ mod tests {
                     utf8: text.map(str::to_owned),
                 },
                 false,
+                None,
             );
         }
         let run_cycle = |ui: &mut State, events: &mut EventLoop<'static, State>, i: usize| {
-            ui.present().unwrap();
+            ui.present(None).unwrap();
             wait(ui, events, |s| {
                 s.presented.as_ref().is_some_and(|p| p.mapped)
             });
