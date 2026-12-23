@@ -24,7 +24,9 @@ Type an app name or abbreviation, use **↑** / **↓** (or **Ctrl+K** / **Ctrl+
 | ARM64 and other CPU architectures | The current binaries are x86-64 only. Other source builds are untested. |
 | Native Windows and macOS | Unsupported. |
 
-The compatibility workflow builds one x86-64 binary pair on AlmaLinux 9 and runs both executables with `--help` in Debian 13, Fedora 45, Arch Linux and openSUSE Tumbleweed containers. This checks the dynamic loader and libraries. Each container also builds from source, validates the desktop entry and runs the headless suite as an unprivileged user without setting `LILT_FONT`. The desktop results above come from earlier GNOME checks. The new activation behavior still needs live compositor testing.
+The compatibility workflow builds one x86-64 binary pair on AlmaLinux 9 and runs both executables with `--help` in Debian 13, Fedora 45, Arch Linux and openSUSE Tumbleweed containers. This checks the dynamic loader and libraries. Each container also builds from source, validates the desktop entry and runs the headless suite as an unprivileged user without setting `LILT_FONT`.
+
+In a separate local test, the same portable pair loaded on all four distributions and each container opened a launcher window on a private Mutter 50.1 compositor running on Ubuntu 26.04.1. The portable pair also passed the private GNOME Shell session matrix, including delivery of a Wayland activation token to the selected application. Full desktop sessions on the four container distributions remain untested.
 
 **Binary compatibility.** A normal release optimizes for the build host. Packed relocations need glibc 2.36 or newer, and the Ubuntu 26.04 build imports symbols from glibc 2.43. The [portable build](#portable-x86-64-build) targets glibc 2.34 and newer. Both builds need a compatible Wayland session and system libraries.
 
@@ -118,6 +120,14 @@ From the repository root on an x86-64 Linux machine with Docker and BuildKit, ru
 docker build -f packaging/portable.Dockerfile --output type=local,dest=target/portable .
 ./scripts/check-portable.sh
 ./target/portable/lilt
+```
+
+To check activation on GNOME with the portable binaries, run the private session matrix on a system with the test dependencies listed above. The optional token check requires the compositor to issue a token when Enter launches the test app.
+
+```sh
+LILT_MATRIX_UI="$PWD/target/portable/lilt-ui" \
+LILT_MATRIX_DISPATCH="$PWD/target/portable/lilt" \
+LILT_MATRIX_REQUIRE_TOKEN=1 ./scripts/test-matrix.sh
 ```
 
 Keep `lilt` and `lilt-ui` together. The build writes only to `target/portable`. The regular installer continues using `target/release`. To test the portable pair, stop any resident first so the dispatcher starts its sibling UI.

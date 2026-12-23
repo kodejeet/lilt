@@ -2368,6 +2368,9 @@ mod tests {
                     .unwrap()
                     .success()
             );
+            // The pointer launch hid the last surface. Mutter sends selection
+            // offers only once this client has keyboard focus again.
+            ui.present(None).unwrap();
             wait(&mut ui, &mut events, |s| {
                 s.data_devices
                     .iter()

@@ -7,6 +7,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 export LC_ALL=C
+unset XDG_ACTIVATION_TOKEN
 
 for tool in dbus-run-session gnome-shell gsettings glib-compile-schemas \
     gdbus gio python3 timeout; do
@@ -50,6 +51,15 @@ for name in Editor Terminal Files Weather Calculator Settings Music Videos; do
     printf '[Desktop Entry]\nType=Application\nName=%s\nExec=/bin/true\n' "$name" \
         > "$root/data/applications/$name.desktop"
 done
+# Only require a token when testing a compositor that grants one. Record
+# delivery at the launched application, without storing the token itself.
+if [[ ${LILT_MATRIX_REQUIRE_TOKEN:-} == 1 ]]; then
+    cat > "$root/check-token.sh" <<'EOF'
+test -n "$XDG_ACTIVATION_TOKEN" && : > "$LILT_MATRIX_CTL/token-received"
+EOF
+    printf '[Desktop Entry]\nType=Application\nName=Editor\nExec=/bin/sh "%s/check-token.sh"\n' "$root" \
+        > "$root/data/applications/Editor.desktop"
+fi
 cat > "$root/schema/org.gnome.shell.extensions.liltmatrix.gschema.xml" <<'LILT_SCHEMA_XML'
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
@@ -965,6 +975,10 @@ def main():
     if len(rows) != 1 or rows[0][0] != 'Editor.desktop' or rows[0][1] < 1 or rows[0][2] <= 0:
         raise RuntimeError('unexpected history rows: {!r}'.format(rows))
     print('[history] Editor.desktop count={} last_used={}'.format(rows[0][1], rows[0][2]), flush=True)
+    if os.environ.get('LILT_MATRIX_REQUIRE_TOKEN') == '1':
+        wait_for(lambda: os.path.isfile(os.path.join(CTL, 'token-received')),
+                 'Editor received XDG_ACTIVATION_TOKEN', 5.0)
+        print('[activation] Editor received a Wayland activation token', flush=True)
 
     pointer_left()
     open_fresh('final reset')
