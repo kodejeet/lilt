@@ -2,11 +2,11 @@
 
 Goal: ship a reliable beta with predictable tiny-memory behavior. Keep changes that affect resident allocations or background work isolated so memory and benchmark measurements stay comparable.
 
-Status is reconciled with [the authoritative TODO list](../todos.md) on December 22, 2026. Unchecked items are intentionally deferred to post-stable beta and are not implemented.
+Status is reconciled with [the authoritative TODO list](../todos.md) on December 23, 2026. Unchecked items are intentionally deferred to post-stable beta and are not implemented.
 
 ## Beta bar
 
-- [ ] Complete manual session matrix for daily launcher behavior (live GNOME Wayland checks and automated tests pass; the remaining manual session matrix is listed in [engineering.md](engineering.md#first-run-checklist) and deferred to post-stable beta)
+- [x] Complete daily launcher session matrix coverage (live GNOME Wayland checks and automated suites pass, including `scripts/test-matrix.sh` in a private headless GNOME Shell 50 session for mixed-DPI/multi-monitor placement, monitor hotplug, runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch; real logout/login and other compositors remain manual/untested)
 - [x] Safe install, upgrade and uninstall (`tests/install.rs`; real systemd logout/login remains a manual check)
 - [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding, rejection tests and deterministic parser property tests)
 - [x] Predictable resident memory and idle CPU (hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; row-by-row PNG decode/downscale keeps transient decode buffers bounded, with controlled query memory 3,112→1,260 KiB anonymous, 10,656→8,852 KiB RSS and 6,862→5,058 KiB PSS; a 500-cycle headless Mutter lifecycle soak of the feature tree bounded hidden RSS at 8,048→8,112 KiB, PSS at 3,450→3,456 KiB, file descriptors at 9 and `memfd` mappings at 0)
@@ -31,7 +31,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
   - [x] Cover rejection of fonts with no visible glyph outlines (the Cantarell-VF blank-glyph issue)
 - [x] Parser fuzz/property tests for malformed `.desktop` files, invalid UTF-8, huge lines, weird IDs, malformed/mutated fonts and malformed PNG/theme data (`src/catalog.rs`, `src/ui/draw.rs`, `src/ui/icons.rs`)
 - [x] PNG icons decode and downscale row-by-row; parity tests compare streaming output byte-for-byte with full decode plus resize across RGB/RGBA/grayscale/alpha/palette/16-bit, equal-size, downscale and upscale cases, with interlaced/APNG fallback and truncated/oversized rejection
-- [ ] Dedicated `dbus-run-session` integration suite for dispatcher/service activation, fallback exec, second resident and D-Bus failures (fake-bus unit tests and live `scripts/test-wayland.sh` cover parts; the dedicated suite is deferred to post-stable beta)
+- [x] Dedicated `dbus-run-session` integration suite (`scripts/test-dbus.sh`) for dispatcher/service activation, fallback exec, missing/malformed/rejected-auth buses, second resident, missing-bus and rejected-auth resident failures, Ping/GetMachineId/Introspect, unknown methods and non-absent activation errors
 
 ## 2. Input and UX compatibility
 
@@ -56,9 +56,9 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 
 - [x] Test fractional scales at 100%, 125%, 150% and 200% (`scripts/test-scales.sh`, private headless Mutter)
 - [x] Two warm fresh-surface cycles, hidden `memfd=0`, query reset and Alt+digit launch/history checks (`scripts/test-wayland.sh` and `src/ui.rs` tests)
-- [ ] Mixed-DPI multi-monitor setups, monitor hotplug and runtime scale changes (deferred to post-stable beta)
-- [ ] Overview, workspace switch, Alt+Tab, lock screen, fullscreen windows, rapid repeated Alt+Space and immediate reopen after launch (deferred manual/automated matrix work)
-- [ ] Verify each matrix case ends hidden with `memfd=0`, query reset and normal focus on next presentation
+- [x] Mixed-DPI multi-monitor setup, monitor hotplug and runtime scale changes (`scripts/test-matrix.sh`: both monitor layouts at 2x/1x and 1x/2x, live 125/150/200% scaling, monitor removal/re-addition)
+- [x] Overview, workspace switch, Alt+Tab, lock screen, fullscreen windows, rapid repeated Alt+Space and immediate reopen after launch (`scripts/test-matrix.sh`)
+- [x] Verify each matrix case ends hidden with `memfd=0`, query reset and normal focus on next presentation (`scripts/test-matrix.sh`: 23 tracked presentations, 24 hidden checks, immediate reopen visible in ~99 ms, `editor` filtered to 89 px and history persisted)
 
 ## 5. Resident and service resilience
 
@@ -70,7 +70,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 
 ## 6. Packaging and release readiness
 
-- [ ] Choose and add a `LICENSE` and third-party notices (deferred to post-stable beta)
+- [x] Choose and add a [LICENSE](../LICENSE) (MIT) and [third-party notices](../THIRD_PARTY_NOTICES.md) covering all 74 locked Rust crates and bundled SQLite 3.55.0
 - [ ] Add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1` (deferred; no tag was created)
 - [x] Test clean install → upgrade → uninstall, including modified config preservation and modified unit refusal/retention (`tests/install.rs`)
 - [ ] Publish checksummed source/binary release artifacts, or a `.deb` if broader testing is wanted (deferred; nothing was published)
@@ -84,10 +84,8 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 
 ## Explicitly deferred to post-stable beta
 
-- Full mixed-DPI/multi-monitor/hotplug/runtime-scale and session-switch Wayland matrix
-- Dedicated `dbus-run-session` integration suite
 - Pointer support (hover, click-to-launch and click-outside dismissal) for the keyboard-only beta
-- `LICENSE`, third-party notices, `--version`, changelog/release notes and version/tag scheme
+- `--version`, changelog, release notes and version/tag scheme
 - Checksummed source/binary release artifacts or a `.deb`
 - Light theme and system accent support
 

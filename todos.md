@@ -1,6 +1,6 @@
 # Future features and beta work
 
-Status reconciled with the code, tests and docs on December 22, 2026. Unchecked items are not implemented.
+Status reconciled with the code, tests and docs on December 23, 2026. Unchecked items are not implemented.
 
 ## Completed planned features
 
@@ -33,15 +33,15 @@ Status reconciled with the code, tests and docs on December 22, 2026. Unchecked 
 - [x] **Install lifecycle:** clean install → upgrade → uninstall with private XDG dirs and fake `systemctl` verifies binary/desktop digests, modified config preservation and refusal/retention of a modified unit.
 - [x] **Documentation:** beta limitations, pointer/accessibility/IME/text-shaping/fallback limits, runtime/build packages for Debian/Ubuntu, Fedora/RHEL, Arch and openSUSE, testing commands and troubleshooting are documented.
 - [x] **Polish and demo:** blinking caret, selection highlight, animated `docs/demo.gif` and troubleshooting section are present; hover is intentionally omitted with keyboard-only/no-pointer beta scope documented.
+- [x] **D-Bus integration tests:** `scripts/test-dbus.sh` runs in a private `dbus-run-session` with headless Mutter and probe binaries. It covers dispatcher fallback with no resident and with missing, malformed and rejected-authentication buses; resident failures on missing and rejected-authentication buses; direct `org.freedesktop.Application.Activate`; dispatcher activation; `Ping`/`GetMachineId`/`Introspect`; unknown methods; duplicate-resident rejection; and propagation of a reachable non-absent activation error without launching a one-shot fallback. It leaves the live desktop untouched.
+- [x] **Full Wayland session matrix:** `scripts/test-matrix.sh` drives the real release dispatcher and resident in a private headless GNOME Shell 50 Wayland session with two virtual monitors and a test-only controller extension. It passes mixed-DPI placement on both monitors in both 2x/1x and 1x/2x layouts, monitor hotplug removal and re-addition, live 125/150/200% runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock/unlock, 12 rapid Alt+Space dispatches (all exited 0, single window) and immediate reopen after an `Editor` launch (visible in ~99 ms, persisted SQLite history). Every case ends hidden with `memfd=0`, and reopening checks the fresh 293 px height, query reset (`editor` → 89 px), focus and resident liveness (23 tracked presentations, 24 hidden checks).
+- [x] **License and notices:** added the MIT [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) covering all 74 locked third-party Rust crates and bundled SQLite 3.55.0, with `license = "MIT"` in `Cargo.toml`.
 
 ## Deferred to post-stable beta
 
-These items are intentionally deferred and were not implemented or released in this beta-completion change:
+These remaining items are intentionally deferred and were not implemented or released in this beta-completion change:
 
-- [ ] **D-Bus integration tests:** add a dedicated `dbus-run-session` integration suite for dispatcher/service activation, fallback exec, second resident, D-Bus failures and missing session bus (fake-bus unit tests and the live Wayland script cover parts, but not this suite).
 - [ ] **Pointer support:** excluded from keyboard-only beta and documented as a limitation; click-result, hover and click-outside dismissal are not implemented.
-- [ ] **Full Wayland matrix:** test mixed-DPI multi-monitor setups, monitor hotplug, runtime scale changes and overview/workspace switch, Alt+Tab, lock screen, fullscreen windows, rapid `Alt+Space` and immediate reopen after launch; verify each case ends hidden with `memfd=0`, query reset and normal focus on next presentation (scale changes 100–200%, two warm fresh-surface cycles and the lifecycle soak are covered).
-- [ ] **License and notices:** choose and add a `LICENSE` and third-party notices.
 - [ ] **Versioning and release notes:** add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1`; no tag or release was created in this change.
 - [ ] **Release artifacts:** publish checksummed source/binary release artifacts and/or a `.deb`; nothing was published in this change.
 - [ ] **Theme support:** add light theme and system accent support (the Midnight palette is currently fixed).
