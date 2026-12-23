@@ -48,20 +48,74 @@ const MAX_GLYPH_SIDE: u32 = 512;
 const MAX_GLYPH_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GLYPHS: usize = 512;
 
-const BG: (u8, u8, u8) = (40, 33, 44);
-const HEADER_BG: (u8, u8, u8) = (37, 30, 41);
-const FIELD_BG: (u8, u8, u8) = (34, 28, 38);
-const FIELD_BORDER: (u8, u8, u8) = (144, 126, 155);
-const SELECTION: (u8, u8, u8) = (76, 57, 94);
-const SELECTED_ROW: (u8, u8, u8) = (53, 43, 62);
-const ACCENT: (u8, u8, u8) = (194, 137, 234);
-const PINK: (u8, u8, u8) = (245, 127, 207);
-const SEPARATOR: (u8, u8, u8) = (92, 81, 105);
-const TEXT: (u8, u8, u8) = (252, 250, 255);
-const ROW_TEXT: (u8, u8, u8) = (216, 209, 226);
-const DIM: (u8, u8, u8) = (176, 168, 190);
-const ICON_FALLBACK: (u8, u8, u8) = (74, 64, 88);
-const ICON_GLYPH: (u8, u8, u8) = (214, 206, 228);
+type Rgb = (u8, u8, u8);
+
+/// Every colour used by the renderer. Keeping this a flat `Copy` table lets
+/// both themes share the exact same geometry and drawing code without heap
+/// allocation or per-frame colour lookups.
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Rgb,
+    header_bg: Rgb,
+    field_bg: Rgb,
+    field_border: Rgb,
+    selection: Rgb,
+    selected_row: Rgb,
+    accent: Rgb,
+    pink: Rgb,
+    separator: Rgb,
+    text: Rgb,
+    row_text: Rgb,
+    dim: Rgb,
+    esc: Rgb,
+    icon_fallback: Rgb,
+    icon_glyph: Rgb,
+}
+
+/// Default Midnight palette.
+const DARK: Palette = Palette {
+    bg: (40, 33, 44),
+    header_bg: (37, 30, 41),
+    field_bg: (34, 28, 38),
+    field_border: (144, 126, 155),
+    selection: (76, 57, 94),
+    selected_row: (53, 43, 62),
+    accent: (194, 137, 234),
+    pink: (245, 127, 207),
+    separator: (92, 81, 105),
+    text: (252, 250, 255),
+    row_text: (216, 209, 226),
+    dim: (176, 168, 190),
+    esc: (176, 168, 190),
+    icon_fallback: (74, 64, 88),
+    icon_glyph: (214, 206, 228),
+};
+
+/// Warm cream light palette sampled from the design reference.
+const LIGHT: Palette = Palette {
+    bg: (243, 239, 229),
+    header_bg: (244, 238, 225),
+    field_bg: (244, 237, 225),
+    field_border: (138, 113, 105),
+    selection: (247, 224, 189),
+    selected_row: (249, 210, 156),
+    accent: (70, 48, 43),
+    pink: (239, 66, 17),
+    separator: (138, 113, 105),
+    text: (10, 7, 5),
+    row_text: (24, 20, 19),
+    dim: (102, 78, 69),
+    esc: (123, 124, 128),
+    icon_fallback: (226, 216, 201),
+    icon_glyph: (126, 110, 99),
+};
+
+impl Palette {
+    const fn for_theme(light: bool) -> Self {
+        if light { LIGHT } else { DARK }
+    }
+}
+
 const PLACEHOLDER: &str = "Search applications";
 
 pub struct Frame<'a> {
@@ -75,6 +129,7 @@ pub struct Frame<'a> {
     pub index: &'a Index,
     pub selected: usize,
     pub message: &'a str,
+    pub light: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -551,13 +606,14 @@ impl Renderer {
         #[cfg(feature = "probe")]
         let render_start = std::time::Instant::now();
         let s = frame.scale;
+        let palette = Palette::for_theme(frame.light);
         let pixel_width = (frame.width as f32 * s).round() as u32;
         let pixel_height = (frame.height as f32 * s).round() as u32;
         debug_assert_eq!(pixmap.width(), pixel_width);
         debug_assert_eq!(pixmap.height(), pixel_height);
         let header_px = (HEADER as f32 * s).round() as u32;
         let separator_px = s.round().max(1.0) as u32;
-        paint_panel(pixmap, header_px, separator_px, 12.0 * s);
+        paint_panel(pixmap, header_px, separator_px, 12.0 * s, palette);
 
         // Search field.
         let field_x = 10.0 * s;
@@ -567,7 +623,7 @@ impl Renderer {
         if let Some(path) = rounded_rect(field_x, field_y, field_w, field_h, 8.0 * s) {
             pixmap.fill_path(
                 &path,
-                &solid(FIELD_BG, true),
+                &solid(palette.field_bg, true),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -578,7 +634,7 @@ impl Renderer {
             };
             pixmap.stroke_path(
                 &path,
-                &solid(FIELD_BORDER, true),
+                &solid(palette.field_border, true),
                 &stroke,
                 Transform::identity(),
                 None,
@@ -595,7 +651,7 @@ impl Renderer {
             };
             pixmap.stroke_path(
                 &circle,
-                &solid(ACCENT, true),
+                &solid(palette.accent, true),
                 &stroke,
                 Transform::identity(),
                 None,
@@ -612,7 +668,7 @@ impl Renderer {
             };
             pixmap.stroke_path(
                 &path,
-                &solid(ACCENT, true),
+                &solid(palette.accent, true),
                 &stroke,
                 Transform::identity(),
                 None,
@@ -630,7 +686,7 @@ impl Renderer {
                 text_x,
                 baseline,
                 query_px,
-                DIM,
+                palette.dim,
                 text_right - text_x,
                 Align::Left,
             );
@@ -647,7 +703,7 @@ impl Renderer {
                 ) {
                     pixmap.fill_path(
                         &path,
-                        &solid(SELECTION, true),
+                        &solid(palette.selection, true),
                         FillRule::Winding,
                         Transform::identity(),
                         None,
@@ -660,7 +716,7 @@ impl Renderer {
                 text_x,
                 baseline,
                 query_px,
-                TEXT,
+                palette.text,
                 text_right - text_x,
                 Align::Left,
             )
@@ -675,7 +731,7 @@ impl Renderer {
                     (field_y + 7.0 * s).round(),
                     1.5 * s,
                     field_h - 14.0 * s,
-                    TEXT,
+                    palette.text,
                 );
             }
         }
@@ -687,7 +743,7 @@ impl Renderer {
             field_x + field_w - 40.0 * s,
             esc_baseline,
             esc_px,
-            DIM,
+            palette.esc,
             28.0 * s,
             Align::Right,
         );
@@ -707,7 +763,7 @@ impl Renderer {
                 20.0 * s,
                 message_baseline,
                 message_px,
-                DIM,
+                palette.dim,
                 pixel_width as f32 - 40.0 * s,
                 Align::Left,
             );
@@ -743,7 +799,7 @@ impl Renderer {
             {
                 pixmap.fill_path(
                     &path,
-                    &solid(SELECTED_ROW, true),
+                    &solid(palette.selected_row, true),
                     FillRule::Winding,
                     Transform::identity(),
                     None,
@@ -754,7 +810,7 @@ impl Renderer {
             if let Some(icon) = icons.get(app.icon.as_deref(), icon_size) {
                 blit_icon(pixmap, icon, icon_x, icon_y);
             } else {
-                draw_fallback_icon(pixmap, icon_x, icon_y, icon_size as f32);
+                draw_fallback_icon(pixmap, icon_x, icon_y, icon_size as f32, palette);
             }
             #[cfg(feature = "probe")]
             if std::env::var_os("LILT_TIMING").is_some() {
@@ -767,7 +823,11 @@ impl Renderer {
                 label_x,
                 label_baseline,
                 row_px,
-                if selected { TEXT } else { ROW_TEXT },
+                if selected {
+                    palette.text
+                } else {
+                    palette.row_text
+                },
                 label_width,
                 Align::Left,
             );
@@ -808,7 +868,7 @@ impl Renderer {
                 if let Some(path) = markers.finish() {
                     pixmap.fill_path(
                         &path,
-                        &solid(PINK, true),
+                        &solid(palette.pink, true),
                         FillRule::Winding,
                         Transform::identity(),
                         None,
@@ -879,7 +939,13 @@ fn rounded_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Option<
     path.finish()
 }
 
-fn paint_panel(pixmap: &mut PixmapMut<'_>, header_px: u32, separator_px: u32, radius: f32) {
+fn paint_panel(
+    pixmap: &mut PixmapMut<'_>,
+    header_px: u32,
+    separator_px: u32,
+    radius: f32,
+    palette: Palette,
+) {
     let width = pixmap.width();
     let height = pixmap.height();
     if width == 0 || height == 0 {
@@ -889,9 +955,9 @@ fn paint_panel(pixmap: &mut PixmapMut<'_>, header_px: u32, separator_px: u32, ra
     let stride = width as usize;
     let header = header_px.min(height) as usize * stride;
     let body = header_px.saturating_add(separator_px).min(height) as usize * stride;
-    fill_band(&mut pixels[..header], HEADER_BG);
-    fill_band(&mut pixels[header..body], SEPARATOR);
-    fill_band(&mut pixels[body..], BG);
+    fill_band(&mut pixels[..header], palette.header_bg);
+    fill_band(&mut pixels[header..body], palette.separator);
+    fill_band(&mut pixels[body..], palette.bg);
 
     // Only the four corner boxes need circle coverage. Everywhere else flat
     // opaque row fills are far cheaper than an anti-aliased path over the
@@ -904,9 +970,17 @@ fn paint_panel(pixmap: &mut PixmapMut<'_>, header_px: u32, separator_px: u32, ra
     for y in 0..side {
         for x in 0..side {
             let coverage = corner_coverage(x, y, radius);
-            let top_color = if y < header_px { HEADER_BG } else { BG };
+            let top_color = if y < header_px {
+                palette.header_bg
+            } else {
+                palette.bg
+            };
             let bottom_y = height - 1 - y;
-            let bottom_color = if bottom_y < header_px { HEADER_BG } else { BG };
+            let bottom_color = if bottom_y < header_px {
+                palette.header_bg
+            } else {
+                palette.bg
+            };
             put_coverage(
                 pixels,
                 y as usize * width as usize + x as usize,
@@ -1010,11 +1084,11 @@ fn blit_icon(pixmap: &mut PixmapMut<'_>, icon: &icons::Icon, x: i32, y: i32) {
     }
 }
 
-fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
+fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32, palette: Palette) {
     if let Some(path) = rounded_rect(x as f32, y as f32, size, size, size * 0.22) {
         pixmap.fill_path(
             &path,
-            &solid(ICON_FALLBACK, true),
+            &solid(palette.icon_fallback, true),
             FillRule::Winding,
             Transform::identity(),
             None,
@@ -1035,7 +1109,7 @@ fn draw_fallback_icon(pixmap: &mut PixmapMut<'_>, x: i32, y: i32, size: f32) {
         let path = PathBuilder::from_rect(rect);
         pixmap.stroke_path(
             &path,
-            &solid(ICON_GLYPH, true),
+            &solid(palette.icon_glyph, true),
             &stroke,
             Transform::identity(),
             None,
@@ -1056,9 +1130,13 @@ mod tests {
     #[test]
     fn band_fill_covers_partial_blocks() {
         for count in [0, 1, 63, 64, 65, 127, 128, 129, 12345] {
-            let mut pixels = vec![premultiplied(BG, 255); count];
-            fill_band(&mut pixels, HEADER_BG);
-            assert!(pixels.iter().all(|&p| p == premultiplied(HEADER_BG, 255)));
+            let mut pixels = vec![premultiplied(DARK.bg, 255); count];
+            fill_band(&mut pixels, DARK.header_bg);
+            assert!(
+                pixels
+                    .iter()
+                    .all(|&p| p == premultiplied(DARK.header_bg, 255))
+            );
         }
     }
 
@@ -1090,6 +1168,17 @@ mod tests {
     }
 
     fn render_case(scale: f32, query: &str, rows: usize, selected: usize, failed: bool) -> Pixmap {
+        render_case_theme(scale, query, rows, selected, failed, false)
+    }
+
+    fn render_case_theme(
+        scale: f32,
+        query: &str,
+        rows: usize,
+        selected: usize,
+        failed: bool,
+        light: bool,
+    ) -> Pixmap {
         let index = fixture_index();
         let hits = if failed {
             [None; lilt::search::MAX_RESULTS]
@@ -1123,6 +1212,7 @@ mod tests {
             caret_visible: true,
             selected,
             message,
+            light,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         pixmap
@@ -1160,7 +1250,7 @@ mod tests {
     fn placeholder_query_escape_and_app_names_render_visible_text() {
         let placeholder = render_case(1.0, "", 7, 0, false);
         assert!(
-            changed_in(&placeholder, (44, 10, 220, 30), FIELD_BG) > 30,
+            changed_in(&placeholder, (44, 10, 220, 30), DARK.field_bg) > 30,
             "placeholder glyphs were blank"
         );
         assert_eq!(
@@ -1169,7 +1259,7 @@ mod tests {
             "placeholder should use the dim text color"
         );
         assert!(
-            changed_in(&placeholder, (408, 14, 442, 30), FIELD_BG) > 12,
+            changed_in(&placeholder, (408, 14, 442, 30), DARK.field_bg) > 12,
             "Esc label glyphs were blank"
         );
 
@@ -1184,7 +1274,7 @@ mod tests {
             let mut checked = 0;
             for row in 0..rows {
                 let y = HEADER + 1 + LIST_PAD + row as u32 * ROW;
-                let background = if row == 2 { SELECTED_ROW } else { BG };
+                let background = if row == 2 { DARK.selected_row } else { DARK.bg };
                 let changed = changed_in(&frame, (72, y + 8, 420, y + 26), background);
                 assert!(changed > 12, "application name in row {row} was blank");
                 checked += 1;
@@ -1215,6 +1305,7 @@ mod tests {
                 caret_visible,
                 selected: 0,
                 message: "",
+                light: false,
             };
             renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
             pixmap
@@ -1230,18 +1321,19 @@ mod tests {
     #[test]
     fn golden_snapshots_cover_layout_selection_empty_and_error_states() {
         let cases = [
-            ("rows6", 6, "", 2, false),
-            ("rows7-selected", 7, "", 4, false),
-            ("rows8", 8, "", 7, false),
-            ("empty-results", 7, "zzzz", 0, false),
-            ("launch-error", 7, "editor", 0, true),
+            ("rows6", 6, "", 2, false, false),
+            ("rows7-selected", 7, "", 4, false, false),
+            ("rows8", 8, "", 7, false, false),
+            ("empty-results", 7, "zzzz", 0, false, false),
+            ("launch-error", 7, "editor", 0, true, false),
+            ("rows7-selected-light", 7, "", 4, false, true),
         ];
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render");
         if std::env::var_os("LILT_UPDATE_GOLDENS").is_some() {
             fs::create_dir_all(&directory).unwrap();
         }
-        for (name, rows, query, selected, failed) in cases {
-            let rendered = render_case(1.0, query, rows, selected, failed);
+        for (name, rows, query, selected, failed, light) in cases {
+            let rendered = render_case_theme(1.0, query, rows, selected, failed, light);
             let path = directory.join(format!("{name}.png"));
             if std::env::var_os("LILT_UPDATE_GOLDENS").is_some() {
                 fs::write(&path, rendered.encode_png().unwrap()).unwrap();
@@ -1256,6 +1348,51 @@ mod tests {
             );
             assert_eq!(rendered.data(), golden.data(), "{name} pixels changed");
         }
+    }
+
+    #[test]
+    fn light_theme_applies_the_light_palette_without_changing_geometry() {
+        let dark = render_case(1.0, "", 7, 2, false);
+        let light = render_case_theme(1.0, "", 7, 2, false, true);
+        assert_eq!(
+            (dark.width(), dark.height()),
+            (light.width(), light.height()),
+            "light theme changed panel geometry"
+        );
+        assert_eq!(dark.pixel(230, 290), Some(premultiplied(DARK.bg, 255)));
+        assert_eq!(light.pixel(230, 290), Some(premultiplied(LIGHT.bg, 255)));
+        assert_eq!(
+            dark.pixel(230, 41),
+            Some(premultiplied(DARK.header_bg, 255))
+        );
+        assert_eq!(
+            light.pixel(230, 41),
+            Some(premultiplied(LIGHT.header_bg, 255))
+        );
+        let row_y = HEADER + 1 + LIST_PAD + 2 * ROW;
+        assert_eq!(
+            dark.pixel(200, row_y + 3),
+            Some(premultiplied(DARK.selected_row, 255))
+        );
+        assert_eq!(
+            light.pixel(200, row_y + 3),
+            Some(premultiplied(LIGHT.selected_row, 255))
+        );
+        let count_color = |pixmap: &Pixmap, color: (u8, u8, u8)| {
+            let target = premultiplied(color, 255);
+            pixmap
+                .pixels()
+                .iter()
+                .filter(|&&pixel| pixel == target)
+                .count()
+        };
+        assert!(count_color(&dark, DARK.pink) > 0);
+        assert!(count_color(&light, LIGHT.pink) > 0);
+        assert!(count_color(&light, LIGHT.row_text) > 0);
+        assert!(
+            count_color(&light, LIGHT.bg) > 10_000,
+            "light body background was not filled"
+        );
     }
 
     #[test]
@@ -1292,6 +1429,7 @@ mod tests {
             caret_visible: true,
             selected: 0,
             message: "",
+            light: false,
         };
         let mut times = Vec::with_capacity(repeats);
         for i in 0..=repeats {
@@ -1306,9 +1444,9 @@ mod tests {
             for j in 0..rows {
                 let y = ((HEADER + 1 + LIST_PAD + j as u32 * ROW + ROW / 2) as f32 * scale) as u32;
                 let expected = if j == frame.selected {
-                    SELECTED_ROW
+                    DARK.selected_row
                 } else {
-                    BG
+                    DARK.bg
                 };
                 assert_eq!(pixmap.pixel(left, y).unwrap(), premultiplied(expected, 255));
                 let row_pixels = pixmap
@@ -1496,9 +1634,10 @@ mod tests {
             caret_visible: true,
             selected: 0,
             message: "",
+            light: false,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
-        let fallback = premultiplied(ICON_FALLBACK, 255);
+        let fallback = premultiplied(DARK.icon_fallback, 255);
         let mut painted = 0;
         for y in HEADER + 1 + LIST_PAD..HEADER + 1 + LIST_PAD + ROW {
             for x in 38..68 {
@@ -1611,6 +1750,7 @@ mod tests {
             caret_visible: true,
             selected: 0,
             message: "",
+            light: false,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         let y = HEADER + 1 + LIST_PAD;

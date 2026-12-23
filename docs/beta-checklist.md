@@ -27,8 +27,11 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
   - [x] Clean-container Linux compatibility matrix (Debian 13, Fedora 45, Arch Linux and openSUSE Tumbleweed): locked tests as an unprivileged user, optimized release build and desktop-entry validation
 - [x] Renderer regression tests:
   - [x] Assert non-blank text pixels for app names, placeholder, query and Escape state
-  - [x] Snapshot 6/7/8-row layouts, selected row, empty results and launch-error state (`tests/fixtures/render/`)
+  - [x] Snapshot 6/7/8-row layouts, selected row, empty results, launch-error and light-palette states (`tests/fixtures/render/`)
   - [x] Cover rejection of fonts with no visible glyph outlines (the Cantarell-VF blank-glyph issue)
+  - [x] Verify the light palette keeps identical geometry and the dark palette/fixtures remain unchanged
+- [x] Pointer unit/live handler tests: logical row hit-testing across integer/fractional scales, hover/click/cancel/non-left/axis actions, panel-surface filtering, capability release/recycle, pending-launch duplicate suppression and synthetic click launch
+- [x] Ctrl+S light/dark palette toggle tests (non-repeating press, key-repeat ignored, query unchanged, live redraw)
 - [x] Parser fuzz/property tests for malformed `.desktop` files, invalid UTF-8, huge lines, weird IDs, malformed/mutated fonts and malformed PNG/theme data (`src/catalog.rs`, `src/ui/draw.rs`, `src/ui/icons.rs`)
 - [x] PNG icons decode and downscale row-by-row; parity tests compare streaming output byte-for-byte with full decode plus resize across RGB/RGBA/grayscale/alpha/palette/16-bit, equal-size, downscale and upscale cases, with interlaced/APNG fallback and truncated/oversized rejection
 - [x] Dedicated `dbus-run-session` integration suite (`scripts/test-dbus.sh`) for dispatcher/service activation, fallback exec, missing/malformed/rejected-auth buses, second resident, missing-bus and rejected-auth resident failures, Ping/GetMachineId/Introspect, unknown methods and non-absent activation errors
@@ -36,7 +39,7 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 ## 2. Input and UX compatibility
 
 - [x] `Alt+1`–`Alt+0` result shortcuts implemented and covered by keyboard/Wayland tests
-- [x] Decide pointer support for beta: out of scope for keyboard-only beta; click-result/click-outside are not implemented and the limitation is documented
+- [x] Pointer support for beta: `wl_pointer` hover highlighting, left-click result launch, click-outside dismissal through compositor focus loss, ignored non-left/scroll events, duplicate-launch suppression and clean seat capability cleanup; covered by unit and live Wayland handler tests and documented limits
 - [x] Test keyboard layouts: US, dead keys, compose, AltGr, non-Latin layouts (French, German, Russian), accents, numpad Enter, Escape and key repeat
 - [x] Verify modifier state resets correctly after focus loss (direct `KeyboardHandler::leave` regression)
 - [x] Font fallback for app names outside Cantarell coverage (accented, Cyrillic, Greek and CJK names), using bounded read-only system fallback fonts; deterministic fixture and host CJK checks in `src/ui/draw.rs`
@@ -78,16 +81,16 @@ Status is reconciled with [the authoritative TODO list](../todos.md) on December
 
 ## Useful beta polish
 
-- [x] Blinking caret and selection highlight (hover omitted because pointer support is out of scope)
+- [x] Blinking caret, selection highlight and pointer hover
 - [x] More keyboard shortcuts and clear error/empty-state copy (Alt+digit shortcuts plus editing shortcuts and tested empty/error states)
-- [ ] Light theme / system accent support (deferred to post-stable beta)
+- [x] Light palette toggled with `Ctrl+S` (default dark, warm-cream light palette sampled from the reference screenshot; same layout/geometry)
+- [ ] System accent / GTK theme integration (deferred to post-stable beta)
 
 ## Explicitly deferred to post-stable beta
 
-- Pointer support (hover, click-to-launch and click-outside dismissal) for the keyboard-only beta
 - `--version`, changelog, release notes and version/tag scheme
 - Checksummed source/binary release artifacts or a `.deb`
-- Light theme and system accent support
+- System accent / GTK theme integration (the fixed dark and light palettes are implemented)
 
 ## Explicitly out of scope for beta
 

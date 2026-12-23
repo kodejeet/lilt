@@ -27,8 +27,8 @@ use smithay_client_toolkit::{
             Connection, Proxy, QueueHandle,
             globals::{GlobalList, registry_queue_init},
             protocol::{
-                wl_data_device, wl_data_device_manager::DndAction, wl_keyboard, wl_output, wl_seat,
-                wl_shm, wl_surface,
+                wl_data_device, wl_data_device_manager::DndAction, wl_keyboard, wl_output,
+                wl_pointer, wl_seat, wl_shm, wl_surface,
             },
         },
         protocols::wp::{
@@ -43,6 +43,7 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
+        pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
         WaylandSurface,
@@ -184,6 +185,7 @@ enum KeyAction {
     LaunchResult(usize),
     LaunchLast,
     Paste,
+    ToggleTheme,
     Edited,
     SelectionChanged,
     CaretReset,
@@ -287,6 +289,13 @@ fn query_key_action(
                 KeyAction::Ignore
             } else {
                 KeyAction::Paste
+            };
+        }
+        if keysym == Keysym::s || keysym == Keysym::S {
+            return if repeat {
+                KeyAction::Ignore
+            } else {
+                KeyAction::ToggleTheme
             };
         }
     }
@@ -448,7 +457,10 @@ struct State {
     qh: QueueHandle<State>,
     loop_handle: LoopHandle<'static, State>,
     keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    pointer_pressed: Option<usize>,
     modifiers: Modifiers,
+    light: bool,
     caret_visible: bool,
     caret_timer: Option<calloop::RegistrationToken>,
     pending_paste: Option<calloop::RegistrationToken>,
@@ -477,6 +489,80 @@ fn visible_index(hits: &lilt::search::Hits, slot: usize) -> Option<usize> {
     hits.get(slot).copied().flatten()
 }
 
+/// Actions produced by one pointer event over the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerAction {
+    None,
+    Select(usize),
+    Launch(usize),
+}
+
+/// Map a surface-local pointer position to a visible result row. Geometry
+/// matches the selected-row rectangle in `draw::Renderer::render` (logical
+/// surface units, independent of the output scale factor).
+fn row_at_point(hits: &Hits, x: f32, y: f32) -> Option<usize> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let top = (HEADER + 1 + LIST_PAD) as f32;
+    if y < top {
+        return None;
+    }
+    let relative = y - top;
+    let slot = (relative / ROW as f32).floor() as usize;
+    if slot >= hits.iter().flatten().count() {
+        return None;
+    }
+    let within_row = relative - slot as f32 * ROW as f32;
+    if !(1.0..(ROW as f32 - 1.0)).contains(&within_row) {
+        return None;
+    }
+    if !(7.0..(WIDTH as f32 - 7.0)).contains(&x) {
+        return None;
+    }
+    Some(slot)
+}
+
+/// Pure pointer state transition: hover selects the row under the pointer,
+/// a left press remembers its row, and the matching left release launches it.
+/// Leaving the surface or releasing elsewhere cancels the press.
+fn pointer_action(
+    pressed: &mut Option<usize>,
+    hits: &Hits,
+    x: f32,
+    y: f32,
+    kind: &PointerEventKind,
+) -> PointerAction {
+    match kind {
+        PointerEventKind::Leave { .. } => {
+            *pressed = None;
+            PointerAction::None
+        }
+        PointerEventKind::Enter { .. } => {
+            *pressed = None;
+            row_at_point(hits, x, y).map_or(PointerAction::None, PointerAction::Select)
+        }
+        PointerEventKind::Motion { .. } => {
+            row_at_point(hits, x, y).map_or(PointerAction::None, PointerAction::Select)
+        }
+        PointerEventKind::Press { button, .. } if *button == BTN_LEFT => {
+            let target = row_at_point(hits, x, y);
+            *pressed = target;
+            target.map_or(PointerAction::None, PointerAction::Select)
+        }
+        PointerEventKind::Release { button, .. } if *button == BTN_LEFT => {
+            let target = row_at_point(hits, x, y);
+            match ((*pressed).take(), target) {
+                (Some(pressed_slot), Some(released_slot)) if pressed_slot == released_slot => {
+                    PointerAction::Launch(pressed_slot)
+                }
+                _ => PointerAction::None,
+            }
+        }
+        _ => PointerAction::None,
+    }
+}
+
 impl State {
     fn refresh_hits(&mut self) {
         self.selected = 0;
@@ -492,6 +578,7 @@ impl State {
         self.cancel_launch_listener();
         self.cancel_paste_listener();
         self.stop_caret_timer();
+        self.pointer_pressed = None;
         self.query.clear();
         self.query_selected = false;
         self.failed = false;
@@ -604,6 +691,7 @@ impl State {
         self.cancel_launch_listener();
         self.cancel_paste_listener();
         self.stop_caret_timer();
+        self.pointer_pressed = None;
         self.focus_lost();
         let Some(presented) = self.presented.take() else {
             return;
@@ -699,6 +787,16 @@ impl State {
             return;
         }
         self.selected = (self.selected as isize + step).rem_euclid(count as isize) as usize;
+        if let Err(error) = self.draw_surface() {
+            self.fail(error);
+        }
+    }
+
+    fn select_row(&mut self, slot: usize) {
+        if slot >= self.hits.iter().flatten().count() || self.selected == slot {
+            return;
+        }
+        self.selected = slot;
         if let Err(error) = self.draw_surface() {
             self.fail(error);
         }
@@ -890,6 +988,12 @@ impl State {
                     eprintln!("Lilt: {error}");
                 }
             }
+            KeyAction::ToggleTheme => {
+                self.light = !self.light;
+                if let Err(error) = self.draw_surface() {
+                    self.fail(error);
+                }
+            }
             KeyAction::Edited => self.edited(),
             KeyAction::SelectionChanged => {
                 self.stop_caret_timer();
@@ -923,6 +1027,7 @@ impl State {
             caret_visible,
             hits,
             selected,
+            light,
             failed: _,
             presented,
             #[cfg(feature = "probe")]
@@ -1002,6 +1107,7 @@ impl State {
             index: &*index,
             selected: *selected,
             message,
+            light: *light,
         };
 
         #[cfg(feature = "probe")]
@@ -1254,33 +1360,44 @@ impl SeatHandler for State {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability != Capability::Keyboard {
-            return;
-        }
-        if !self
-            .data_devices
-            .iter()
-            .any(|device| device.data().seat() == &seat)
-            && let Some(device) = self
-                .data_device_manager
-                .as_ref()
-                .map(|manager| manager.get_data_device(qh, &seat))
-        {
-            self.data_devices.push(device);
-        }
-        if self.keyboards.iter().any(|(known, _)| known == &seat) {
-            return;
-        }
-        let loop_handle = self.loop_handle.clone();
-        match self.seat_state.get_keyboard_with_repeat(
-            qh,
-            &seat,
-            None,
-            loop_handle,
-            Box::new(|state, _, event| state.handle_key(event, true)),
-        ) {
-            Ok(keyboard) => self.keyboards.push((seat, keyboard)),
-            Err(error) => eprintln!("Lilt: could not create keyboard: {error}"),
+        match capability {
+            Capability::Keyboard => {
+                if !self
+                    .data_devices
+                    .iter()
+                    .any(|device| device.data().seat() == &seat)
+                    && let Some(device) = self
+                        .data_device_manager
+                        .as_ref()
+                        .map(|manager| manager.get_data_device(qh, &seat))
+                {
+                    self.data_devices.push(device);
+                }
+                if self.keyboards.iter().any(|(known, _)| known == &seat) {
+                    return;
+                }
+                let loop_handle = self.loop_handle.clone();
+                match self.seat_state.get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    loop_handle,
+                    Box::new(|state, _, event| state.handle_key(event, true)),
+                ) {
+                    Ok(keyboard) => self.keyboards.push((seat, keyboard)),
+                    Err(error) => eprintln!("Lilt: could not create keyboard: {error}"),
+                }
+            }
+            Capability::Pointer => {
+                if self.pointers.iter().any(|(known, _)| known == &seat) {
+                    return;
+                }
+                match self.seat_state.get_pointer(qh, &seat) {
+                    Ok(pointer) => self.pointers.push((seat, pointer)),
+                    Err(error) => eprintln!("Lilt: could not create pointer: {error}"),
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1291,11 +1408,22 @@ impl SeatHandler for State {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Keyboard
-            && let Some(position) = self.keyboards.iter().position(|(known, _)| known == &seat)
-        {
-            let (_, keyboard) = self.keyboards.remove(position);
-            keyboard.release();
+        match capability {
+            Capability::Keyboard => {
+                if let Some(position) = self.keyboards.iter().position(|(known, _)| known == &seat)
+                {
+                    let (_, keyboard) = self.keyboards.remove(position);
+                    keyboard.release();
+                }
+            }
+            Capability::Pointer => {
+                if let Some(position) = self.pointers.iter().position(|(known, _)| known == &seat) {
+                    let (_, pointer) = self.pointers.remove(position);
+                    pointer.release();
+                    self.pointer_pressed = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1307,6 +1435,17 @@ impl SeatHandler for State {
             }
             keep
         });
+        let had_pointer = self.pointers.iter().any(|(known, _)| known == &seat);
+        self.pointers.retain(|(known, pointer)| {
+            let keep = known != &seat;
+            if !keep {
+                pointer.release();
+            }
+            keep
+        });
+        if had_pointer {
+            self.pointer_pressed = None;
+        }
         self.data_devices
             .retain(|device| device.data().seat() != &seat);
     }
@@ -1474,6 +1613,45 @@ impl KeyboardHandler for State {
     }
 }
 
+impl PointerHandler for State {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let Some(surface) = self
+            .presented
+            .as_ref()
+            .filter(|presented| presented.configured)
+            .map(|presented| presented.window.wl_surface().clone())
+        else {
+            return;
+        };
+        for event in events {
+            if event.surface != surface {
+                continue;
+            }
+            let action = pointer_action(
+                &mut self.pointer_pressed,
+                &self.hits,
+                event.position.0 as f32,
+                event.position.1 as f32,
+                &event.kind,
+            );
+            match action {
+                PointerAction::None => {}
+                PointerAction::Select(slot) => self.select_row(slot),
+                PointerAction::Launch(slot) => self.launch_slot(slot),
+            }
+            if self.presented.is_none() || self.fatal.is_some() {
+                break;
+            }
+        }
+    }
+}
+
 impl ShmHandler for State {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -1566,7 +1744,10 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         qh: qh.clone(),
         loop_handle: loop_handle.clone(),
         keyboards: Vec::new(),
+        pointers: Vec::new(),
+        pointer_pressed: None,
         modifiers: Modifiers::default(),
+        light: false,
         caret_visible: true,
         caret_timer: None,
         pending_paste: None,
@@ -1735,7 +1916,114 @@ mod tests {
             !ui.keyboards.is_empty(),
             "no keyboard on the first mapped frame"
         );
+        assert!(!ui.light, "dark theme must be the default");
+        ui.modifiers.ctrl = true;
+        key(&mut ui, Keysym::s, Some("s"), false);
+        assert!(ui.light, "Ctrl+S did not switch to the light palette");
+        assert!(ui.query.is_empty(), "Ctrl+S inserted text into the query");
+        key(&mut ui, Keysym::s, Some("s"), true);
+        assert!(ui.light, "Ctrl+S key repeat toggled the theme back");
+        key(&mut ui, Keysym::s, Some("s"), false);
+        assert!(!ui.light, "second Ctrl+S press did not restore dark");
+        ui.modifiers.ctrl = false;
         assert_eq!(ui.hits.iter().flatten().count(), 2);
+
+        // Pointer frames only affect the presented surface: hover selects the
+        // row under the logical pointer position, non-matching surfaces and
+        // cancelled or non-left clicks do nothing, and removing/re-adding the
+        // seat pointer capability releases and recreates the pointer cleanly.
+        assert!(
+            !ui.pointers.is_empty(),
+            "no pointer on the first mapped frame"
+        );
+        let pointer_surface = ui.presented.as_ref().unwrap().window.wl_surface().clone();
+        let other_surface = ui.compositor.create_surface(&ui.qh);
+        let pointer = ui.pointers[0].1.clone();
+        let conn = ui.conn.clone();
+        let qh = ui.qh.clone();
+        let row_y = |slot: usize| (HEADER + 1 + LIST_PAD) as f64 + (slot as f64 + 0.5) * ROW as f64;
+        PointerHandler::pointer_frame(
+            &mut ui,
+            &conn,
+            &qh,
+            &pointer,
+            &[PointerEvent {
+                surface: other_surface.clone(),
+                position: (WIDTH as f64 * 0.5, row_y(1)),
+                kind: PointerEventKind::Motion { time: 1 },
+            }],
+        );
+        assert_eq!(
+            ui.selected, 0,
+            "pointer event for another surface moved selection"
+        );
+        PointerHandler::pointer_frame(
+            &mut ui,
+            &conn,
+            &qh,
+            &pointer,
+            &[PointerEvent {
+                surface: pointer_surface.clone(),
+                position: (WIDTH as f64 * 0.5, row_y(1)),
+                kind: PointerEventKind::Motion { time: 2 },
+            }],
+        );
+        assert_eq!(ui.selected, 1, "hover did not select the pointed row");
+        PointerHandler::pointer_frame(
+            &mut ui,
+            &conn,
+            &qh,
+            &pointer,
+            &[PointerEvent {
+                surface: pointer_surface.clone(),
+                position: (WIDTH as f64 * 0.5, row_y(1)),
+                kind: PointerEventKind::Press {
+                    time: 3,
+                    button: BTN_LEFT,
+                    serial: 1,
+                },
+            }],
+        );
+        assert_eq!(ui.pointer_pressed, Some(1));
+        PointerHandler::pointer_frame(
+            &mut ui,
+            &conn,
+            &qh,
+            &pointer,
+            &[PointerEvent {
+                surface: pointer_surface.clone(),
+                position: (WIDTH as f64 * 0.5, 10.0),
+                kind: PointerEventKind::Release {
+                    time: 4,
+                    button: BTN_LEFT,
+                    serial: 2,
+                },
+            }],
+        );
+        assert!(ui.pointer_pressed.is_none() && ui.pending_launch.is_none());
+        PointerHandler::pointer_frame(
+            &mut ui,
+            &conn,
+            &qh,
+            &pointer,
+            &[PointerEvent {
+                surface: pointer_surface.clone(),
+                position: (WIDTH as f64 * 0.5, row_y(0)),
+                kind: PointerEventKind::Motion { time: 5 },
+            }],
+        );
+        assert_eq!(ui.selected, 0);
+        let seat = ui.pointers[0].0.clone();
+        let pointer_count = ui.pointers.len();
+        SeatHandler::remove_capability(&mut ui, &conn, &qh, seat.clone(), Capability::Pointer);
+        assert_eq!(ui.pointers.len(), pointer_count - 1);
+        SeatHandler::new_capability(&mut ui, &conn, &qh, seat.clone(), Capability::Pointer);
+        SeatHandler::new_capability(&mut ui, &conn, &qh, seat, Capability::Pointer);
+        assert_eq!(ui.pointers.len(), pointer_count);
+        other_surface.destroy();
+        events.dispatch(Duration::from_millis(20), &mut ui).unwrap();
+        assert!(ui.presented.is_some() && ui.fatal.is_none());
+
         key(&mut ui, Keysym::Up, None, false);
         assert_eq!(ui.selected, 1);
         // A repeated shortcut must not reset selection or clear a query.
@@ -1955,9 +2243,79 @@ mod tests {
         wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
         assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap().lines().count(),
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
             1,
             "rapid double Enter spawned more than one launch"
+        );
+
+        // Clicking a result selects and launches it; clicking again while the
+        // first launch worker is pending must not spawn a second helper.
+        std::fs::remove_file(root.join("gio")).unwrap();
+        let pointer_log = root.join("pointer.log");
+        std::fs::write(
+            root.join("gio"),
+            format!(
+                "#!/bin/sh\n/bin/sleep 0.2\n/bin/echo pointer >> '{}'\n",
+                pointer_log.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("gio"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        ui.present().unwrap();
+        wait(&mut ui, &mut events, |s| {
+            s.presented.as_ref().is_some_and(|p| p.mapped)
+        });
+        assert_eq!(ui.hits.iter().flatten().count(), 2);
+        let pointer_surface = ui.presented.as_ref().unwrap().window.wl_surface().clone();
+        let pointer = ui.pointers.first().expect("seat pointer").1.clone();
+        let conn = ui.conn.clone();
+        let qh = ui.qh.clone();
+        let x = WIDTH as f64 * 0.5;
+        let row_y = |slot: usize| (HEADER + 1 + LIST_PAD) as f64 + (slot as f64 + 0.5) * ROW as f64;
+        let click = |slot: usize, time: u32| {
+            [
+                PointerEvent {
+                    surface: pointer_surface.clone(),
+                    position: (x, row_y(slot)),
+                    kind: PointerEventKind::Press {
+                        time,
+                        button: BTN_LEFT,
+                        serial: time,
+                    },
+                },
+                PointerEvent {
+                    surface: pointer_surface.clone(),
+                    position: (x, row_y(slot)),
+                    kind: PointerEventKind::Release {
+                        time: time + 1,
+                        button: BTN_LEFT,
+                        serial: time + 1,
+                    },
+                },
+            ]
+        };
+        let events_first = click(1, 10);
+        PointerHandler::pointer_frame(&mut ui, &conn, &qh, &pointer, &events_first);
+        assert!(ui.pending_launch.is_some(), "click did not start a launch");
+        let events_second = click(0, 20);
+        PointerHandler::pointer_frame(&mut ui, &conn, &qh, &pointer, &events_second);
+        assert!(ui.pending_launch.is_some());
+        wait(&mut ui, &mut events, |s| s.pending_launch.is_none());
+        assert!(!ui.failed && ui.presented.is_none() && !ui.exit);
+        assert_eq!(
+            std::fs::read_to_string(&pointer_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "pointer click while pending spawned another launch"
         );
 
         // Opt-in live clipboard check for a private compositor session; it is
@@ -2650,6 +3008,233 @@ mod tests {
         assert_eq!(visible_index(&hits, 1), None);
         assert_eq!(visible_index(&hits, 2), Some(7));
         assert_eq!(visible_index(&hits, lilt::search::MAX_RESULTS), None);
+    }
+
+    #[test]
+    fn ctrl_s_toggles_theme_once_per_press_without_editing() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut query = String::from("editor");
+        let mut selected = true;
+        for keysym in [Keysym::s, Keysym::S] {
+            assert_eq!(
+                query_key_action(&mut query, &mut selected, ctrl, keysym, Some("s"), false),
+                KeyAction::ToggleTheme,
+                "{keysym:?}"
+            );
+            assert_eq!(
+                query_key_action(&mut query, &mut selected, ctrl, keysym, Some("s"), true),
+                KeyAction::Ignore,
+                "repeat {keysym:?}"
+            );
+        }
+        assert_eq!(query, "editor");
+        assert!(selected);
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                ctrl_alt,
+                Keysym::s,
+                Some("s"),
+                false
+            ),
+            KeyAction::Ignore
+        );
+        let plain = Modifiers::default();
+        selected = false;
+        assert_eq!(
+            query_key_action(
+                &mut query,
+                &mut selected,
+                plain,
+                Keysym::s,
+                Some("s"),
+                false
+            ),
+            KeyAction::Edited
+        );
+        assert_eq!(query, "editors");
+    }
+
+    fn pointer_hits(count: usize) -> Hits {
+        let mut hits = [None; MAX_RESULTS];
+        for (slot, entry) in hits.iter_mut().take(count).enumerate() {
+            *entry = Some(slot + 10);
+        }
+        hits
+    }
+
+    fn row_center(slot: usize) -> (f32, f32) {
+        let top = (HEADER + 1 + LIST_PAD) as f32;
+        let y = top + slot as f32 * ROW as f32 + ROW as f32 * 0.5;
+        (WIDTH as f32 * 0.5, y)
+    }
+
+    #[test]
+    fn pointer_hit_testing_matches_the_drawn_row_rectangles() {
+        let hits = pointer_hits(7);
+        let top = (HEADER + 1 + LIST_PAD) as f32;
+        for slot in 0..7 {
+            let y = top + slot as f32 * ROW as f32;
+            assert_eq!(row_at_point(&hits, 100.0, y + 0.5), None);
+            assert_eq!(row_at_point(&hits, 100.0, y + 1.0), Some(slot));
+            assert_eq!(row_at_point(&hits, 100.0, y + ROW as f32 * 0.5), Some(slot));
+            assert_eq!(row_at_point(&hits, 7.0, y + 2.0), Some(slot));
+            assert_eq!(
+                row_at_point(
+                    &hits,
+                    WIDTH as f32 - 7.0 - 0.01,
+                    y + ROW as f32 - 1.0 - 0.01
+                ),
+                Some(slot)
+            );
+            assert_eq!(row_at_point(&hits, 100.0, y + 0.999), None);
+            assert_eq!(row_at_point(&hits, 100.0, y + ROW as f32 - 1.0), None);
+        }
+        // Surface-local pointer coordinates stay logical at fractional and
+        // integer output scales, so a click on the same drawn row resolves to
+        // that row regardless of the scale used to rasterize its buffer.
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            for slot in 0..7 {
+                let logical = row_center(slot);
+                let physical_y = logical.1 * scale;
+                assert_eq!(
+                    row_at_point(&hits, logical.0, physical_y / scale),
+                    Some(slot),
+                    "scale {scale} slot {slot}"
+                );
+            }
+        }
+        assert_eq!(row_at_point(&hits, 100.0, top), None);
+        assert_eq!(row_at_point(&hits, 100.0, top - 1.0), None);
+        assert_eq!(row_at_point(&hits, 100.0, 10.0), None);
+        assert_eq!(
+            row_at_point(&hits, 100.0, top + 7.0 * ROW as f32 + 5.0),
+            None
+        );
+        assert_eq!(row_at_point(&hits, 6.99, top + 5.0), None);
+        assert_eq!(row_at_point(&hits, WIDTH as f32 - 7.0, top + 5.0), None);
+        assert_eq!(row_at_point(&hits, f32::NAN, top + 5.0), None);
+        assert_eq!(row_at_point(&hits, 100.0, f32::INFINITY), None);
+        assert_eq!(row_at_point(&pointer_hits(0), 100.0, top + 5.0), None);
+    }
+
+    #[test]
+    fn pointer_hover_press_release_and_cancel_actions() {
+        use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
+
+        let hits = pointer_hits(4);
+        let (x, y) = row_center(1);
+        let (_, y0) = row_center(0);
+        let (_, y2) = row_center(2);
+        let (_, y3) = row_center(3);
+        let mut pressed = None;
+        let enter = PointerEventKind::Enter { serial: 1 };
+        let leave = PointerEventKind::Leave { serial: 2 };
+        let motion = PointerEventKind::Motion { time: 3 };
+        let left_press = PointerEventKind::Press {
+            time: 4,
+            button: BTN_LEFT,
+            serial: 5,
+        };
+        let left_release = PointerEventKind::Release {
+            time: 6,
+            button: BTN_LEFT,
+            serial: 7,
+        };
+        let right_press = PointerEventKind::Press {
+            time: 8,
+            button: BTN_RIGHT,
+            serial: 9,
+        };
+        let right_release = PointerEventKind::Release {
+            time: 10,
+            button: BTN_RIGHT,
+            serial: 11,
+        };
+        let axis = PointerEventKind::Axis {
+            time: 12,
+            horizontal: Default::default(),
+            vertical: Default::default(),
+            source: None,
+        };
+
+        // Enter and motion hover-select rows without launching; leaving clears
+        // an in-progress press.
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y, &enter),
+            PointerAction::Select(1)
+        );
+        assert_eq!(pressed, None);
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y0, &motion),
+            PointerAction::Select(0)
+        );
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, 10.0, &motion),
+            PointerAction::None
+        );
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y2, &left_press),
+            PointerAction::Select(2)
+        );
+        assert_eq!(pressed, Some(2));
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y2, &left_release),
+            PointerAction::Launch(2)
+        );
+        assert_eq!(pressed, None);
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y2, &left_release),
+            PointerAction::None
+        );
+
+        // Releasing on another row or after leaving the panel cancels the click.
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y, &left_press),
+            PointerAction::Select(1)
+        );
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y2, &left_release),
+            PointerAction::None
+        );
+        assert_eq!(pressed, None);
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y, &left_press),
+            PointerAction::Select(1)
+        );
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y, &leave),
+            PointerAction::None
+        );
+        assert_eq!(pressed, None);
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y, &left_release),
+            PointerAction::None
+        );
+
+        // Non-left buttons and scroll axes never select or launch.
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y0, &right_press),
+            PointerAction::None
+        );
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y0, &right_release),
+            PointerAction::None
+        );
+        assert_eq!(
+            pointer_action(&mut pressed, &hits, x, y3, &axis),
+            PointerAction::None
+        );
+        assert_eq!(pressed, None);
     }
 
     #[test]
