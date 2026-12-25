@@ -128,9 +128,21 @@ detect_distro_family() {
         echo "unknown"
         return
     fi
-    local id="" id_like=""
-    id=$(awk -F= '/^ID=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release)
-    id_like=$(awk -F= '/^ID_LIKE=/{gsub(/"/,"",$2); print tolower($2)}' /etc/os-release)
+    local id="" id_like="" line val
+    while IFS= read -r line || [[ -n $line ]]; do
+        case "$line" in
+            ID=*)
+                val=${line#ID=}
+                val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+                id=${val,,}
+                ;;
+            ID_LIKE=*)
+                val=${line#ID_LIKE=}
+                val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+                id_like=${val,,}
+                ;;
+        esac
+    done < /etc/os-release
     local combined=" $id $id_like "
     case "$combined" in
         *" nixos "*) echo "nixos" ;;
@@ -147,19 +159,20 @@ detect_distro_family() {
 
 # Prints "<impl> <version>" (e.g. "glibc 2.39", "musl unknown", "unknown unknown").
 detect_libc() {
-    local out=""
+    local out="" first=""
     if command -v ldd >/dev/null 2>&1; then
         out=$(ldd --version 2>&1 || true)
-        if printf '%s\n' "$out" | grep -qi 'musl'; then
-            local mver
-            mver=$(printf '%s\n' "$out" | awk '/[Vv]ersion/ { print $2; exit }')
-            echo "musl ${mver:-unknown}"
+        if [[ ${out,,} == *musl* ]]; then
+            local mver="unknown"
+            if [[ $out =~ [Vv]ersion[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+                mver=${BASH_REMATCH[1]}
+            fi
+            echo "musl $mver"
             return
         fi
-        local gver
-        gver=$(printf '%s\n' "$out" | awk 'NR==1 && match($0, /[0-9]+\.[0-9]+/) { print substr($0, RSTART, RLENGTH); exit }')
-        if [[ -n $gver ]]; then
-            echo "glibc $gver"
+        IFS= read -r first <<< "$out" || true
+        if [[ $first =~ ([0-9]+\.[0-9]+) ]]; then
+            echo "glibc ${BASH_REMATCH[1]}"
             return
         fi
     fi
@@ -183,36 +196,43 @@ version_le() {
 elf_arch() {
     local file=$1
     command -v readelf >/dev/null 2>&1 || return 0
-    local hdr
+    local hdr line
     hdr=$(readelf -h "$file" 2>/dev/null || true)
     [[ -n $hdr ]] || return 0
-    printf '%s\n' "$hdr" | awk '/Machine:/ {
-        if ($0 ~ /X86-64/) print "x86_64";
-        else if ($0 ~ /AArch64/) print "aarch64";
-        else print $2;
-        exit
-    }'
+    while IFS= read -r line; do
+        if [[ $line == *Machine:* ]]; then
+            if [[ $line == *X86-64* ]]; then
+                echo "x86_64"
+            elif [[ $line == *AArch64* ]]; then
+                echo "aarch64"
+            else
+                line=${line#*Machine:}
+                line=${line#"${line%%[![:space:]]*}"}
+                echo "${line%%[[:space:]]*}"
+            fi
+            return 0
+        fi
+    done <<< "$hdr"
 }
 
 elf_max_glibc() {
     local file=$1
     command -v readelf >/dev/null 2>&1 || return 0
-    local info
+    local info line word v p1 p2 m1=0 m2=0 seen=0
     info=$(readelf --version-info --wide "$file" 2>/dev/null || true)
     [[ -n $info ]] || return 0
-    printf '%s\n' "$info" | awk '
-        /Name: GLIBC_[0-9]+\.[0-9]+/ {
-            for (i = 1; i <= NF; ++i) {
-                if ($i !~ /^GLIBC_[0-9]+\.[0-9]+/) continue
-                v = substr($i, 7)
-                split(v, p, ".")
-                if (!seen || p[1]+0 > m1 || (p[1]+0 == m1 && p[2]+0 > m2)) {
-                    m1 = p[1]+0; m2 = p[2]+0; best = m1 "." m2; seen = 1
-                }
-            }
-        }
-        END { if (seen) print best }
-    '
+    while IFS= read -r line; do
+        [[ $line == *"Name: GLIBC_"* ]] || continue
+        for word in $line; do
+            [[ $word =~ ^GLIBC_([0-9]+)\.([0-9]+) ]] || continue
+            p1=${BASH_REMATCH[1]}
+            p2=${BASH_REMATCH[2]}
+            if (( !seen || p1 > m1 || (p1 == m1 && p2 > m2) )); then
+                m1=$p1; m2=$p2; seen=1
+            fi
+        done
+    done <<< "$info"
+    (( seen )) && echo "$m1.$m2" || true
 }
 
 binary_compatible() {

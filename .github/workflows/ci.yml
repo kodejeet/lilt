@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -232,3 +235,85 @@ jobs:
             ./scripts/release.sh
       - name: Validate desktop entry
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
+
+  musl:
+    name: Portable x86-64 musl build (Alpine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify musl binaries without glibc symbols
+        run: |
+          docker build -f packaging/musl.Dockerfile --output type=local,dest=target/musl .
+          ./scripts/check-portable.sh target/musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musl-linux-x86_64
+          path: target/musl/
+          if-no-files-found: error
+
+  arm64-cross:
+    name: ARM64 (aarch64-unknown-linux-gnu) cross-compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install ARM64 cross-toolchain and libxkbcommon
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            libxkbcommon-dev:arm64 \
+            libxkbcommon0:arm64 \
+            xkb-data \
+            qemu-user \
+            binutils-aarch64-linux-gnu
+      - name: Cross-build with LILT_PORTABLE=1 and execute under qemu-aarch64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+          LILT_PORTABLE: "1"
+        run: |
+          cargo build --locked --release --target aarch64-unknown-linux-gnu --bins
+          readelf -h target/aarch64-unknown-linux-gnu/release/lilt-ui | grep -q 'AArch64'
+          qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/lilt --help
+          qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/lilt-ui --help
+
+  extended-matrix:
+    name: Extended distro and X11/Wayland matrix
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [portable, musl]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-linux-x86_64
+          path: target/portable
+      - uses: actions/download-artifact@v4
+        with:
+          name: musl-linux-x86_64
+          path: target/musl
+      - name: Run distribution container matrix
+        run: |
+          chmod +x target/portable/lilt target/portable/lilt-ui target/musl/lilt target/musl/lilt-ui
+          ./scripts/test-matrix-distros.sh
+      - name: Run headless Wayland smoke matrix (Sway, Labwc, Wayfire, Weston)
+        run: ./scripts/test-matrix-wayland.sh sway labwc wayfire weston
+      - name: Run X11 WM matrix (Openbox, i3, xfwm4, marco, muffin, kwin_x11, AwesomeWM, bspwm, dwm)
+        run: ./scripts/test-matrix-x11.sh openbox i3 xfce xfce-nocmp mate cinnamon kwin_x11 awesome bspwm dwm
+      - name: Verify matrix logs and repository invariants
+        run: ./scripts/verify-matrix.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility-matrix-results
+          path: target/matrix-results/

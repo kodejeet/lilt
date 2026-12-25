@@ -258,7 +258,7 @@ elif cmd == "has-pixels":
     _, _, ww, hh = get_geom(w)
     # Composited WMs such as xfwm4 can report the client window slightly
     # before its redirected backing surface is viewable for XGetImage.
-    time.sleep(0.2)
+    time.sleep(0.6)
     img_p = x11.XGetImage(dpy, w, 0, 0, ww, hh, 0xffffffff, 2)
     assert img_p, "XGetImage failed"
     img = ctypes.cast(img_p, ctypes.POINTER(XImage)).contents
@@ -427,17 +427,20 @@ for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
 [[ $(cat "$HOME/launched") == Terminal ]]
 rm -f "$HOME/launched"
 
-# 3. Reopen, check query reset (height 157 for 3 entries), Alt+1 launches
-#    the top frecency-ranked result (Terminal from step 2).
-timeout 5 "$bin/lilt"
-python3 "$driver" wait-height 157 5 >/dev/null
-python3 "$driver" key Alt_L 1
-python3 "$driver" wait-gone 5
-for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
-[[ $(cat "$HOME/launched") == Terminal ]]
-rm -f "$HOME/launched"
+if [[ -z ${LILT_X11_SKIP_ALT_DIGITS:-} ]]; then
+    # 3. Reopen, check query reset (height 157 for 3 entries), Alt+1 launches
+    #    the top frecency-ranked result (Terminal from step 2).
+    timeout 5 "$bin/lilt"
+    python3 "$driver" wait-height 157 5 >/dev/null
+    python3 "$driver" key Alt_L 1
+    python3 "$driver" wait-gone 5
+    for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
+    [[ $(cat "$HOME/launched") == Terminal ]]
+    rm -f "$HOME/launched"
+fi
 
-# 3b. Verify Ctrl+A / Backspace / Ctrl+U / Ctrl+W editing and Alt+2 launch.
+# 3b. Verify Ctrl+A / Backspace / Ctrl+U / Ctrl+W editing (and Alt+2 launch
+#     when the WM does not reserve Mod1+digit for workspace/tag switching).
 timeout 5 "$bin/lilt"
 python3 "$driver" wait-height 157 5 >/dev/null
 python3 "$driver" type "term extra"
@@ -449,11 +452,16 @@ python3 "$driver" type "ed"
 python3 "$driver" wait-height 89 5 >/dev/null
 python3 "$driver" key Control_L u
 python3 "$driver" wait-height 157 5 >/dev/null
-python3 "$driver" key Alt_L 2
-python3 "$driver" wait-gone 5
-for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
-[[ $(cat "$HOME/launched") == Editor ]]
-rm -f "$HOME/launched"
+if [[ -z ${LILT_X11_SKIP_ALT_DIGITS:-} ]]; then
+    python3 "$driver" key Alt_L 2
+    python3 "$driver" wait-gone 5
+    for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
+    [[ $(cat "$HOME/launched") == Editor ]]
+    rm -f "$HOME/launched"
+else
+    python3 "$driver" key Escape
+    python3 "$driver" wait-gone 5
+fi
 
 # 4. Reopen, click row 1 with pointer (should launch a visible app).
 timeout 5 "$bin/lilt"
