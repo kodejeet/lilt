@@ -3,6 +3,7 @@
   rustPlatform,
   pkg-config,
   libxkbcommon,
+  sqlite,
   waylandOnly ? false,
 }:
 
@@ -23,18 +24,25 @@ rustPlatform.buildRustPackage {
     pkg-config
   ];
 
+  # Nixpkgs' cargoUseSystemLibs hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1, so
+  # provide sqlite here to link cleanly against the Nix store's libsqlite3.
   buildInputs = [
     libxkbcommon
+    sqlite
   ];
 
   buildNoDefaultFeatures = waylandOnly;
   buildFeatures = lib.optionals waylandOnly [ "ui" ];
 
-  # Skip display-server/install integration tests that expect mutable FHS paths.
+  # Skip display-server/install/FHS-path tests that assume mutable /usr or /bin tools.
   checkFlags = [
     "--skip=ui::draw::tests::renderer_loads_a_visible_fixture_font"
     "--skip=ui::draw::tests::host_fallback_renders_cjk_when_a_system_font_is_available"
+    "--skip=ui::icons::tests::missing_converter_oversized_output_timeout_and_large_svg_are_bounded"
     "--skip=clean_install_upgrade_and_uninstall_preserve_modified_files"
+    "--skip=custom_prefix_check_dry_run_rollback_and_history_preservation"
+    "--skip=failed_helper_and_stale_entry_are_reported"
+    "--skip=terminal_launch_delegates_to_gio_and_reports_missing_terminal_helper"
   ];
 
   postInstall = ''

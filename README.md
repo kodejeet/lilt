@@ -163,7 +163,7 @@ Build reproducible artifacts from the portable binary pair (see [Portable x86-64
 | Debian / Ubuntu `.deb` | `lilt_<ver>-<rel>_amd64.deb` | Installs to `/usr/bin/`, `/usr/share/applications/`, `/usr/lib/systemd/user/lilt.service` (`ExecStart=/usr/bin/lilt-ui --resident`), and `/usr/share/doc/lilt/`. Depends only on `libc6 (>= 2.34)` and `libxkbcommon0`. |
 | Fedora / RHEL / openSUSE `.rpm` | [packaging/rpm/lilt.spec](packaging/rpm/lilt.spec) | Supports both `--define "lilt_prebuilt 1"` repackaging and source builds; requires `libxkbcommon.so.0()(64bit)`. |
 | Arch Linux / AUR | [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD), [packaging/arch/.SRCINFO](packaging/arch/.SRCINFO) | Builds from `lilt-<ver>.tar.gz` with `cargo build --locked --release` (optional `LILT_WAYLAND_ONLY=1`). Pin `sha256sums` from `SHA256SUMS` before publishing. |
-| NixOS / Nix | [flake.nix](flake.nix), [packaging/nix/package.nix](packaging/nix/package.nix) | Exposes `packages.<system>.lilt`, `packages.<system>.lilt-wayland-only`, `apps.<system>.default`, and `devShells.<system>.default`. |
+| NixOS / Nix | [flake.nix](flake.nix), [packaging/nix/package.nix](packaging/nix/package.nix) | Verified in `nixos/nix`: exposes `packages.<system>.lilt` (links Nix store `sqlite` per Nixpkgs' `cargoUseSystemLibs`), `packages.<system>.lilt-wayland-only`, `apps.<system>.default`, and `devShells.<system>.default`. |
 | Checksums | `target/dist/SHA256SUMS` | Sorted SHA-256 digests for all artifacts in `--out`. |
 
 None of the packages automatically modify desktop shortcuts, enable user services, or touch user configuration or SQLite launch history.
