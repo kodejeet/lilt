@@ -1,0 +1,11 @@
+**
+!Cargo.lock
+!Cargo.toml
+!build.rs
+!.cargo/
+!.cargo/config.toml
+!scripts/
+!scripts/release.sh
+!scripts/check-portable.sh
+!src/
+!src/**

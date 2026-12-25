@@ -3,14 +3,31 @@ set -eu
 cd "$(dirname "$0")/.."
 
 dest=target/release
+target=""
 unset LILT_PORTABLE
-if [ "$#" -eq 1 ] && [ "$1" = --portable ]; then
-    export LILT_PORTABLE=1
-    dest=target/portable
-elif [ "$#" -ne 0 ]; then
-    echo "Usage: ./scripts/release.sh [--portable]" >&2
-    exit 2
-fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --portable)
+            export LILT_PORTABLE=1
+            dest=target/portable
+            ;;
+        --target)
+            shift
+            [ "$#" -gt 0 ] || { echo "Missing argument for --target" >&2; exit 2; }
+            target=$1
+            ;;
+        -h|--help)
+            echo "Usage: ./scripts/release.sh [--portable] [--target <rust-triple>]"
+            exit 0
+            ;;
+        *)
+            echo "Usage: ./scripts/release.sh [--portable] [--target <rust-triple>]" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
 
 # Production release builds use nightly Rust's build-std so panic
 # immediate-abort removes unwinding metadata, backtrace symbolization and
@@ -27,17 +44,30 @@ if [ ! -d "$sysroot/lib/rustlib/src/rust/library" ]; then
     echo "Install it with: rustup component add rust-src --toolchain nightly" >&2
     exit 1
 fi
-target=$(rustc +nightly -vV | sed -n 's/^host: //p')
-if [ "$target" != x86_64-unknown-linux-gnu ]; then
-    echo "Size-optimized release builds currently support x86_64-unknown-linux-gnu only." >&2
-    exit 1
+if [ -z "$target" ]; then
+    target=$(rustc +nightly -vV | sed -n 's/^host: //p')
 fi
+case "$target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
+    *)
+        echo "Unsupported release target: $target" >&2
+        exit 1
+        ;;
+esac
 
 # Keep tiny-skia and ttf-parser at their speed-optimized levels in Cargo.toml;
 # only panic diagnostics, unwind tables and dead formatting are removed here.
-# The bundled rust-lld performs section GC and identical-code folding without
-# requiring a distribution lld or mold package.
-export RUSTFLAGS='-Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Zlocation-detail=none -Zfmt-debug=none -Clinker-features=+lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all'
+base_flags='-Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Zlocation-detail=none -Zfmt-debug=none -Clinker-features=+lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all'
+case "$target" in
+    *-musl)
+        # Link libxkbcommon.so.0 dynamically on Alpine/Void musl systems rather
+        # than requiring a static libxkbcommon.a archive.
+        export RUSTFLAGS="$base_flags -Ctarget-feature=-crt-static"
+        ;;
+    *)
+        export RUSTFLAGS="$base_flags"
+        ;;
+esac
 
 cargo +nightly build --locked --release --target "$target" \
     -Zbuild-std=std,panic_abort \

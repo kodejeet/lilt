@@ -3,6 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 
 with_service=0
+with_autostart=0
 check_only=0
 dry_run=0
 do_rollback=0
@@ -18,6 +19,7 @@ usage() {
     cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
   --with-service     Install the optional systemd user unit (never auto-enabled)
+  --with-autostart   Install an optional XDG autostart resident entry (for non-systemd sessions)
   --prefix DIR       Install under custom prefix (default: $HOME/.local)
   --bin-dir DIR      Override binary install directory
   --data-dir DIR     Override desktop-entry data directory
@@ -34,6 +36,7 @@ EOF
 while (( $# > 0 )); do
     case "$1" in
         --with-service) with_service=1 ;;
+        --with-autostart) with_autostart=1 ;;
         --prefix) LILT_PREFIX=$2; LILT_PREFIX_EXPLICIT=1; shift ;;
         --bin-dir) LILT_BIN_DIR=$2; shift ;;
         --data-dir) LILT_DATA_DIR=$2; shift ;;
@@ -134,12 +137,23 @@ if (( with_service )) && [[ -f $unit ]]; then
     fi
     rm -f -- "$unit_check"
 fi
+if (( with_autostart )) && [[ -f $autostart_file ]]; then
+    auto_check=$(mktemp)
+    render_autostart packaging/autostart/local.lilt.Launcher.desktop "$auto_check"
+    if ! same_contents "$auto_check" "$autostart_file"; then
+        rm -f -- "$auto_check"
+        echo "Modified autostart entry: $autostart_file" >&2
+        exit 1
+    fi
+    rm -f -- "$auto_check"
+fi
 
 if (( dry_run )); then
     report_environment
     printf 'Source binaries: %s\n' "$src_dir"
     printf 'Would install:   %s, %s, %s\n' "$binary" "$ui_binary" "$desktop"
     (( with_service )) && printf 'Would install:   %s\n' "$unit"
+    (( with_autostart )) && printf 'Would install:   %s\n' "$autostart_file"
     [[ -e $settings ]] && printf 'Would preserve:  %s\n' "$settings" || printf 'Would create:    %s\n' "$settings"
     printf 'Would preserve:  %s\n' "$history_db"
     exit 0
@@ -151,8 +165,8 @@ if ! has_libxkbcommon; then
     printf 'Warning: libxkbcommon.so.0 not found. Hint: %s\n' "$(hint_for_family "$family")" >&2
 fi
 
-if [[ -f $binary || -f $ui_binary || -f $desktop || ( $with_service -eq 1 && -f $unit ) ]]; then
-    save_backup "$with_service"
+if [[ -f $binary || -f $ui_binary || -f $desktop || ( $with_service -eq 1 && -f $unit ) || ( $with_autostart -eq 1 && -f $autostart_file ) ]]; then
+    save_backup "$with_service" "$with_autostart"
     rollback_ready=1
 else
     rollback_ready=0
@@ -163,8 +177,9 @@ tmp_desktop=$(mktemp -- "$desktop.XXXXXX")
 tmp_lilt=$(mktemp -- "$binary.XXXXXX")
 tmp_ui=$(mktemp -- "$ui_binary.XXXXXX")
 tmp_unit=""
+tmp_autostart=""
 cleanup_tmp() {
-    rm -f -- "$tmp_desktop" "$tmp_lilt" "$tmp_ui" ${tmp_unit:+"$tmp_unit"}
+    rm -f -- "$tmp_desktop" "$tmp_lilt" "$tmp_ui" ${tmp_unit:+"$tmp_unit"} ${tmp_autostart:+"$tmp_autostart"}
 }
 on_err() {
     cleanup_tmp
@@ -204,10 +219,18 @@ if (( with_service )); then
     chmod 0644 "$tmp_unit"
     mv -fT -- "$tmp_unit" "$unit"
     svc=$(detect_service_manager)
-    if [[ $svc == none ]]; then
-        echo "Installed systemd unit file; no systemctl found on this host."
+    if [[ $svc == none || $svc == openrc || $svc == runit || $svc == s6 ]]; then
+        echo "Installed systemd unit file; active service manager is $svc (consider --with-autostart or packaging/init/README.md)."
     else
         echo "Installed the optional unit without enabling it."
     fi
+fi
+if (( with_autostart )); then
+    mkdir -p -- "$(dirname -- "$autostart_file")"
+    tmp_autostart=$(mktemp -- "$autostart_file.XXXXXX")
+    render_autostart packaging/autostart/local.lilt.Launcher.desktop "$tmp_autostart"
+    chmod 0644 "$tmp_autostart"
+    mv -fT -- "$tmp_autostart" "$autostart_file"
+    echo "Installed optional XDG autostart entry at $autostart_file."
 fi
 printf 'Shortcut command: %s\n' "$binary"

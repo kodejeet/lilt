@@ -537,8 +537,9 @@ fn inspect(path: &Path, size: u32) -> Resolved {
 }
 
 fn icon_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = data_dirs()
-        .into_iter()
+    let dirs = data_dirs();
+    let mut roots: Vec<PathBuf> = dirs
+        .iter()
         .filter(|dir| dir.is_dir())
         .map(|dir| dir.join("icons"))
         .chain(
@@ -546,7 +547,12 @@ fn icon_roots() -> Vec<PathBuf> {
                 .map(|home| PathBuf::from(home).join(".icons"))
                 .filter(|dir| dir.is_dir()),
         )
-        .chain(std::iter::once(PathBuf::from("/usr/share/pixmaps")))
+        .chain(
+            dirs.iter()
+                .map(|dir| dir.join("pixmaps"))
+                .filter(|dir| dir.is_dir()),
+        )
+        .chain(std::iter::once(PathBuf::from("/usr/share/pixmaps")).filter(|dir| dir.is_dir()))
         .collect();
     roots.dedup();
     roots

@@ -54,6 +54,10 @@ impl Fixture {
                 &repo.join("packaging").join(file),
             );
         }
+        copy(
+            &Path::new(SOURCE).join("packaging/autostart/local.lilt.Launcher.desktop"),
+            &repo.join("packaging/autostart/local.lilt.Launcher.desktop"),
+        );
         write_binary(&repo.join("target/release/lilt"), "v1");
         write_binary(&repo.join("target/release/lilt-ui"), "v1-ui");
 
@@ -412,4 +416,43 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
         "results=6\n"
     );
     assert_eq!(fs::read_to_string(&history).unwrap(), "keep-history");
+}
+
+#[test]
+fn optional_xdg_autostart_installs_preserves_modifications_and_removes() {
+    let fixture = Fixture::new("autostart");
+    if fs::metadata(&fixture.root).unwrap().uid() == 0 {
+        eprintln!("skipping: install scripts intentionally refuse root");
+        return;
+    }
+    let autostart = fixture.config.join("autostart/local.lilt.Launcher.desktop");
+    let output = fixture.run("install.sh", &["--with-autostart"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = fs::read_to_string(&autostart).unwrap();
+    assert!(content.contains(&format!(
+        "Exec=\"{}\" --resident",
+        fixture.ui_binary().display()
+    )));
+
+    let output = fixture.run("uninstall.sh", &[]);
+    assert!(output.status.success());
+    assert!(!autostart.exists());
+
+    // Modified autostart entries are refused by install and kept by uninstall.
+    let output = fixture.run("install.sh", &["--with-autostart"]);
+    assert!(output.status.success());
+    fs::write(&autostart, "custom autostart\n").unwrap();
+    let output = fixture.run("install.sh", &["--with-autostart"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Modified autostart"));
+    let output = fixture.run("uninstall.sh", &[]);
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(&autostart).unwrap(),
+        "custom autostart\n"
+    );
 }

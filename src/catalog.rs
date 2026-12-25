@@ -39,8 +39,35 @@ pub fn data_dirs() -> Vec<PathBuf> {
     dirs.push(data_home);
     let data_system = env::var_os("XDG_DATA_DIRS")
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    dirs.extend(env::split_paths(&data_system).filter(|path| !path.as_os_str().is_empty()));
+        .map(PathBuf::from);
+    if let Some(system) = data_system {
+        dirs.extend(env::split_paths(&system).filter(|path| !path.as_os_str().is_empty()));
+    } else {
+        // Default per XDG Base Directory Specification, plus standard NixOS
+        // and Flatpak export directories when XDG_DATA_DIRS is unset.
+        dirs.extend([
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share"),
+        ]);
+        for extra in [
+            home.join(".nix-profile/share"),
+            home.join(".local/share/flatpak/exports/share"),
+            PathBuf::from("/var/lib/flatpak/exports/share"),
+            PathBuf::from("/run/current-system/sw/share"),
+        ] {
+            if extra.is_dir() && !dirs.contains(&extra) {
+                dirs.push(extra);
+            }
+        }
+        if let Some(user) = env::var_os("USER").filter(|u| !u.is_empty()) {
+            let per_user = PathBuf::from("/etc/profiles/per-user")
+                .join(user)
+                .join("share");
+            if per_user.is_dir() && !dirs.contains(&per_user) {
+                dirs.push(per_user);
+            }
+        }
+    }
     dirs
 }
 
@@ -272,6 +299,9 @@ fn executable_in_path(name: &str, path_dirs: &[PathBuf]) -> bool {
 struct ParsedEntry {
     app: App,
     dbus_activatable: bool,
+    exec: String,
+    path: String,
+    terminal: bool,
 }
 
 fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
@@ -282,7 +312,9 @@ fn read_entry(path: &Path, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
 fn parse_entry(text: &str, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
     let mut section = "";
     let mut kind = None;
-    let mut has_exec = false;
+    let mut exec_raw = String::new();
+    let mut working_dir = String::new();
+    let mut terminal = false;
     let mut dbus = false;
     let mut hidden = false;
     let mut no_display = false;
@@ -319,7 +351,9 @@ fn parse_entry(text: &str, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
         let key = key.trim();
         let value = value.trim();
         match key {
-            "Exec" => has_exec = !value.is_empty(),
+            "Exec" => exec_raw = value.to_owned(),
+            "Path" => working_dir = unescape(value),
+            "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
             "DBusActivatable" => dbus = value.eq_ignore_ascii_case("true"),
             "Type" => kind = Some(unescape(value)),
             "Name" => name = Some(unescape(value)),
@@ -347,7 +381,11 @@ fn parse_entry(text: &str, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
         }
     }
 
-    if kind.as_deref() != Some("Application") || hidden || no_display || !(has_exec || dbus) {
+    if kind.as_deref() != Some("Application")
+        || hidden
+        || no_display
+        || !(!exec_raw.is_empty() || dbus)
+    {
         return None;
     }
     let listed = |list: &str| {
@@ -374,6 +412,9 @@ fn parse_entry(text: &str, id: &str, catalog: &Catalog) -> Option<ParsedEntry> {
             icon: icon.map(String::into_boxed_str),
         },
         dbus_activatable: dbus,
+        exec: exec_raw,
+        path: working_dir,
+        terminal,
     })
 }
 
@@ -521,10 +562,189 @@ fn activate_via_dbus(
     run_helper("gdbus", &args, None)
 }
 
+/// Parse a desktop-entry `Exec=` value into argv strictly without invoking a
+/// shell. Handles freedesktop double-quoting, backslash escaping, and field
+/// codes (`%%`, `%c`, `%k`, `%i`; file/URL codes `%f/%F/%u/%U/%d/%D/%n/%N/%v/%m`
+/// are omitted because Lilt launches applications without arguments).
+fn parse_desktop_exec(
+    raw: &str,
+    desktop_path: &Path,
+    name: &str,
+    icon: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => in_quotes = false,
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                }
+                '%' => {
+                    if let Some(code) = chars.next() {
+                        match code {
+                            '%' => current.push('%'),
+                            'c' => current.push_str(name),
+                            'k' => current.push_str(&desktop_path.to_string_lossy()),
+                            // Drop %f/%F/%u/%U and deprecated codes.
+                            _ => {}
+                        }
+                    }
+                }
+                other => current.push(other),
+            }
+            continue;
+        }
+        match c {
+            ' ' | '\t' => {
+                if in_arg {
+                    if !current.is_empty() {
+                        argv.push(std::mem::take(&mut current));
+                    }
+                    in_arg = false;
+                }
+            }
+            '"' => {
+                in_quotes = true;
+                in_arg = true;
+            }
+            '\\' => {
+                in_arg = true;
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            '%' => {
+                if let Some(code) = chars.next() {
+                    match code {
+                        '%' => {
+                            in_arg = true;
+                            current.push('%');
+                        }
+                        'c' => {
+                            in_arg = true;
+                            current.push_str(name);
+                        }
+                        'k' => {
+                            in_arg = true;
+                            current.push_str(&desktop_path.to_string_lossy());
+                        }
+                        'i' => {
+                            if let Some(icon_name) = icon.filter(|s| !s.is_empty()) {
+                                if in_arg && !current.is_empty() {
+                                    argv.push(std::mem::take(&mut current));
+                                    in_arg = false;
+                                }
+                                argv.push("--icon".to_owned());
+                                argv.push(icon_name.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other => {
+                in_arg = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if in_arg && !current.is_empty() {
+        argv.push(current);
+    }
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// Fallback launcher used only when `gio` is not installed (for example on
+/// minimal Alpine, Void, musl, or Nix environments). Never passes `Exec=` or
+/// query text through a shell.
+fn launch_exec_direct(
+    entry: &ParsedEntry,
+    desktop_path: &Path,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let argv = parse_desktop_exec(
+        &entry.exec,
+        desktop_path,
+        &entry.app.name,
+        entry.app.icon.as_deref(),
+    )
+    .ok_or_else(|| "Desktop entry has no valid Exec command.".to_owned())?;
+    let mut command = if entry.terminal {
+        if let Some(term_exec) = executable_path("xdg-terminal-exec") {
+            let mut cmd = Command::new(term_exec);
+            cmd.args(&argv);
+            cmd
+        } else if let Some(term) = env::var_os("TERMINAL")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| executable_path(&v.to_string_lossy()))
+        {
+            let mut cmd = Command::new(term);
+            cmd.arg("-e").args(&argv);
+            cmd
+        } else {
+            return Err(
+                "Could not start gio launch and no terminal helper (xdg-terminal-exec or $TERMINAL) is available for Terminal=true."
+                    .to_owned(),
+            );
+        }
+    } else {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        cmd
+    };
+    if !entry.path.is_empty() && Path::new(&entry.path).is_dir() {
+        command.current_dir(&entry.path);
+    }
+    command
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID");
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not start gio launch or {}: {error}", argv[0]))
+}
+
+fn executable_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |path: &Path| {
+        fs::metadata(path)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if name.contains('/') {
+        let path = PathBuf::from(name);
+        return is_exec(&path).then_some(path);
+    }
+    env::var_os("PATH")
+        .map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| is_exec(path))
+}
+
 /// Resolve the selected desktop ID again at dispatch. D-Bus-activatable
 /// applications are activated over the session bus without letting the helper
 /// exit before the call is delivered; everything else is handed to
-/// `gio launch`. Exec fields and query text never reach a shell here.
+/// `gio launch`, with a direct shell-free `Exec=` fallback only when `gio` is
+/// absent. Exec fields and query text never reach a shell here.
 pub fn launch(app: &App) -> Result<(), String> {
     launch_with_token(app, None)
 }
@@ -558,7 +778,16 @@ pub fn launch_with_token(app: &App, token: Option<&str>) -> Result<(), String> {
         }
     }
     let args = [OsStr::new("launch"), path.as_os_str()];
-    run_helper("gio", &args, token).map_err(|error| helper_failure("gio launch", error))
+    match run_helper("gio", &args, token) {
+        Ok(()) => Ok(()),
+        Err(HelperError::Spawn(error)) if error.kind() == ErrorKind::NotFound => {
+            if current.exec.is_empty() {
+                return Err(helper_failure("gio launch", HelperError::Spawn(error)));
+            }
+            launch_exec_direct(&current, &path, token)
+        }
+        Err(error) => Err(helper_failure("gio launch", error)),
+    }
 }
 
 #[cfg(test)]
@@ -757,5 +986,41 @@ mod tests {
         fs::write(&max_line, data).unwrap();
         assert!(read_entry(&max_line, "max.desktop", &catalog).is_some());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn desktop_exec_parser_handles_quotes_escapes_and_field_codes_without_shell() {
+        let desktop = Path::new("/tmp/apps/demo.desktop");
+        assert_eq!(
+            parse_desktop_exec(
+                r#"my-app --name="Hello World" %U --title %c %% --file %k %i"#,
+                desktop,
+                "Demo",
+                Some("demo-icon")
+            ),
+            Some(vec![
+                "my-app".into(),
+                "--name=Hello World".into(),
+                "--title".into(),
+                "Demo".into(),
+                "%".into(),
+                "--file".into(),
+                "/tmp/apps/demo.desktop".into(),
+                "--icon".into(),
+                "demo-icon".into(),
+            ])
+        );
+        assert_eq!(
+            parse_desktop_exec(r#"env "FOO=a\"b" bar\ baz"#, desktop, "Demo", None),
+            Some(vec!["env".into(), "FOO=a\"b".into(), "bar baz".into()])
+        );
+        assert_eq!(
+            parse_desktop_exec("\"unterminated", desktop, "Demo", None),
+            None
+        );
+        assert_eq!(
+            parse_desktop_exec("   %u %F  ", desktop, "Demo", None),
+            None
+        );
     }
 }

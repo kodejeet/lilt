@@ -65,5 +65,15 @@ if [[ -f $unit ]]; then
         echo "Keeping modified unit: $unit" >&2
     fi
 fi
+if [[ -f $autostart_file ]]; then
+    auto_check=$(mktemp)
+    render_autostart packaging/autostart/local.lilt.Launcher.desktop "$auto_check"
+    if same_contents "$auto_check" "$autostart_file"; then
+        rm -f -- "$auto_check" "$autostart_file"
+    else
+        rm -f -- "$auto_check"
+        echo "Keeping modified autostart entry: $autostart_file" >&2
+    fi
+fi
 rm -f -- "$binary" "$ui_binary" "$desktop"
 printf 'Retained your settings at %s and history at %s. Remove any manual shortcut from your desktop settings.\n' "$settings" "$history_db"

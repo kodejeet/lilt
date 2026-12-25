@@ -32,7 +32,11 @@ const MAX_FALLBACK_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FALLBACK_FONTS: usize = 6;
 const FALLBACK_FONT_PATHS: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/TTF/NotoSans-Regular.ttf",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
@@ -40,6 +44,9 @@ const FALLBACK_FONT_PATHS: &[&str] = &[
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
     "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
 ];
 /// A fallback font is useful when it parses and maps at least one script
 /// sample, even if it has no Latin letters (for example a CJK-only collection).
@@ -398,9 +405,18 @@ impl Renderer {
         }
         candidates.extend([
             PathBuf::from("/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf"),
+            PathBuf::from("/usr/share/fonts/cantarell/Cantarell-VF.otf"),
             PathBuf::from("/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/adwaita/AdwaitaSans-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/TTF/NotoSans-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/liberation/LiberationSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/TTF/LiberationSans-Regular.ttf"),
         ]);
         Self::discover(&candidates, || {
             super::helper::query(

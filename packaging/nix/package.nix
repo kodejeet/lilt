@@ -41,8 +41,10 @@ rustPlatform.buildRustPackage {
     "--skip=ui::icons::tests::missing_converter_oversized_output_timeout_and_large_svg_are_bounded"
     "--skip=clean_install_upgrade_and_uninstall_preserve_modified_files"
     "--skip=custom_prefix_check_dry_run_rollback_and_history_preservation"
+    "--skip=optional_xdg_autostart_installs_preserves_modifications_and_removes"
     "--skip=failed_helper_and_stale_entry_are_reported"
     "--skip=terminal_launch_delegates_to_gio_and_reports_missing_terminal_helper"
+    "--skip=missing_gio_uses_direct_exec_fallback_and_reports_errors"
   ];
 
   postInstall = ''
@@ -52,6 +54,8 @@ rustPlatform.buildRustPackage {
     substitute packaging/lilt.service "$out/lib/systemd/user/lilt.service" \
       --replace-fail "ExecStart=%h/.local/bin/lilt-ui --resident" "ExecStart=$out/bin/lilt-ui --resident"
     install -Dm644 packaging/config "$out/share/doc/lilt/config.example"
+    install -Dm644 packaging/autostart/local.lilt.Launcher.desktop \
+      "$out/share/doc/lilt/autostart.desktop.example"
     install -Dm644 README.md "$out/share/doc/lilt/README.md"
     install -Dm644 LICENSE "$out/share/licenses/lilt/LICENSE"
     install -Dm644 THIRD_PARTY_NOTICES.md "$out/share/licenses/lilt/THIRD_PARTY_NOTICES.md"

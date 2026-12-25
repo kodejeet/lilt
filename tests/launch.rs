@@ -344,34 +344,65 @@ fn dbus_activation_uses_gdbus_and_falls_back_when_needed() {
 }
 
 #[test]
-fn missing_gio_reports_clear_error() {
-    if env::var_os("LILT_NO_GIO_TEST").is_some() {
+fn missing_gio_uses_direct_exec_fallback_and_reports_errors() {
+    if let Some(mode) = env::var_os("LILT_NO_GIO_TEST") {
         let apps = lilt::catalog::discover();
         assert_eq!(apps.len(), 1);
-        let error = lilt::catalog::launch(&apps[0]).expect_err("missing gio must fail");
-        assert!(
-            error.contains("Could not start gio launch"),
-            "missing gio error is unclear: {error}"
-        );
+        match mode.to_str().unwrap() {
+            "direct" => {
+                lilt::catalog::launch(&apps[0]).expect("direct Exec fallback works without gio");
+            }
+            "missing-bin" => {
+                let error = lilt::catalog::launch(&apps[0])
+                    .expect_err("missing target executable must fail");
+                assert!(
+                    error.contains("Could not start gio launch"),
+                    "missing gio fallback error is unclear: {error}"
+                );
+            }
+            "missing-terminal" => {
+                let error = lilt::catalog::launch(&apps[0])
+                    .expect_err("Terminal=true without gio or terminal helper must fail");
+                assert!(
+                    error.to_ascii_lowercase().contains("terminal"),
+                    "missing terminal error is unclear: {error}"
+                );
+            }
+            other => panic!("unknown mode {other}"),
+        }
         return;
     }
-    let root = root("no-gio");
-    let apps = root.join("applications");
-    fs::create_dir_all(&apps).unwrap();
-    fs::write(
-        apps.join("test.desktop"),
+    let run_case = |mode: &str, desktop: &str| {
+        let root = root(&format!("no-gio-{mode}"));
+        let apps = root.join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(apps.join("test.desktop"), desktop).unwrap();
+        let empty_path = root.join("empty-path");
+        fs::create_dir_all(&empty_path).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "missing_gio_uses_direct_exec_fallback_and_reports_errors",
+            ])
+            .env("LILT_NO_GIO_TEST", mode)
+            .env("PATH", &empty_path)
+            .env_remove("TERMINAL")
+            .env("XDG_DATA_HOME", &root)
+            .env("XDG_DATA_DIRS", root.join("empty"))
+            .status();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.unwrap().success(), "mode {mode} failed");
+    };
+    run_case(
+        "direct",
         "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\n",
-    )
-    .unwrap();
-    let empty_path = root.join("empty-path");
-    fs::create_dir_all(&empty_path).unwrap();
-    let status = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "missing_gio_reports_clear_error"])
-        .env("LILT_NO_GIO_TEST", "1")
-        .env("PATH", &empty_path)
-        .env("XDG_DATA_HOME", &root)
-        .env("XDG_DATA_DIRS", root.join("empty"))
-        .status();
-    fs::remove_dir_all(root).unwrap();
-    assert!(status.unwrap().success());
+    );
+    run_case(
+        "missing-bin",
+        "[Desktop Entry]\nType=Application\nName=Test\nExec=/nonexistent/lilt-missing-bin\n",
+    );
+    run_case(
+        "missing-terminal",
+        "[Desktop Entry]\nType=Application\nName=Test\nExec=/bin/true\nTerminal=true\n",
+    );
 }

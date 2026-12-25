@@ -28,11 +28,12 @@ desktop=$data/applications/local.lilt.Launcher.desktop
 settings=$config/lilt/config
 history_db=$state/lilt/history.sqlite3
 unit=$unit_dir/lilt.service
+autostart_file=$config/autostart/local.lilt.Launcher.desktop
 backup_dir=$state/lilt/install-backup
 
 validate_paths() {
     local path
-    for path in "$binary" "$ui_binary" "$desktop" "$settings" "$unit"; do
+    for path in "$binary" "$ui_binary" "$desktop" "$settings" "$unit" "$autostart_file"; do
         if [[ $path != /* || -L $path || ( -e $path && ! -f $path ) ]]; then
             printf 'Refusing unsafe path: %s\n' "$path" >&2
             exit 1
@@ -49,7 +50,7 @@ same_contents() {
 # Refuse to overwrite or remove files owned by a system package manager.
 check_package_owner() {
     local path
-    for path in "$binary" "$ui_binary" "$desktop" "$unit"; do
+    for path in "$binary" "$ui_binary" "$desktop" "$unit" "$autostart_file"; do
         [[ -e $path ]] || continue
         if command -v dpkg >/dev/null 2>&1 && dpkg -S -- "$path" >/dev/null 2>&1; then
             printf 'Refusing to modify %s: owned by a dpkg package. Use apt/dpkg to upgrade or remove it.\n' "$path" >&2
@@ -61,6 +62,18 @@ check_package_owner() {
         fi
         if command -v pacman >/dev/null 2>&1 && pacman -Qo -- "$path" >/dev/null 2>&1; then
             printf 'Refusing to modify %s: owned by a pacman package. Use pacman to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v apk >/dev/null 2>&1 && apk info --who-owns "$path" >/dev/null 2>&1; then
+            printf 'Refusing to modify %s: owned by an apk package. Use apk to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v xbps-query >/dev/null 2>&1 && [[ -n $(xbps-query -o "$path" 2>/dev/null || true) ]]; then
+            printf 'Refusing to modify %s: owned by an XBPS package. Use xbps to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v qfile >/dev/null 2>&1 && qfile -q "$path" >/dev/null 2>&1; then
+            printf 'Refusing to modify %s: owned by a Portage package. Use emerge to upgrade or remove it.\n' "$path" >&2
             exit 1
         fi
     done
@@ -121,6 +134,9 @@ detect_distro_family() {
     local combined=" $id $id_like "
     case "$combined" in
         *" nixos "*) echo "nixos" ;;
+        *" alpine "*) echo "alpine" ;;
+        *" void "*) echo "void" ;;
+        *" gentoo "*) echo "gentoo" ;;
         *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*) echo "debian" ;;
         *" fedora "*|*" rhel "*|*" centos "*|*" almalinux "*|*" rocky "*) echo "fedora" ;;
         *" suse "*|*" opensuse "*|*" sles "*) echo "opensuse" ;;
@@ -240,6 +256,12 @@ detect_service_manager() {
         else
             echo "systemd-inactive"
         fi
+    elif command -v rc-service >/dev/null 2>&1 || command -v openrc >/dev/null 2>&1; then
+        echo "openrc"
+    elif command -v sv >/dev/null 2>&1 && [[ -d /etc/sv || -d /var/service ]]; then
+        echo "runit"
+    elif command -v s6-svscan >/dev/null 2>&1; then
+        echo "s6"
     else
         echo "none"
     fi
@@ -252,8 +274,11 @@ hint_for_family() {
         fedora) echo "sudo dnf install libxkbcommon glib2 fontconfig dejavu-sans-fonts librsvg2-tools dbus" ;;
         opensuse) echo "sudo zypper install libxkbcommon0 glib2-tools fontconfig dejavu-fonts rsvg-convert dbus-1" ;;
         arch) echo "sudo pacman -S libxkbcommon glib2 fontconfig ttf-dejavu librsvg dbus" ;;
+        alpine) echo "sudo apk add libxkbcommon fontconfig ttf-dejavu dbus (optional: glib librsvg)" ;;
+        void) echo "sudo xbps-install libxkbcommon fontconfig dejavu-fonts-ttf dbus (optional: glib librsvg)" ;;
+        gentoo) echo "emerge x11-libs/libxkbcommon media-libs/fontconfig media-fonts/dejavu sys-apps/dbus" ;;
         nixos) echo "Use flake.nix / nix develop or add libxkbcommon, glib, fontconfig, librsvg, and dbus" ;;
-        *) echo "Install libxkbcommon.so.0, gio/gdbus (GLib), fontconfig, a sans-serif font, dbus, and optionally rsvg-convert" ;;
+        *) echo "Install libxkbcommon.so.0, fontconfig, a sans-serif font, dbus, and optionally gio/gdbus/rsvg-convert" ;;
     esac
 }
 
@@ -270,11 +295,15 @@ report_environment() {
     printf 'Architecture:    %s\n' "$host_arch"
     printf 'Libc:            %s %s\n' "$libc_impl" "$libc_ver"
     printf 'Distro family:   %s\n' "$family"
+    if [[ -e /run/ostree-booted ]]; then
+        printf 'Immutable root:  ostree (recommend per-user ~/.local install)\n'
+    fi
     printf 'Service manager: %s\n' "$svc"
     printf 'Target prefix:   %s\n' "${prefix:-$HOME/.local}"
     printf 'Bin directory:   %s\n' "$bin_dir"
     printf 'Desktop entry:   %s\n' "$desktop"
     printf 'Systemd unit:    %s\n' "$unit"
+    printf 'Autostart entry: %s\n' "$autostart_file"
     printf 'User config:     %s\n' "$settings"
     printf 'Launch history:  %s\n' "$history_db"
 
@@ -310,8 +339,23 @@ render_unit() {
     fi
 }
 
+render_autostart() {
+    local template=$1
+    local out=$2
+    local line
+    : > "$out"
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == Exec=* ]]; then
+            printf 'Exec="%s" --resident\n' "$ui_binary" >> "$out"
+        else
+            printf '%s\n' "$line" >> "$out"
+        fi
+    done < "$template"
+}
+
 save_backup() {
     local include_unit=$1
+    local include_autostart=${2:-0}
     rm -rf -- "$backup_dir"
     mkdir -p -- "$backup_dir"
     local manifest="$backup_dir/manifest"
@@ -329,7 +373,12 @@ save_backup() {
         cp -p -- "$unit" "$backup_dir/unit"
         printf 'unit=%s\n' "$unit" >> "$manifest"
     fi
+    if (( include_autostart )) && [[ -f $autostart_file ]]; then
+        cp -p -- "$autostart_file" "$backup_dir/autostart"
+        printf 'autostart=%s\n' "$autostart_file" >> "$manifest"
+    fi
     printf 'include_unit=%d\n' "$include_unit" >> "$manifest"
+    printf 'include_autostart=%d\n' "$include_autostart" >> "$manifest"
     printf 'settings_path=%s\n' "$settings" >> "$manifest"
 }
 
@@ -340,7 +389,7 @@ restore_backup() {
         return 1
     fi
     local restored=0 key target tmp
-    local saw_binary=0 saw_ui=0 saw_desktop=0 saw_unit=0 include_unit=0
+    local saw_binary=0 saw_ui=0 saw_desktop=0 saw_unit=0 saw_autostart=0 include_unit=0 include_autostart=0
     while IFS='=' read -r key target; do
         case "$key" in
             binary)
@@ -371,7 +420,15 @@ restore_backup() {
                 mv -fT -- "$tmp" "$target"
                 saw_unit=1; restored=1
                 ;;
+            autostart)
+                mkdir -p -- "$(dirname -- "$target")"
+                tmp=$(mktemp -- "$target.rollback.XXXXXX")
+                cp -p -- "$backup_dir/autostart" "$tmp"
+                mv -fT -- "$tmp" "$target"
+                saw_autostart=1; restored=1
+                ;;
             include_unit) include_unit=$target ;;
+            include_autostart) include_autostart=$target ;;
         esac
     done < "$manifest"
     (( saw_binary )) || rm -f -- "$binary"
@@ -379,6 +436,9 @@ restore_backup() {
     (( saw_desktop )) || rm -f -- "$desktop"
     if (( include_unit )) && (( ! saw_unit )); then
         rm -f -- "$unit"
+    fi
+    if (( include_autostart )) && (( ! saw_autostart )); then
+        rm -f -- "$autostart_file"
     fi
     if (( ! restored )); then
         echo "Backup manifest did not restore any files (fresh install rolled back)." >&2

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lilt (Resident)
+Comment=Keep the Lilt application index warm in memory
+Exec=lilt-ui --resident
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
