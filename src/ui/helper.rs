@@ -19,6 +19,7 @@ pub fn capture(command: &mut Command, max_output: usize, timeout: Duration) -> O
     let deadline = Instant::now().checked_add(timeout)?;
     let mut child = command
         .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

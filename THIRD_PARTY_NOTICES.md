@@ -4,7 +4,7 @@ Lilt is released under the MIT License; see [LICENSE](LICENSE).
 
 The `lilt` dispatcher is built from the Rust standard library. The `lilt-ui`
 binary statically includes code from the third-party Rust crates used by UI and
-resident builds, including bundled SQLite. All 74 locked third-party crates in
+resident builds, including bundled SQLite. All 77 locked third-party crates in
 `Cargo.lock` (normal, build and development dependencies, including platform-
 specific crates that may not be linked on Linux) are listed here so source builds
 and redistributed binaries carry the same notices. The versions match `Cargo.lock`.
@@ -52,6 +52,7 @@ See <https://www.sqlite.org/copyright.html>.
 | `fallible-iterator` | 0.3.0 | MIT OR Apache-2.0 | Copyright (c) 2015 The rust-openssl-verify Developers<br>authors: Steven Fackler <sfackler@gmail.com> | https://github.com/sfackler/rust-fallible-iterator |
 | `fallible-streaming-iterator` | 0.1.9 | MIT OR Apache-2.0 | Copyright (c) 2016 The fallible-streaming-iterator Developers<br>authors: Steven Fackler <sfackler@gmail.com> | https://github.com/sfackler/fallible-streaming-iterator |
 | `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | authors: The image-rs Developers | https://github.com/image-rs/fdeflate |
+| `gethostname` | 1.1.0 | Apache-2.0 | authors: Sebastian Wiesner <sebastian@swsnr.de> | https://codeberg.org/swsnr/gethostname.rs.git |
 | `find-msvc-tools` | 0.1.18 | MIT OR Apache-2.0 | Copyright (c) 2014 Alex Crichton | https://github.com/rust-lang/cc-rs |
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 | Copyright (c) 2014-2026 Alex Crichton<br>authors: Alex Crichton <alex@alexcrichton.com>; Josh Triplett <josh@joshtriplett.org> | https://github.com/rust-lang/flate2-rs |
 | `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 | — | https://github.com/hermit-os/hermit-rs |
@@ -103,6 +104,8 @@ See <https://www.sqlite.org/copyright.html>.
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | Copyright (c) Microsoft Corporation. | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.101.0 | MIT OR Apache-2.0 | Copyright (c) Microsoft Corporation. | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | Copyright (c) Microsoft Corporation. | https://github.com/microsoft/windows-rs |
+| `x11rb` | 0.14.0 | MIT OR Apache-2.0 | Copyright 2019 x11rb Contributers<br>authors: Uli Schlachter <psychon@znc.in>; Eduardo Sánchez Muñoz <eduardosm-dev@e64.io>; notgull <jtnunley01@gmail.com> | https://github.com/psychon/x11rb |
+| `x11rb-protocol` | 0.14.0 | MIT OR Apache-2.0 | Copyright 2019 x11rb Contributers<br>authors: Uli Schlachter <psychon@znc.in>; Eduardo Sánchez Muñoz <eduardosm-dev@e64.io>; notgull <jtnunley01@gmail.com> | https://github.com/psychon/x11rb |
 | `xcursor` | 0.3.12 | MIT | Copyright (c) 2020 Samuele Esposito<br>authors: Samuele Esposito | https://github.com/esposm03/xcursor-rs |
 | `xkbcommon` | 0.8.0 | MIT | Copyright (c) 2016 Remi Thebault <remi.thebault@gmail.com><br>authors: Remi THEBAULT <remi.thebault@gmail.com> | https://github.com/rust-x-bindings/xkbcommon-rs |
 | `xkeysym` | 0.2.1 | MIT OR Apache-2.0 OR Zlib | Copyright 2022-2023 John Nunley; Copyright (c) 2022-2023 John Nunley<br>authors: John Nunley <jtnunley01@gmail.com> | https://github.com/notgull/xkeysym |

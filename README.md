@@ -1,6 +1,6 @@
 # Lilt
 
-A keyboard-driven Rust launcher for Linux on Wayland. One build supports Layer Shell overlays and regular xdg-shell windows.
+A keyboard-driven Rust launcher for Linux on Wayland and X11. One build supports Layer Shell overlays, xdg-shell windows, and native X11 windows.
 
 ![Animated demo of Lilt filtering applications, moving the selection and selecting the query](./docs/demo.gif)
 
@@ -10,7 +10,7 @@ Type an app name or abbreviation, use **↑** / **↓** (or **Ctrl+K** / **Ctrl+
 
 ## Compatibility
 
-**Current build · 0.1.0 · x86-64 Linux · Wayland**
+**Current build · 0.1.0 · x86-64 Linux · Wayland & X11**
 
 | OS or desktop environment | Status |
 | --- | --- |
@@ -23,7 +23,7 @@ Type an app name or abbreviation, use **↑** / **↓** (or **Ctrl+K** / **Ctrl+
 | KDE KWin 6.6.7 and Niri 26.04 | Nested compositor sessions passed Layer Shell keyboard focus, resizing, Escape, reopening and launch checks. Forced xdg-shell presented a frame. Full desktop sessions remain untested. |
 | Hyprland | The Hyprland 0.53.3 config checker accepted the shortcut below. The test host lacked the graphics backend needed for a running session. |
 | Other Wayland compositors | Lilt checks for Layer Shell at startup and falls back to xdg-shell. Requires shared memory and a keyboard seat. Placement and focus depend on the compositor. |
-| X11-only sessions, including GNOME on Xorg | Unsupported. Lilt requires a Wayland display. |
+| X11 (Xvfb, Xwayland, Openbox 3.6, i3 4.24, xfwm4 4.20 composited & non-composited, marco 1.26, muffin 6.4, kwin_x11 6.3) | Verified with the pure-Rust `x11rb` backend using the portable glibc 2.34 binary pair inside disposable `debian:trixie` containers (plus Xvfb and live Xwayland on Ubuntu 26.04): scaling (`1×`, `LILT_SCALE=1.25`, `Xft.dpi` 192 & live 144→96 resize), warm activation, filtering, `Escape`/`Return`/`Alt+1`/`Alt+2`, editing shortcuts, pointer click launch, `Ctrl+S`, `FocusOut` dismissal, `Ctrl+V` clipboard (`xclip`, including >64 KiB rejection), and live `setxkbmap ru` layout switch. Full desktop sessions and custom `xmodmap` remaps remain untested. |
 | ARM64 and other CPU architectures | The current binaries are x86-64 only. Other source builds are untested. |
 | Native Windows and macOS | Unsupported. |
 
@@ -39,7 +39,7 @@ The portable pair uses the same code on every distribution. It still needs a con
 | --- | --- |
 | Fonts | Tries `LILT_FONT` and known system fonts, then asks Fontconfig’s `fc-match` for installed alternatives. |
 | Icons | Reads the active GNOME, KDE or GTK icon theme and follows inherited themes down to `hicolor`. Set `LILT_ICON_THEME` to override the theme name. |
-| Focus | Uses the shortcut’s token for an xdg-shell window and requests a fresh token for the selected app on either backend. Launch still works without a token. The compositor decides focus. |
+| Backend | Automatically prefers native Wayland when `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` is reachable, falling back to X11 when Wayland is absent or unreachable; override with `LILT_BACKEND=auto|wayland|x11` and `LILT_WAYLAND_SHELL=auto|layer|xdg`. |
 
 **Runtime requirements.** Install `libxkbcommon.so.0`, the `gio` and `gdbus` commands (GLib/GIO) for launching apps, a supported UI font such as Cantarell or DejaVu Sans, and optionally `rsvg-convert` for SVG icons. D-Bus-activatable entries use `gdbus` to keep the activation call connected; Lilt falls back to `gio launch` if `gdbus` or a session bus is unavailable. Install Fontconfig for automatic discovery outside the usual paths. Set `LILT_FONT` to override the primary font. Immutable root-owned font files are mapped read-only; user-owned or writable `LILT_FONT` files and mapping failures use the bounded read path. When the primary font lacks a character, Lilt checks up to six read-only system fallback fonts from the common DejaVu, Noto, Droid, Noto CJK, WenQuanYi and FreeSans paths (each up to 32 MiB); install a CJK font package such as Noto Sans CJK for CJK app names. Successful launches are recorded in a bundled-SQLite history at `$LILT_HISTORY` or `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3`; no system SQLite library is required. `Terminal=true` entries also need a terminal helper that GIO can invoke, such as `xdg-terminal-exec` or a configured desktop terminal; Lilt has no terminal fallback. Resident mode needs a D-Bus session bus. The optional login service uses systemd; its unit sets `MALLOC_ARENA_MAX=2` for Lilt itself and strips that variable from helpers so launched applications keep their normal allocator defaults. See [Linux distribution packages](#linux-distribution-packages) for package names.
 
@@ -60,7 +60,7 @@ The package names above were checked in the container images/repositories (not e
 
 - **On demand** runs only while the panel is open. The optional resident keeps the search index, mapped font set and bounded caches in memory, then releases the Wayland surface and pixel buffer on dismissal. Launch history is read from SQLite when a panel opens and written by the launch worker after a successful launch; no database connection is kept while hidden.
 - **Search** gives exact matches priority and handles word prefixes, initials, Unicode and small spelling mistakes. Frecency breaks equal match ranks, and the empty-query list is ordered by frecency; choose six, seven or eight visible results.
-- **Native Wayland** uses software rendering and supports fractional scaling. Lilt selects the shell protocol at runtime. No GNOME extension or compositor plugin is required.
+- **Native Wayland & X11** use software rendering and share one `app.rs` state machine, renderer, catalog, search, icon cache, and SQLite history. No GTK, Qt, Electron, GNOME extension, or extra X11 shared libraries (`libxcb`, `libX11`, `libxkbcommon-x11`) are linked. Wayland-only builds can opt out of `x11rb` via `--no-default-features --features ui`.
 
 In the [Wayland benchmarks](docs/benchmarks.md), the optimized resident probe on the prior optimization commit (`79a1829`) used about 2.4 MiB of proportional memory while hidden and 2.9 MiB while visible, and recorded zero idle CPU ticks over 12 seconds. Both previously measured beta-completion release executables together are 2,165,504 bytes (2.07 MiB), including bundled SQLite, streaming PNG icon decoding, font fallback and SVG-worker code. PNG icons are decoded and downscaled row-by-row to avoid retaining full-size decoded temporaries in glibc's arena; a controlled query run reduced post-query anonymous memory from 3,112 to 1,260 KiB and RSS from 10,656 to 8,852 KiB. The release build uses nightly Rust's `build-std` with immediate abort and maps immutable OS fonts read-only; the measurements include startup trade-offs and the earlier GTK comparison.
 
@@ -179,6 +179,16 @@ Bind the **dispatcher** once, in the compositor or desktop settings. Replace `li
 Layer Shell requests a centered overlay with keyboard focus while visible. Its namespace is `lilt`. It reserves no desktop space. **Esc** dismisses it even if clicking outside leaves keyboard focus on the overlay.
 
 Set `LILT_WAYLAND_SHELL=xdg` for a regular window or `LILT_WAYLAND_SHELL=layer` to require Layer Shell. The default is `auto`. Set the variable on the UI process at startup. If using a resident, set it in the resident’s environment and restart that process. A shortcut cannot change the running resident’s backend.
+
+### X11 sessions (i3, Openbox, XFCE, KDE X11, Cinnamon and MATE)
+
+Bind `lilt` to Alt+Space (or your preferred hotkey) in your window manager or desktop settings:
+
+- **i3:** `bindsym Mod1+space exec --no-startup-id lilt`
+- **Openbox (`rc.xml`):** `<keybind key="A-space"><action name="Execute"><command>lilt</command></action></keybind>`
+- **XFCE / KDE X11 / Cinnamon / MATE:** Add a custom keyboard shortcut running the installed `lilt` binary.
+
+By default (`LILT_BACKEND=auto`), Lilt prefers native Wayland when available and falls back to X11. Force a backend with `LILT_BACKEND=x11` or `LILT_BACKEND=wayland`. On X11, scale is read from `LILT_SCALE`, `GDK_SCALE`, `QT_SCALE_FACTOR`, or root `RESOURCE_MANAGER` `Xft.dpi`. Run `./scripts/test-x11.sh` (with optional `LILT_X11_WM=openbox|i3|xfwm4|marco|muffin|kwin_x11`) to exercise the X11 backend in a private `Xvfb` display.
 
 ## Optional resident mode
 

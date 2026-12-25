@@ -38,12 +38,16 @@ jobs:
           git diff --exit-code -- Cargo.lock
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (Wayland-only UI)
+        run: cargo clippy --locked --no-default-features --features ui --all-targets -- -D warnings
       - name: Clippy (no default features)
         run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Clippy (probe)
         run: cargo clippy --locked --features probe --all-targets -- -D warnings
       - name: Test (default features)
         run: cargo test --locked
+      - name: Test (Wayland-only UI)
+        run: cargo test --locked --no-default-features --features ui
       - name: Test (no default features)
         run: cargo test --locked --no-default-features
       - name: Test (probe)

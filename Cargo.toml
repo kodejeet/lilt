@@ -1,29 +1,31 @@
 [package]
 name = "lilt"
-description = "An on-demand Wayland application launcher for Linux"
+description = "An on-demand Wayland and X11 application launcher for Linux"
 version = "0.1.0"
 license = "MIT"
 edition = "2024"
 publish = false
 
 [features]
-default = ["ui"]
-ui = ["dep:memmap2", "dep:png", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser"]
+default = ["ui", "x11"]
+ui = ["dep:calloop", "dep:memmap2", "dep:png", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser", "dep:xkbcommon"]
+x11 = ["ui", "dep:x11rb"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
+calloop = { version = "0.14.5", default-features = false, optional = true }
 memmap2 = { version = "0.9", optional = true }
 png = { version = "0.18", default-features = false, optional = true }
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["png-format", "simd", "std"], optional = true }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
+x11rb = { version = "0.14.0", default-features = false, features = ["randr", "shape", "xkb"], optional = true }
+# Pure-Rust key translation/compose shared by Wayland and X11; SCTK already
+# links the same libxkbcommon on Wayland.
+xkbcommon = { version = "0.8.0", default-features = false, optional = true }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 unicode-normalization = "0.1"
-
-[dev-dependencies]
-# Layout/compose translation tests; already present transitively via SCTK.
-xkbcommon = { version = "0.8.0", default-features = false }
 
 [[bin]]
 name = "lilt"

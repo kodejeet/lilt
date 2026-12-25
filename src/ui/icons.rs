@@ -3,8 +3,8 @@
 //! the system rsvg-convert on first use on a bounded queue of short-lived
 //! worker threads so a cold panel never waits for a subprocess before its first
 //! frame and many SVGs cannot spawn an unbounded number of converters.
+use calloop::channel::Sender;
 use lilt::{catalog::data_dirs, limited};
-use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
@@ -303,23 +303,59 @@ fn configured_theme(
     desktop: &str,
     gnome: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
+    configured_theme_with(config, desktop, gnome, |program, args| {
+        super::helper::query(program, args, 1024)
+    })
+}
+
+fn configured_theme_with(
+    config: &Path,
+    desktop: &str,
+    gnome: impl FnOnce() -> Option<String>,
+    query: impl FnOnce(&str, &[&str]) -> Option<String>,
+) -> Option<String> {
     let read = |file: &str, group, key| {
         let text = limited::read_to_string_limited(&config.join(file), MAX_THEME_BYTES).ok()?;
         setting(&text, group, key)
             .filter(|v| valid_theme(v))
             .map(str::to_owned)
     };
+    let clean = |raw: Option<String>| {
+        raw.and_then(|theme| {
+            let theme = theme.trim().trim_matches(['\'', '"']);
+            valid_theme(theme).then(|| theme.to_owned())
+        })
+    };
     let has = |name: &str| desktop.split(':').any(|s| s.eq_ignore_ascii_case(name));
     if has("KDE") {
         return Some(read("kdeglobals", "[Icons]", "Theme").unwrap_or_else(|| "breeze".into()));
     }
     if has("GNOME")
-        && let Some(theme) = gnome()
+        && let Some(theme) = clean(gnome())
     {
-        let theme = theme.trim().trim_matches(['\'', '"']);
-        if valid_theme(theme) {
-            return Some(theme.to_owned());
+        return Some(theme);
+    }
+    if has("X-Cinnamon") || has("Cinnamon") {
+        if let Some(theme) = clean(query(
+            "gsettings",
+            &["get", "org.cinnamon.desktop.interface", "icon-theme"],
+        )) {
+            return Some(theme);
         }
+    } else if has("MATE") {
+        if let Some(theme) = clean(query(
+            "gsettings",
+            &["get", "org.mate.interface", "icon-theme"],
+        )) {
+            return Some(theme);
+        }
+    } else if has("XFCE")
+        && let Some(theme) = clean(query(
+            "xfconf-query",
+            &["-c", "xsettings", "-p", "/Net/IconThemeName"],
+        ))
+    {
+        return Some(theme);
     }
     ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"]
         .into_iter()
@@ -1537,5 +1573,64 @@ mod tests {
         );
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(chain, ["Child", "Parent", "Missing"]);
+    }
+
+    #[test]
+    fn desktop_icon_themes_handle_cinnamon_mate_xfce_and_gtk_fallback() {
+        let root = std::env::temp_dir().join(format!("lilt-x11-theme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("gtk-3.0")).unwrap();
+        fs::write(
+            root.join("gtk-3.0/settings.ini"),
+            "[Settings]\ngtk-icon-theme-name=Adwaita\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_theme_with(
+                &root,
+                "X-Cinnamon",
+                || None,
+                |prog, args| {
+                    assert_eq!(prog, "gsettings");
+                    assert_eq!(
+                        args,
+                        ["get", "org.cinnamon.desktop.interface", "icon-theme"]
+                    );
+                    Some("'Mint-Y'\n".into())
+                }
+            ),
+            Some("Mint-Y".into())
+        );
+        assert_eq!(
+            configured_theme_with(
+                &root,
+                "MATE",
+                || None,
+                |prog, args| {
+                    assert_eq!(prog, "gsettings");
+                    assert_eq!(args, ["get", "org.mate.interface", "icon-theme"]);
+                    Some("'Yaru-MATE'\n".into())
+                }
+            ),
+            Some("Yaru-MATE".into())
+        );
+        assert_eq!(
+            configured_theme_with(
+                &root,
+                "XFCE",
+                || None,
+                |prog, args| {
+                    assert_eq!(prog, "xfconf-query");
+                    assert_eq!(args, ["-c", "xsettings", "-p", "/Net/IconThemeName"]);
+                    Some("elementary-xfce\n".into())
+                }
+            ),
+            Some("elementary-xfce".into())
+        );
+        assert_eq!(
+            configured_theme_with(&root, "i3", || None, |_, _| panic!("unexpected query")),
+            Some("Adwaita".into())
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

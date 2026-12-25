@@ -1236,7 +1236,7 @@ mod tests {
         )
         .unwrap();
         let mut renderer = fixture_renderer();
-        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (sender, _receiver) = calloop::channel::channel();
         let mut icons = icons::Cache::new(sender);
         let message = if failed {
             "Could not launch that application. Try again."
@@ -1335,8 +1335,7 @@ mod tests {
         let render = |caret_visible: bool| {
             let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
             let mut renderer = fixture_renderer();
-            let (sender, _receiver) =
-                smithay_client_toolkit::reexports::calloop::channel::channel();
+            let (sender, _receiver) = calloop::channel::channel();
             let mut icons = icons::Cache::new(sender);
             let frame = Frame {
                 width: WIDTH,
@@ -1460,7 +1459,7 @@ mod tests {
         )
         .unwrap();
         let mut renderer = fixture_renderer();
-        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (sender, _receiver) = calloop::channel::channel();
         let mut icons = icons::Cache::new(sender);
         let mut frame = Frame {
             width: WIDTH,
@@ -1665,7 +1664,7 @@ mod tests {
         let height = super::super::layout_height(&hits);
         let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
         let mut renderer = fixture_renderer();
-        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (sender, _receiver) = calloop::channel::channel();
         let mut icons = icons::Cache::new(sender);
         let frame = Frame {
             width: WIDTH,
@@ -1802,7 +1801,7 @@ mod tests {
         let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
         let mut renderer =
             Renderer::with_fallback_bytes(LATIN_FONT.to_vec(), vec![TEST_FONT.to_vec()]).unwrap();
-        let (sender, _receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let (sender, _receiver) = calloop::channel::channel();
         let mut icons = icons::Cache::new(sender);
         let frame = Frame {
             width: WIDTH,

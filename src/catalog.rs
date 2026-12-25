@@ -426,6 +426,7 @@ fn run_helper(program: &str, args: &[&OsStr], token: Option<&str>) -> Result<(),
         .map_or_else(Stdio::null, Stdio::from);
     let mut command = Command::new(program);
     command.env_remove("XDG_ACTIVATION_TOKEN");
+    command.env_remove("DESKTOP_STARTUP_ID");
     if let Some(token) = token {
         command.env("XDG_ACTIVATION_TOKEN", token);
     }

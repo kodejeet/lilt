@@ -1,8 +1,27 @@
-//! A small software-rendered Wayland panel. Each presentation creates a fresh
-//! layer surface or xdg toplevel, including after a warm resident reactivation.
-//! Hiding releases the role, surface, viewport and shared-memory pool.
-//! A resident keeps the application index and bounded font and icon caches.
+//! A small software-rendered Wayland and X11 launcher. Each presentation
+//! creates a fresh surface/window, including after a warm resident reactivation.
+//! Hiding releases the platform role, surface, buffers and mappings. Shared
+//! application state, editing rules, rendering and launch handling live in
+//! `app.rs`; Wayland-specific windowing lives here and native X11 in `x11.rs`.
+use app::{
+    App, CARET_BLINK_INTERVAL, KeyOutcome, MAX_PASTE_BYTES, Modifiers, PointerAction,
+    application_id, claim_panel_scoped, panel_height, pick_paste_mime, pointer_action,
+    visible_index,
+};
+#[cfg(test)]
+use app::{
+    KeyAction, delete_last_word, insert_query_text, layout_height, query_key_action, row_at_point,
+};
+#[cfg(feature = "probe")]
+use app::{now_micros, tick};
+use calloop::{
+    self, EventLoop, LoopHandle,
+    channel::{Channel, Event, Sender},
+    timer::{TimeoutAction, Timer},
+};
+#[cfg(not(feature = "probe"))]
 use lilt::catalog;
+#[cfg(test)]
 use lilt::search::{Hits, Index, MAX_RESULTS};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::{
@@ -16,11 +35,6 @@ use smithay_client_toolkit::{
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
     reexports::{
-        calloop::{
-            self, EventLoop, LoopHandle,
-            channel::{Channel, Event, Sender},
-            timer::{TimeoutAction, Timer},
-        },
         calloop_wayland_source::WaylandSource,
         client::{
             Connection, Proxy, QueueHandle,
@@ -42,7 +56,9 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     seat::{
         Capability, SeatHandler, SeatState,
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
+        keyboard::{
+            KeyEvent, KeyboardHandler, Keysym, Modifiers as SctkModifiers, RawModifiers, RepeatInfo,
+        },
         pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::WaylandSurface,
@@ -51,280 +67,106 @@ use smithay_client_toolkit::{
         slot::{Buffer, SlotPool},
     },
 };
+use std::ops::{Deref, DerefMut};
+#[cfg(not(feature = "probe"))]
 use std::time::Duration;
 #[cfg(feature = "probe")]
-use std::time::Instant;
-#[cfg(feature = "probe")]
-use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(feature = "probe")]
 use std::{env, io, io::Write};
-use tiny_skia::PixmapMut;
 
 mod activation;
+mod app;
 mod draw;
 mod helper;
 mod icons;
 mod service;
 mod shell;
+#[cfg(feature = "x11")]
+mod x11;
 
+use draw::WIDTH;
+#[cfg(test)]
+use draw::{HEADER, LIST_PAD, MESSAGE_HEIGHT, ROW};
 use shell::{Panel, Shell};
 
-use draw::{HEADER, LIST_PAD, MESSAGE_HEIGHT, ROW, Renderer, WIDTH};
-
-const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
-/// Bound clipboard reads so a hostile or misbehaving source cannot allocate
-/// without limit. The query itself is capped much lower.
-const MAX_PASTE_BYTES: usize = 64 * 1024;
-const PASTE_MIME_TYPES: &[&str] = &[
-    "text/plain;charset=utf-8",
-    "text/plain;charset=UTF-8",
-    "UTF8_STRING",
-    "text/plain",
-    "STRING",
-    "TEXT",
-];
-
-#[cfg(feature = "probe")]
-fn now_micros() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_micros() as i64)
+fn wayland_display_scope() -> String {
+    let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+    std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default())
+        .join(display)
+        .to_string_lossy()
+        .into_owned()
 }
 
-fn application_id() -> String {
-    #[cfg(feature = "probe")]
-    {
-        format!(
-            "{}.Probe.p{}",
-            lilt::catalog::APP_ID,
-            env::var("LILT_PROBE_GROUP")
-                .ok()
-                .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0)
-        )
-    }
-    #[cfg(not(feature = "probe"))]
-    {
-        lilt::catalog::APP_ID.to_owned()
+fn claim_panel(app_id: &str) -> Result<Option<std::os::unix::net::UnixDatagram>, String> {
+    claim_panel_scoped(app_id, "wayland", &wayland_display_scope())
+}
+
+fn from_sctk_modifiers(modifiers: SctkModifiers) -> Modifiers {
+    Modifiers {
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+        caps_lock: modifiers.caps_lock,
+        logo: modifiers.logo,
+        num_lock: modifiers.num_lock,
     }
 }
 
-fn layout_height(hits: &Hits) -> u32 {
-    panel_height(hits.iter().flatten().count())
-}
-
-fn panel_height(count: usize) -> u32 {
-    if count > 0 {
-        HEADER + 1 + LIST_PAD * 2 + count as u32 * ROW
-    } else {
-        HEADER + 1 + MESSAGE_HEIGHT
-    }
-}
-
-fn delete_last_word(query: &mut String) {
-    let end = query.trim_end().len();
-    let boundary = query[..end]
-        .char_indices()
-        .rev()
-        .find(|&(_, character)| character.is_whitespace())
-        .map_or(0, |(index, character)| index + character.len_utf8());
-    query.truncate(boundary);
-}
-
-/// Insert typed or pasted text into the single-line query. Pasting maps line
-/// breaks and tabs to spaces, skips other controls and never exceeds the query
-/// limit. Returns true when the query changed.
-fn insert_query_text(query: &mut String, selected: &mut bool, text: &str, paste: bool) -> bool {
-    let mut changed = false;
-    let mut replace = *selected;
-    for raw in text.chars() {
-        let character = if paste && matches!(raw, '\n' | '\r' | '\t') {
-            ' '
-        } else if raw.is_control() {
-            continue;
-        } else {
-            raw
-        };
-        if replace {
-            query.clear();
-            *selected = false;
-            replace = false;
-            changed = true;
-        }
-        if query.chars().count() >= lilt::search::MAX_QUERY {
-            break;
-        }
-        query.push(character);
-        changed = true;
-    }
-    changed
-}
-
-fn pick_paste_mime(mime_types: &[String]) -> Option<String> {
-    for supported in PASTE_MIME_TYPES {
-        if let Some(found) = mime_types
-            .iter()
-            .find(|mime| mime.eq_ignore_ascii_case(supported))
-        {
-            return Some(found.clone());
-        }
-    }
-    mime_types
-        .iter()
-        .find(|mime| mime.to_ascii_lowercase().starts_with("text/plain"))
-        .cloned()
-}
-
-/// Result of interpreting one key event against the query editor. Keeping this
-/// independent of Wayland state lets layout/compose tests exercise the exact
-/// editing rules without opening a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyAction {
-    Ignore,
-    Dismiss,
-    Navigate(isize),
-    Launch,
-    LaunchResult(usize),
-    LaunchLast,
-    Paste,
-    ToggleTheme,
-    Edited,
-    SelectionChanged,
-    CaretReset,
+enum BackendChoice {
+    Wayland,
+    X11,
+    Auto { has_wayland: bool, has_x11: bool },
 }
 
-/// Map top-row and keypad digit keysyms to their numeric value.
-fn digit_key(keysym: Keysym) -> Option<u8> {
-    let raw = keysym.raw();
-    match raw {
-        0x30..=0x39 => Some((raw - 0x30) as u8),
-        0xffb0..=0xffb9 => Some((raw - 0xffb0) as u8),
-        _ => None,
-    }
+fn non_empty_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn query_key_action(
-    query: &mut String,
-    query_selected: &mut bool,
-    modifiers: Modifiers,
-    keysym: Keysym,
-    text: Option<&str>,
-    repeat: bool,
-) -> KeyAction {
-    if keysym == Keysym::Escape {
-        return if repeat {
-            KeyAction::Ignore
-        } else {
-            KeyAction::Dismiss
-        };
-    }
-    if keysym == Keysym::Up || keysym == Keysym::KP_Up {
-        return KeyAction::Navigate(-1);
-    }
-    if keysym == Keysym::Down || keysym == Keysym::KP_Down {
-        return KeyAction::Navigate(1);
-    }
-    if keysym == Keysym::Return || keysym == Keysym::KP_Enter {
-        return if repeat {
-            KeyAction::Ignore
-        } else {
-            KeyAction::Launch
-        };
-    }
-    if modifiers.alt
-        && !modifiers.ctrl
-        && !modifiers.logo
-        && let Some(digit) = digit_key(keysym)
+fn select_backend(
+    preference: Option<&str>,
+    session_type: Option<&str>,
+    has_wayland: bool,
+    has_x11_display: bool,
+    x11_compiled: bool,
+) -> Result<BackendChoice, String> {
+    match preference
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
     {
-        return if repeat {
-            KeyAction::Ignore
-        } else if digit == 0 {
-            KeyAction::LaunchLast
-        } else {
-            KeyAction::LaunchResult(usize::from(digit - 1))
-        };
-    }
-    let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.logo;
-    if ctrl {
-        if keysym == Keysym::j || keysym == Keysym::J {
-            return KeyAction::Navigate(1);
-        }
-        if keysym == Keysym::k || keysym == Keysym::K {
-            return KeyAction::Navigate(-1);
-        }
-        if keysym == Keysym::a || keysym == Keysym::A {
-            if !query.is_empty() && !*query_selected {
-                *query_selected = true;
-                return KeyAction::SelectionChanged;
+        "" | "auto" => {
+            if !has_wayland && !has_x11_display {
+                return Err(
+                    "no display server found (neither WAYLAND_DISPLAY nor DISPLAY is set)".into(),
+                );
             }
-            return KeyAction::Ignore;
-        }
-        if keysym == Keysym::u || keysym == Keysym::U {
-            *query_selected = false;
-            if !query.is_empty() {
-                query.clear();
-                return KeyAction::Edited;
+            if has_wayland && (x11_compiled || !has_x11_display) {
+                return Ok(BackendChoice::Auto {
+                    has_wayland: true,
+                    has_x11: has_x11_display && x11_compiled,
+                });
             }
-            return KeyAction::Ignore;
-        }
-        if keysym == Keysym::w
-            || keysym == Keysym::W
-            || keysym == Keysym::BackSpace
-            || keysym == Keysym::Delete
-        {
-            let length = query.len();
-            if *query_selected {
-                query.clear();
-            } else if keysym != Keysym::Delete {
-                delete_last_word(query);
+            if has_wayland {
+                return Ok(BackendChoice::Wayland);
             }
-            *query_selected = false;
-            return if query.len() != length {
-                KeyAction::Edited
+            if x11_compiled {
+                // Honor XDG_SESSION_TYPE=x11 cleanly (and missing WAYLAND_DISPLAY).
+                let _ = session_type;
+                Ok(BackendChoice::X11)
             } else {
-                KeyAction::CaretReset
-            };
-        }
-        if keysym == Keysym::v || keysym == Keysym::V {
-            return if repeat {
-                KeyAction::Ignore
-            } else {
-                KeyAction::Paste
-            };
-        }
-        if keysym == Keysym::s || keysym == Keysym::S {
-            return if repeat {
-                KeyAction::Ignore
-            } else {
-                KeyAction::ToggleTheme
-            };
-        }
-    }
-    if keysym == Keysym::BackSpace || keysym == Keysym::Delete {
-        if *query_selected {
-            let had_query = !query.is_empty();
-            *query_selected = false;
-            if had_query {
-                query.clear();
-                return KeyAction::Edited;
+                Err("no Wayland display found and this build does not include X11 support".into())
             }
-        } else if keysym == Keysym::BackSpace && query.pop().is_some() {
-            return KeyAction::Edited;
         }
-        return KeyAction::Ignore;
-    }
-    let modifiers_active = modifiers.ctrl || modifiers.alt || modifiers.logo;
-    let Some(text) = text else {
-        return KeyAction::Ignore;
-    };
-    if modifiers_active {
-        return KeyAction::Ignore;
-    }
-    if insert_query_text(query, query_selected, text, false) {
-        KeyAction::Edited
-    } else {
-        KeyAction::Ignore
+        "wayland" => Ok(BackendChoice::Wayland),
+        "x11" => {
+            if x11_compiled {
+                Ok(BackendChoice::X11)
+            } else {
+                Err("this build does not include X11 support".into())
+            }
+        }
+        _ => Err("LILT_BACKEND must be auto, wayland or x11".into()),
     }
 }
 
@@ -396,42 +238,6 @@ impl Dispatch2<WpFractionalScaleV1, State> for FractionalData {
     }
 }
 
-#[cfg(feature = "probe")]
-fn tick(stage: &str) {
-    if env::var_os("LILT_TIMING").is_some() {
-        eprintln!("timing {stage} {}", now_micros());
-    }
-}
-
-/// Own the name only while a window is opening or visible. Linux releases
-/// abstract socket names on close (including crashes). No messages are sent.
-/// The dispatcher can fall back to a one-shot even without a session bus.
-fn claim_panel(app_id: &str) -> Result<Option<std::os::unix::net::UnixDatagram>, String> {
-    use std::{
-        env,
-        hash::{DefaultHasher, Hash, Hasher},
-        io::ErrorKind,
-        os::{
-            linux::net::SocketAddrExt,
-            unix::net::{SocketAddr, UnixDatagram},
-        },
-        path::PathBuf,
-    };
-
-    let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
-    let path = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()).join(display);
-    // A display can be an absolute path longer than a Unix socket name.
-    let mut scope = DefaultHasher::new();
-    path.hash(&mut scope);
-    let name = format!("{app_id}.panel.{:016x}", scope.finish());
-    let address = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|e| e.to_string())?;
-    match UnixDatagram::bind_addr(&address) {
-        Ok(owner) => Ok(Some(owner)),
-        Err(e) if e.kind() == ErrorKind::AddrInUse => Ok(None),
-        Err(e) => Err(format!("could not reserve launcher window: {e}")),
-    }
-}
-
 struct Presented {
     window: Panel,
     activation_token: Option<String>,
@@ -465,170 +271,38 @@ struct State {
     keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
     pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     pointer_pressed: Option<usize>,
-    modifiers: Modifiers,
-    light: bool,
-    caret_visible: bool,
     caret_timer: Option<calloop::RegistrationToken>,
     pending_paste: Option<calloop::RegistrationToken>,
-    resident: bool,
-    rows: usize,
-    app_id: String,
-    catalog: catalog::Catalog,
-    index: Index,
-    renderer: Option<Renderer>,
-    icons: icons::Cache,
-    query: String,
-    query_selected: bool,
-    hits: Hits,
-    selected: usize,
-    failed: bool,
     presented: Option<Presented>,
-    exit: bool,
-    fatal: Option<String>,
+    app: App,
     #[cfg(not(feature = "probe"))]
     pending_launch: Option<calloop::RegistrationToken>,
     #[cfg(feature = "probe")]
     probe_frame_pending: bool,
 }
 
-fn visible_index(hits: &lilt::search::Hits, slot: usize) -> Option<usize> {
-    hits.get(slot).copied().flatten()
+impl Deref for State {
+    type Target = App;
+
+    fn deref(&self) -> &App {
+        &self.app
+    }
 }
 
-/// Actions produced by one pointer event over the panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PointerAction {
-    None,
-    Select(usize),
-    Launch(usize),
-}
-
-/// Map a surface-local pointer position to a visible result row. Geometry
-/// matches the selected-row rectangle in `draw::Renderer::render` (logical
-/// surface units, independent of the output scale factor).
-fn row_at_point(hits: &Hits, x: f32, y: f32) -> Option<usize> {
-    if !x.is_finite() || !y.is_finite() {
-        return None;
-    }
-    let top = (HEADER + 1 + LIST_PAD) as f32;
-    if y < top {
-        return None;
-    }
-    let relative = y - top;
-    let slot = (relative / ROW as f32).floor() as usize;
-    if slot >= hits.iter().flatten().count() {
-        return None;
-    }
-    let within_row = relative - slot as f32 * ROW as f32;
-    if !(1.0..(ROW as f32 - 1.0)).contains(&within_row) {
-        return None;
-    }
-    if !(7.0..(WIDTH as f32 - 7.0)).contains(&x) {
-        return None;
-    }
-    Some(slot)
-}
-
-/// Pure pointer state transition: hover selects the row under the pointer,
-/// a left press remembers its row, and the matching left release launches it.
-/// Leaving the surface or releasing elsewhere cancels the press.
-fn pointer_action(
-    pressed: &mut Option<usize>,
-    hits: &Hits,
-    x: f32,
-    y: f32,
-    kind: &PointerEventKind,
-) -> PointerAction {
-    match kind {
-        PointerEventKind::Leave { .. } => {
-            *pressed = None;
-            PointerAction::None
-        }
-        PointerEventKind::Enter { .. } => {
-            *pressed = None;
-            row_at_point(hits, x, y).map_or(PointerAction::None, PointerAction::Select)
-        }
-        PointerEventKind::Motion { .. } => {
-            row_at_point(hits, x, y).map_or(PointerAction::None, PointerAction::Select)
-        }
-        PointerEventKind::Press { button, .. } if *button == BTN_LEFT => {
-            let target = row_at_point(hits, x, y);
-            *pressed = target;
-            target.map_or(PointerAction::None, PointerAction::Select)
-        }
-        PointerEventKind::Release { button, .. } if *button == BTN_LEFT => {
-            let target = row_at_point(hits, x, y);
-            match ((*pressed).take(), target) {
-                (Some(pressed_slot), Some(released_slot)) if pressed_slot == released_slot => {
-                    PointerAction::Launch(pressed_slot)
-                }
-                _ => PointerAction::None,
-            }
-        }
-        _ => PointerAction::None,
+impl DerefMut for State {
+    fn deref_mut(&mut self) -> &mut App {
+        &mut self.app
     }
 }
 
 impl State {
-    fn refresh_hits(&mut self) {
-        self.selected = 0;
-        self.hits = if self.failed {
-            [None; MAX_RESULTS]
-        } else {
-            self.index.top(&self.query, self.rows)
-        };
-    }
-
     fn reset_for_presentation(&mut self) {
         #[cfg(not(feature = "probe"))]
         self.cancel_launch_listener();
         self.cancel_paste_listener();
         self.stop_caret_timer();
         self.pointer_pressed = None;
-        self.query.clear();
-        self.query_selected = false;
-        self.failed = false;
-        self.refresh_hits();
-    }
-
-    fn empty_message(&self) -> &'static str {
-        if self.failed {
-            "Could not launch that application. Try again."
-        } else if self.index.is_empty() && self.query.trim().is_empty() {
-            "No visible applications found"
-        } else {
-            "No matching applications"
-        }
-    }
-
-    fn fail(&mut self, error: String) {
-        if self.fatal.is_none() {
-            self.fatal = Some(error);
-        }
-        self.exit = true;
-    }
-
-    /// Refresh the application list at most once per presentation, and only
-    /// pay for parsing desktop files when their stamps actually changed.
-    fn reload_catalog(&mut self) {
-        #[cfg(feature = "probe")]
-        tick("catalog");
-        if let Some(apps) = self.catalog.refresh() {
-            self.index = Index::new(apps);
-        }
-        #[cfg(feature = "probe")]
-        tick("catalog_indexed");
-    }
-
-    /// Load launch scores only when a panel opens. SQLite work and sorting
-    /// happen once per presentation, never inside the search loop.
-    fn reload_history(&mut self) {
-        #[cfg(feature = "probe")]
-        tick("history_start");
-        let scores = lilt::history::load_scores();
-        self.index.apply_frecency(&scores);
-        #[cfg(feature = "probe")]
-        tick("history_loaded");
+        self.app.reset_query_state();
     }
 
     fn present(&mut self, token: Option<String>) -> Result<(), String> {
@@ -736,10 +410,14 @@ impl State {
         }
     }
 
-    fn edited(&mut self) {
-        self.failed = false;
-        self.refresh_hits();
+    fn finish_edit(&mut self) {
         self.restart_caret_timer();
+        if let Err(error) = self.draw_surface() {
+            self.fail(error);
+        }
+    }
+
+    fn redraw(&mut self) {
         if let Err(error) = self.draw_surface() {
             self.fail(error);
         }
@@ -790,24 +468,9 @@ impl State {
         self.modifiers = Modifiers::default();
     }
 
-    fn navigate(&mut self, step: isize) {
-        let count = self.hits.iter().flatten().count();
-        if count == 0 {
-            return;
-        }
-        self.selected = (self.selected as isize + step).rem_euclid(count as isize) as usize;
-        if let Err(error) = self.draw_surface() {
-            self.fail(error);
-        }
-    }
-
     fn select_row(&mut self, slot: usize) {
-        if slot >= self.hits.iter().flatten().count() || self.selected == slot {
-            return;
-        }
-        self.selected = slot;
-        if let Err(error) = self.draw_surface() {
-            self.fail(error);
+        if self.app.select_slot(slot) {
+            self.redraw();
         }
     }
 
@@ -850,20 +513,9 @@ impl State {
             })
             .map_err(|e| format!("Cannot watch launch worker: {e:?}"))?;
         self.pending_launch = Some(token);
-        if let Err(error) = std::thread::Builder::new()
-            .name("lilt-launch".into())
-            .spawn(move || {
-                let result = catalog::launch_with_token(&app, activation_token.as_deref());
-                if result.is_ok()
-                    && let Err(error) = lilt::history::record_launch(&app.id)
-                {
-                    eprintln!("Lilt: {error}");
-                }
-                let _ = tx.send(result);
-            })
-        {
+        if let Err(error) = app::spawn_launch_worker(app, activation_token, tx) {
             self.cancel_launch_listener();
-            return Err(format!("Cannot start launch worker: {error}"));
+            return Err(error);
         }
         Ok(())
     }
@@ -955,8 +607,8 @@ impl State {
         self.cancel_paste_listener();
         match result {
             Ok(text) => {
-                if insert_query_text(&mut self.query, &mut self.query_selected, &text, true) {
-                    self.edited();
+                if self.app.apply_paste(&text) {
+                    self.finish_edit();
                 }
             }
             Err(reason) => eprintln!("Lilt: {reason}"),
@@ -967,50 +619,29 @@ impl State {
         if self.presented.is_none() {
             return;
         }
-        let action = query_key_action(
-            &mut self.query,
-            &mut self.query_selected,
-            self.modifiers,
-            event.keysym,
-            event.utf8.as_deref(),
-            repeat,
-        );
-        match action {
-            KeyAction::Ignore => {}
-            KeyAction::Dismiss => self.dismiss(),
-            KeyAction::Navigate(step) => self.navigate(step),
-            KeyAction::Launch => self.launch_slot(self.selected, input),
-            KeyAction::LaunchResult(slot) => self.launch_slot(slot, input),
-            KeyAction::LaunchLast => {
-                if let Some(slot) = self.hits.iter().rposition(Option::is_some) {
-                    self.launch_slot(slot, input);
-                }
-            }
-            KeyAction::Paste => {
+        match self
+            .app
+            .interpret_key(event.keysym, event.utf8.as_deref(), repeat)
+        {
+            KeyOutcome::Ignore => {}
+            KeyOutcome::Dismiss => self.dismiss(),
+            KeyOutcome::Launch(slot) => self.launch_slot(slot, input),
+            KeyOutcome::Paste => {
                 if let Err(error) = self.request_paste() {
                     eprintln!("Lilt: {error}");
                 }
             }
-            KeyAction::ToggleTheme => {
-                self.light = !self.light;
-                if let Err(error) = self.draw_surface() {
-                    self.fail(error);
-                }
-            }
-            KeyAction::Edited => self.edited(),
-            KeyAction::SelectionChanged => {
+            KeyOutcome::Redraw => self.redraw(),
+            KeyOutcome::Edited => self.finish_edit(),
+            KeyOutcome::SelectionChanged => {
                 self.stop_caret_timer();
-                if let Err(error) = self.draw_surface() {
-                    self.fail(error);
-                }
+                self.redraw();
             }
-            KeyAction::CaretReset => self.restart_caret_timer(),
+            KeyOutcome::CaretReset => self.restart_caret_timer(),
         }
     }
 
     fn draw_surface(&mut self) -> Result<(), String> {
-        let height = layout_height(&self.hits);
-        let message = self.empty_message();
         if !self
             .presented
             .as_ref()
@@ -1018,21 +649,27 @@ impl State {
         {
             return Ok(());
         }
-        let Self {
+        let scale = self
+            .presented
+            .as_ref()
+            .expect("configured presented surface")
+            .scale_120 as f32
+            / 120.0;
+        let (height, pixel_width, pixel_height, pool_len) = self.app.frame_geometry(scale)?;
+        let width = pixel_width as i32;
+        let pixel_height_i = pixel_height as i32;
+        let stride = pixel_width
+            .checked_mul(4)
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| "window is too wide".to_owned())?;
+
+        let State {
             shm,
-            qh: _qh,
             conn,
-            renderer,
-            icons,
-            index,
-            query,
-            query_selected,
-            caret_visible,
-            hits,
-            selected,
-            light,
-            failed: _,
+            qh,
+            activation,
             presented,
+            app,
             #[cfg(feature = "probe")]
             probe_frame_pending,
             ..
@@ -1040,19 +677,8 @@ impl State {
         let Some(presented) = presented.as_mut() else {
             return Ok(());
         };
-        let scale = presented.scale_120 as f32 / 120.0;
-        let pixel_width = ((WIDTH as f32) * scale).round().max(1.0) as u32;
-        let pixel_height = ((height as f32) * scale).round().max(1.0) as u32;
-        let width = pixel_width as i32;
-        let pixel_height_i = pixel_height as i32;
-        let stride = pixel_width
-            .checked_mul(4)
-            .and_then(|value| i32::try_from(value).ok())
-            .ok_or_else(|| "window is too wide".to_owned())?;
-        let pool_len = (pixel_width as usize)
-            .checked_mul(pixel_height as usize)
-            .and_then(|value| value.checked_mul(4))
-            .ok_or_else(|| "window is too large".to_owned())?;
+        #[cfg(not(feature = "probe"))]
+        let _ = &qh;
 
         // A compositor-owned buffer is never writable. Reuse a released
         // same-size buffer, otherwise drop the mapping before allocating.
@@ -1083,51 +709,13 @@ impl State {
             .ok_or_else(|| "frame buffer is still in use".to_owned())?;
 
         #[cfg(feature = "probe")]
-        {
-            tick("pool_ready");
-        }
-        #[cfg(feature = "probe")]
-        let init_start = Instant::now();
-        if renderer.is_none() {
-            *renderer = Some(Renderer::new()?);
-        }
-        #[cfg(feature = "probe")]
-        if env::var_os("LILT_TIMING").is_some() {
-            eprintln!(
-                "timing renderer_init_us={}",
-                init_start.elapsed().as_micros()
-            );
-        }
-        let renderer = renderer.as_mut().expect("renderer initialized");
-        let frame = draw::Frame {
-            width: WIDTH,
-            height,
-            scale,
-            query,
-            query_selected: *query_selected,
-            caret_visible: *caret_visible,
-            hits,
-            index: &*index,
-            selected: *selected,
-            message,
-            light: *light,
-        };
-
-        #[cfg(feature = "probe")]
-        let draw_start = Instant::now();
-        let mut pixmap = PixmapMut::from_bytes(canvas, pixel_width, pixel_height)
-            .ok_or_else(|| "invalid tiny-skia buffer".to_owned())?;
-        renderer.render(&mut pixmap, &frame, icons);
+        tick("pool_ready");
+        app.render_canvas(canvas, pixel_width, pixel_height, scale)?;
         if !direct {
             // ARGB-only compositors need BGRA bytes on this little-endian target.
             for pixel in canvas.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
-        }
-
-        #[cfg(feature = "probe")]
-        if env::var_os("LILT_TIMING").is_some() {
-            eprintln!("timing render_us={}", draw_start.elapsed().as_micros());
         }
 
         let surface = presented.window.wl_surface().clone();
@@ -1145,13 +733,13 @@ impl State {
         #[cfg(feature = "probe")]
         if *probe_frame_pending {
             surface.frame(
-                _qh,
+                qh,
                 smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()),
             );
         }
         presented.window.commit();
         if let (Some(activation), Some(token)) =
-            (&self.activation, presented.activation_token.take())
+            (activation.as_ref(), presented.activation_token.take())
         {
             activation.activate(token, &surface);
         }
@@ -1178,8 +766,8 @@ impl State {
                 presented.mapped
             }
         };
-        if changed && let Err(error) = self.draw_surface() {
-            self.fail(error);
+        if changed {
+            self.redraw();
         }
     }
 }
@@ -1551,11 +1139,11 @@ impl KeyboardHandler for State {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        modifiers: Modifiers,
+        modifiers: SctkModifiers,
         _: RawModifiers,
         _: u32,
     ) {
-        self.modifiers = modifiers;
+        self.modifiers = from_sctk_modifiers(modifiers);
     }
 
     fn update_repeat_info(
@@ -1565,6 +1153,23 @@ impl KeyboardHandler for State {
         _: &wl_keyboard::WlKeyboard,
         _: RepeatInfo,
     ) {
+    }
+}
+
+fn pointer_kind(kind: &PointerEventKind) -> app::PointerKind {
+    match kind {
+        PointerEventKind::Enter { .. } => app::PointerKind::Enter,
+        PointerEventKind::Leave { .. } => app::PointerKind::Leave,
+        PointerEventKind::Motion { .. } => app::PointerKind::Motion,
+        PointerEventKind::Press { button, .. } if *button == BTN_LEFT => {
+            app::PointerKind::Press(app::PointerButton::Left)
+        }
+        PointerEventKind::Release { button, .. } if *button == BTN_LEFT => {
+            app::PointerKind::Release(app::PointerButton::Left)
+        }
+        PointerEventKind::Press { .. } => app::PointerKind::Press(app::PointerButton::Other),
+        PointerEventKind::Release { .. } => app::PointerKind::Release(app::PointerButton::Other),
+        PointerEventKind::Axis { .. } => app::PointerKind::Axis,
     }
 }
 
@@ -1590,10 +1195,10 @@ impl PointerHandler for State {
             }
             let action = pointer_action(
                 &mut self.pointer_pressed,
-                &self.hits,
+                &self.app.hits,
                 event.position.0 as f32,
                 event.position.1 as f32,
-                &event.kind,
+                pointer_kind(&event.kind),
             );
             match action {
                 PointerAction::None => {}
@@ -1650,8 +1255,6 @@ fn bind_optional(
 fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State>), String> {
     // Discovery is deferred to the first presentation: the resident must not
     // pay for reading 180 desktop files before anyone presses the shortcut.
-    let index = Index::new(Vec::new());
-    let catalog = catalog::Catalog::new();
     let conn = Connection::connect_to_env()
         .map_err(|error| format!("could not connect to Wayland: {error}"))?;
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn)
@@ -1713,26 +1316,15 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         keyboards: Vec::new(),
         pointers: Vec::new(),
         pointer_pressed: None,
-        modifiers: Modifiers::default(),
-        light: false,
-        caret_visible: true,
         caret_timer: None,
         pending_paste: None,
-        resident,
-        rows,
-        app_id: app_id.clone(),
-        catalog,
-        index,
-        renderer: None,
-        icons: icons::Cache::new(icon_sender),
-        query: String::new(),
-        query_selected: false,
-        hits: [None; MAX_RESULTS],
-        selected: 0,
-        failed: false,
         presented: None,
-        exit: false,
-        fatal: None,
+        app: App::new(
+            resident,
+            rows,
+            app_id.clone(),
+            icons::Cache::new(icon_sender),
+        ),
         #[cfg(not(feature = "probe"))]
         pending_launch: None,
         #[cfg(feature = "probe")]
@@ -1768,6 +1360,43 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
 }
 
 pub fn run(resident: bool, rows: usize) -> Result<(), String> {
+    let preference = std::env::var("LILT_BACKEND").ok();
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let has_wayland = non_empty_env("WAYLAND_DISPLAY") || non_empty_env("WAYLAND_SOCKET");
+    let has_x11_display = non_empty_env("DISPLAY");
+    match select_backend(
+        preference.as_deref(),
+        session_type.as_deref(),
+        has_wayland,
+        has_x11_display,
+        cfg!(feature = "x11"),
+    )? {
+        BackendChoice::Wayland => run_wayland(resident, rows),
+        BackendChoice::X11 => run_x11(resident, rows),
+        BackendChoice::Auto { has_x11, .. } => match run_wayland(resident, rows) {
+            Ok(()) => Ok(()),
+            Err(wayland_error)
+                if has_x11 && wayland_error.starts_with("could not connect to Wayland:") =>
+            {
+                eprintln!("Lilt: {wayland_error}; falling back to X11");
+                run_x11(resident, rows).map_err(|x11_error| format!("{wayland_error}; {x11_error}"))
+            }
+            Err(error) => Err(error),
+        },
+    }
+}
+
+#[cfg(feature = "x11")]
+fn run_x11(resident: bool, rows: usize) -> Result<(), String> {
+    x11::run(resident, rows)
+}
+
+#[cfg(not(feature = "x11"))]
+fn run_x11(_resident: bool, _rows: usize) -> Result<(), String> {
+    Err("this build does not include X11 support".into())
+}
+
+fn run_wayland(resident: bool, rows: usize) -> Result<(), String> {
     // Arbitrate before connecting to Wayland, even when several launches race.
     let owner = if resident {
         None
@@ -1796,7 +1425,7 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
             .dispatch(None, &mut state)
             .map_err(|error| format!("event loop failed: {error}"))?;
     }
-    if let Some(error) = state.fatal {
+    if let Some(error) = state.fatal.take() {
         return Err(error);
     }
     Ok(())
@@ -2560,7 +2189,43 @@ mod tests {
         let owner = claim_panel(&id).unwrap().unwrap();
         assert!(claim_panel(&id).unwrap().is_none());
         assert!(claim_panel(&format!("{id}.Probe")).unwrap().is_some());
+        assert!(
+            claim_panel_scoped(&id, "x11", &wayland_display_scope())
+                .unwrap()
+                .is_some()
+        );
         drop(owner);
+    }
+
+    #[test]
+    fn backend_selection_prefers_wayland_and_validates_overrides() {
+        assert_eq!(
+            select_backend(None, Some("wayland"), true, true, true).unwrap(),
+            BackendChoice::Auto {
+                has_wayland: true,
+                has_x11: true
+            }
+        );
+        assert_eq!(
+            select_backend(Some("auto"), Some("wayland"), true, true, false).unwrap(),
+            BackendChoice::Wayland
+        );
+        assert_eq!(
+            select_backend(None, Some("x11"), false, true, true).unwrap(),
+            BackendChoice::X11
+        );
+        assert_eq!(
+            select_backend(Some("x11"), Some("wayland"), true, true, true).unwrap(),
+            BackendChoice::X11
+        );
+        assert_eq!(
+            select_backend(Some("wayland"), Some("x11"), false, true, true).unwrap(),
+            BackendChoice::Wayland
+        );
+        assert!(select_backend(Some("x11"), None, true, true, false).is_err());
+        assert!(select_backend(None, None, false, true, false).is_err());
+        assert!(select_backend(None, None, false, false, true).is_err());
+        assert!(select_backend(Some("bogus"), None, true, true, true).is_err());
     }
 
     #[test]
@@ -3145,68 +2810,68 @@ mod tests {
         // Enter and motion hover-select rows without launching; leaving clears
         // an in-progress press.
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y, &enter),
+            pointer_action(&mut pressed, &hits, x, y, pointer_kind(&enter)),
             PointerAction::Select(1)
         );
         assert_eq!(pressed, None);
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y0, &motion),
+            pointer_action(&mut pressed, &hits, x, y0, pointer_kind(&motion)),
             PointerAction::Select(0)
         );
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, 10.0, &motion),
+            pointer_action(&mut pressed, &hits, x, 10.0, pointer_kind(&motion)),
             PointerAction::None
         );
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y2, &left_press),
+            pointer_action(&mut pressed, &hits, x, y2, pointer_kind(&left_press)),
             PointerAction::Select(2)
         );
         assert_eq!(pressed, Some(2));
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y2, &left_release),
+            pointer_action(&mut pressed, &hits, x, y2, pointer_kind(&left_release)),
             PointerAction::Launch(2)
         );
         assert_eq!(pressed, None);
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y2, &left_release),
+            pointer_action(&mut pressed, &hits, x, y2, pointer_kind(&left_release)),
             PointerAction::None
         );
 
         // Releasing on another row or after leaving the panel cancels the click.
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y, &left_press),
+            pointer_action(&mut pressed, &hits, x, y, pointer_kind(&left_press)),
             PointerAction::Select(1)
         );
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y2, &left_release),
+            pointer_action(&mut pressed, &hits, x, y2, pointer_kind(&left_release)),
             PointerAction::None
         );
         assert_eq!(pressed, None);
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y, &left_press),
+            pointer_action(&mut pressed, &hits, x, y, pointer_kind(&left_press)),
             PointerAction::Select(1)
         );
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y, &leave),
+            pointer_action(&mut pressed, &hits, x, y, pointer_kind(&leave)),
             PointerAction::None
         );
         assert_eq!(pressed, None);
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y, &left_release),
+            pointer_action(&mut pressed, &hits, x, y, pointer_kind(&left_release)),
             PointerAction::None
         );
 
         // Non-left buttons and scroll axes never select or launch.
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y0, &right_press),
+            pointer_action(&mut pressed, &hits, x, y0, pointer_kind(&right_press)),
             PointerAction::None
         );
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y0, &right_release),
+            pointer_action(&mut pressed, &hits, x, y0, pointer_kind(&right_release)),
             PointerAction::None
         );
         assert_eq!(
-            pointer_action(&mut pressed, &hits, x, y3, &axis),
+            pointer_action(&mut pressed, &hits, x, y3, pointer_kind(&axis)),
             PointerAction::None
         );
         assert_eq!(pressed, None);

@@ -1,7 +1,7 @@
 //! Minimal session-bus service used by the resident. It owns the application
 //! name, answers `org.freedesktop.Application.Activate`, and wakes the
-//! Wayland loop through a channel. No GIO or GLib main loop is involved.
-use smithay_client_toolkit::reexports::calloop::channel::Sender;
+//! UI event loop through a channel. No GIO or GLib main loop is involved.
+use calloop::channel::Sender;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -588,7 +588,6 @@ fn start_at(path: PathBuf, name: &str, sender: Sender<Command>) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smithay_client_toolkit::reexports::calloop;
     use std::{
         os::unix::net::{UnixListener, UnixStream},
         sync::mpsc,
