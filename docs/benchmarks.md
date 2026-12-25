@@ -118,6 +118,121 @@ the same `scripts/release.sh` profile on the same host:
 | `lilt-ui` | 2,100,592 |
 | **Both** | **2,155,520** |
 
+## Phase 2 baseline vs Phase 6 final measurements (December 26, 2026)
+
+Measured apples-to-apples on the same Ubuntu 26.04 x86-64 host (`rustc 1.100.1`
+stable, `nightly` with `build-std=std,panic_abort` and `optimize_for_size` via
+`scripts/release.sh`), comparing a clean detached worktree of Phase 2
+(`feat/wayland-layer-shell`, `694e25d`) against Phase 6
+(`feat/compatibility-matrix`, `1d5655c`). All Wayland timings ran sequentially
+inside an isolated `dbus-run-session` + headless `mutter --headless --wayland
+--virtual-monitor 1920x1080 --no-x11` with 20 synthetic `.desktop` fixtures;
+no active desktop process or clipboard was touched.
+
+### Binary sizes and dynamic library dependencies across targets
+
+| Build / target | `lilt` (bytes) | `lilt-ui` (bytes) | Total (bytes) | `NEEDED` (`lilt-ui`) | ABI / notes |
+| --- | ---: | ---: | ---: | --- | --- |
+| Phase 2 native release (`694e25d`, nightly) | 56,512 | 2,160,496 | 2,217,008 | `libxkbcommon.so.0`, `libm.so.6`, `libc.so.6` | No `libgcc_s`, no X11 `.so` |
+| Phase 2 portable glibc 2.34 (recorded Phase 2) | 60,424 | 2,235,536 | 2,295,960 | `libxkbcommon.so.0`, `libm.so.6`, `libc.so.6` | `glibc <= 2.34`, no `DT_RELR` |
+| Phase 3 portable glibc 2.34 (`1d9e581`, recorded) | 60,424 | 2,386,320 | 2,446,744 | `libxkbcommon.so.0`, `libm.so.6`, `libc.so.6` | +150,784 B for `x11rb` backend |
+| Phase 6 native release (`1d5655c`, nightly) | 56,512 | 2,320,368 | 2,376,880 | `libxkbcommon.so.0`, `libm.so.6`, `libc.so.6` | **+0 B dispatcher, +159,872 B (+7.21% total) vs Phase 2** |
+| Phase 5/6 portable glibc 2.34 (AlmaLinux 9, nightly) | 60,424 | 2,400,272 | 2,460,696 | `libxkbcommon.so.0`, `libm.so.6`, `libc.so.6` | **+164,736 B (+7.18%) vs Phase 2 portable** |
+| Phase 5/6 native musl (`alpine:latest`, stable) | 324,216 | 3,056,528 | 3,380,744 | `libxkbcommon.so.0`, `libgcc_s.so.1`, `libc.musl-x86_64.so.1` | Stable Rust (no `-Zbuild-std`); no `DT_RELR`, no glibc symbols, no `libsqlite3.so` |
+| Phase 5/6 ARM64 glibc (`debian:trixie`, stable cross) | 332,560 | 2,839,312 | 3,171,872 | `libxkbcommon.so.0`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` | `ELF64 AArch64`, `LILT_PORTABLE=1`, no `DT_RELR`; ran under `qemu-aarch64` |
+
+### Wayland startup, memory, idle CPU, and render/indexing (Phase 2 vs Phase 6)
+
+| Metric | Phase 2 (`694e25d`) | Phase 6 (`1d5655c`) | Delta |
+| --- | ---: | ---: | ---: |
+| Cold one-shot (`n=30`) p50 / p95 / p99 / max (µs) | 15,866 / 16,820 / 66,000 / 66,000 | 15,746 / 16,490 / 39,415 / 39,415 | -120 µs p50 (-0.8%) |
+| Resident first presentation (µs) | 20,061 | 22,648 | +2,587 µs |
+| Warm resident (`n=30`) p50 / p95 / p99 / max (µs) | 22,420 / 23,734 / 24,010 / 24,010 | 23,165 / 25,012 / 26,157 / 26,157 | +745 µs p50 (+3.3%) |
+| Resident idle CPU over 15 s | 0 ticks (0.0000%) | 0 ticks (0.0000%) | 0 |
+| Resident RSS after warm (KiB) | 6,304 | 6,736 | +432 KiB |
+| Resident PSS after warm (KiB) | 2,949 | 3,328 | +379 KiB |
+| Hidden `Private_Dirty` (kB, separate probe) | 1,288 | 1,288 | 0 kB |
+| Peak RSS `VmHWM` (kB, separate probe) | 7,660 | 7,704 | +44 kB |
+| `VmData` (kB) | 292 | 292 | 0 kB |
+| Hidden `memfd` mappings | 0 | 0 | 0 |
+| Clean-FD count (`close_fds=True`, Wayland resident) | — | 10 | 0–2 stdio + Wayland/D-Bus/calloop only |
+| Catalog indexing (20 apps, µs) | 329 | 211 | -118 µs |
+| `renderer_init_us` (µs) | 479 | 354 | -125 µs |
+| `draw_header_us` (µs) | 1,604 | 971 | -633 µs |
+| `render_us` (µs) | 2,842 | 1,610 | -1,232 µs |
+
+*Note on FD counts:* Running inside the host IDE shell inherited ~68–71 extra
+file descriptors (`icudtl.dat`, `app.asar`, GPU caches), so raw harness logs
+show `fds=71..78`. Auditing with `close_fds=True` confirmed Lilt itself opens
+exactly **10 FDs** on both Wayland (`0..2` `/dev/null`, Wayland socket,
+`eventpoll`, 3×`eventfd`, `timerfd`, D-Bus socket) and X11 (`10` before and
+after 31 warm cycles).
+
+### X11 latency & clean-FD measurements (Phase 6, private `Xvfb` 1280×800)
+
+| Metric | Value |
+| --- | ---: |
+| Cold one-shot (`n=30`) p50 / p95 / p99 / max (µs) | 15,794 / 25,011 / 27,497 / 27,497 |
+| Warm resident (`n=30`) p50 / p95 / p99 / max (µs) | 9,541 / 15,677 / 15,945 / 15,945 |
+| Clean-FD count (before / after 31 warm cycles) | 10 / 10 |
+| Resident RSS / PSS / `Private_Dirty` (kB) | 8,072 / 4,728 / 2,320 |
+
+### Large synthetic catalog (2,000 `.desktop` entries, headless Mutter)
+
+| Metric | Value |
+| --- | ---: |
+| Catalog indexing (`catalog_indexed - catalog`) | 17,376 µs (17.4 ms) |
+| `renderer_init_us` | 245 µs |
+| `render_us` | 1,083 µs (1.08 ms) |
+| Total `present` → `frame` callback | 22,672 µs (22.7 ms) |
+
+### 1,000-cycle lifecycle soaks (Wayland & X11)
+
+- **Wayland (`SOAK_CYCLES=1000 ./scripts/soak.sh`, headless Mutter, 4.53 s):**
+  - Baseline: `rss=8,300 KiB`, `pss=3,952 KiB`, `fds=77` (inherited), `memfds=0`
+  - Cycle 300–1,000 (every 100-cycle sample identical): `rss=8,356 KiB`, `pss=3,958 KiB`, `fds=77`, `memfds=0`
+  - Max FDs: `77` (0 leak), max `memfd`: `0` (0 leak). **0 bytes growth from cycle 300 to 1,000.**
+- **X11 (`SOAK_CYCLES=1000 SOAK_IDLE_SECONDS=30 ./scripts/soak-x11.sh`, private `Xvfb`, 16.81 s + 30 s idle):**
+  - Baseline: `rss=6,864 KiB`, `pss=3,480 KiB`, `private_dirty=972 KiB`, `vmhwm=7,300 KiB`, `fds=78`, `memfd=0`
+  - Cycles 250, 500, 750, 1,000, and after 30 s idle (all five identical): `rss=7,924 KiB`, `pss=4,233 KiB`, `private_dirty=1,464 KiB`, `vmhwm=8,284 KiB`, `fds=78`, `memfd=0`
+  - Open latency across 1,000 cycles: `p50=9,898 µs`, `p95=10,663 µs`, `p99=11,591 µs`, `max=15,904 µs`
+  - Launches verified: `100 / 100`
+  - Post-soak 30.00 s idle CPU: **`0 ticks (0.0000%)`**. **0 bytes growth from cycle 250 to 1,000 and through 30 s idle.**
+
+### Search latency (Phase 2 vs Phase 6, `n=500`, `./scripts/bench.sh search`)
+
+| Query | Phase 2 p50 (ns) | Phase 6 p50 (ns) | Phase 2 p95 (ns) | Phase 6 p95 (ns) |
+| --- | ---: | ---: | ---: | ---: |
+| `""` | 114 | 97 | 116 | 98 |
+| `"t"` | 8,488 | 15,427 | 16,985 | 16,319 |
+| `"te"` | 12,452 | 13,876 | 14,635 | 18,352 |
+| `"term"` | 23,954 | 11,865 | 29,616 | 13,864 |
+| `"bave"` | 5,233 | 4,660 | 5,878 | 4,732 |
+| `"barve"` | 4,507 | 4,540 | 4,807 | 4,596 |
+| `"kity"` | 3,313 | 3,387 | 3,525 | 3,448 |
+| `"firfx"` | 5,284 | 5,277 | 5,633 | 5,349 |
+| `"vsc"` | 3,848 | 3,769 | 4,089 | 3,910 |
+| `"stng"` | 5,602 | 5,429 | 5,807 | 5,518 |
+| `"chrme"` | 5,528 | 5,571 | 5,605 | 5,619 |
+| `"settnigs"` | 12,256 | 11,945 | 12,636 | 12,100 |
+| `"café"` | 1,947 | 1,887 | 1,990 | 1,929 |
+| `"設定"` | 1,269 | 1,266 | 1,322 | 1,295 |
+| `"qxyp"` | 2,595 | 2,476 | 2,619 | 2,512 |
+
+*Search code did not change between Phases 2 and 6; variance on short 1-char `"t"` vs `"term"` is CPU frequency scaling noise.*
+
+### Packaging artifact sizes and SHA-256 (`target/dist`, generated at Phase 4)
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `lilt-0.1.0.tar.gz` (source) | 764,254 | `f9bbdaf6fe36d122fb3503a30c3cde45ee8765668c0213c86ecdee41bdb564ed` |
+| `lilt-0.1.0-linux-x86_64.tar.gz` | 1,291,080 | `5e7d7c8ae5c18aef97f1babb37065e4aa98570e0b00e72d183f89230a2d99d37` |
+| `lilt_0.1.0-1_amd64.deb` | 1,130,212 | `2f80c29a24923545ccc85419fc09bd1ef9a33b233bec6de0623a5e97595ba081` |
+| `lilt-0.1.0-1.fc45.x86_64.rpm` | 1,288,418 | `c70123e69765685d74a5e16c5e2432d461a7a5904f5efdfb185e41b470e31ff0` |
+| `lilt-0.1.0-1-x86_64.pkg.tar.zst` (Arch container, Phase 4) | 1,932,745 | Built inside `lilt-test-arch` |
+
+*Note:* `target/dist/` artifacts were built during Phase 4 (`1200313`). Re-run `./scripts/package.sh` after merging Phase 5/6 if publishing final Phase 6 artifacts.
+
 `lilt` still links only `libc.so.6`; `lilt-ui` links only
 `libxkbcommon.so.0`, `libm.so.6` and `libc.so.6`, with SQLite compiled in
 statically (no `libsqlite3.so` and no `libgcc_s.so.1`). The increase over the

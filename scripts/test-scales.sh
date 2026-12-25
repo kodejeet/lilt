@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the launcher in a private headless Mutter session at 100%, 125%,
-# 150% and 200% fractional scales. Does not touch the live desktop session.
+# 150%, 175% and 200% fractional scales. Does not touch the live desktop session.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 
@@ -84,7 +84,7 @@ set -eu
 root=$1
 ui=$2
 export XDG_RUNTIME_DIR="$root/run"
-mutter --headless --wayland --virtual-monitor 1920x1080 --no-x11 \
+mutter --headless --wayland --virtual-monitor 2100x1260 --no-x11 \
     >"$root/mutter.out" 2>"$root/mutter.err" &
 pid=$!
 cleanup() {
@@ -130,10 +130,11 @@ done <<'SCALES'
 1.0 120 460
 1.25 150 575
 1.5 180 690
+1.75 210 805
 2.0 240 920
 SCALES
 SH
 
 # Suppress the private bus daemon's shutdown diagnostics on stderr.
 /usr/bin/dbus-run-session -- bash "$root/session.sh" "$root" "$ui"
-echo "Scaling test passed: 100%, 125%, 150% and 200%"
+echo "Scaling test passed: 100%, 125%, 150%, 175% and 200%"
