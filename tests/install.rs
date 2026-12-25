@@ -277,3 +277,139 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
         "results=8\n"
     );
 }
+
+#[test]
+fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
+    let fixture = Fixture::new("prefix-rollback");
+    if fs::metadata(&fixture.root).unwrap().uid() == 0 {
+        eprintln!("skipping: install scripts intentionally refuse root");
+        return;
+    }
+    let state = fixture.root.join("state");
+    fs::create_dir_all(state.join("lilt")).unwrap();
+    let history = state.join("lilt/history.sqlite3");
+    fs::write(&history, "keep-history").unwrap();
+    let custom_prefix = fixture.root.join("custom");
+    let custom_prefix_str = custom_prefix.to_str().unwrap();
+
+    let run_with_state = |script: &str, args: &[&str]| {
+        Command::new(fixture.repo.join(script))
+            .args(args)
+            .env_clear()
+            .env("HOME", &fixture.home)
+            .env("XDG_DATA_HOME", &fixture.data)
+            .env("XDG_CONFIG_HOME", &fixture.config)
+            .env("XDG_STATE_HOME", &state)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fixture.root.join("fakebin").display()),
+            )
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap()
+    };
+
+    // --check reports host metadata without writing any files.
+    let output = run_with_state("install.sh", &["--check", "--prefix", custom_prefix_str]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Architecture:") && stdout.contains("Libc:"));
+    assert!(!custom_prefix.exists());
+
+    // --dry-run prints plan without creating files.
+    let output = run_with_state("install.sh", &["--dry-run", "--prefix", custom_prefix_str]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!custom_prefix.exists());
+
+    // Install v1 to custom prefix, then upgrade to v2 with config and history present.
+    let output = run_with_state(
+        "install.sh",
+        &["--prefix", custom_prefix_str, "--with-service"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::read_to_string(custom_prefix.join("bin/lilt"))
+            .unwrap()
+            .contains("v1")
+    );
+    let rendered_unit =
+        fs::read_to_string(custom_prefix.join("lib/systemd/user/lilt.service")).unwrap();
+    assert!(rendered_unit.contains(&format!(
+        "ExecStart={} --resident",
+        custom_prefix.join("bin/lilt-ui").display()
+    )));
+    fs::write(fixture.settings(), "results=6\n").unwrap();
+
+    write_binary(&fixture.repo.join("target/release/lilt"), "v2");
+    write_binary(&fixture.repo.join("target/release/lilt-ui"), "v2-ui");
+    let output = run_with_state(
+        "install.sh",
+        &["--prefix", custom_prefix_str, "--with-service"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::read_to_string(custom_prefix.join("bin/lilt"))
+            .unwrap()
+            .contains("v2")
+    );
+
+    // Explicit --rollback restores v1 while preserving config and history.
+    let output = run_with_state("install.sh", &["--rollback", "--prefix", custom_prefix_str]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::read_to_string(custom_prefix.join("bin/lilt"))
+            .unwrap()
+            .contains("v1")
+    );
+    assert!(
+        fs::read_to_string(custom_prefix.join("bin/lilt-ui"))
+            .unwrap()
+            .contains("v1-ui")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        "results=6\n"
+    );
+    assert_eq!(fs::read_to_string(&history).unwrap(), "keep-history");
+
+    // Uninstalling custom prefix removes binaries/desktop/unit, keeps config & history.
+    let output = run_with_state("uninstall.sh", &["--prefix", custom_prefix_str]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!custom_prefix.join("bin/lilt").exists());
+    assert!(!custom_prefix.join("bin/lilt-ui").exists());
+    assert!(
+        !custom_prefix
+            .join("share/applications/local.lilt.Launcher.desktop")
+            .exists()
+    );
+    assert!(!custom_prefix.join("lib/systemd/user/lilt.service").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        "results=6\n"
+    );
+    assert_eq!(fs::read_to_string(&history).unwrap(), "keep-history");
+}

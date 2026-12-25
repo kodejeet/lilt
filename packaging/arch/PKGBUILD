@@ -1,0 +1,63 @@
+# Maintainer: Lilt Maintainers <maintainers@lilt.local>
+pkgname=lilt
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Lightweight native Rust application launcher for Wayland and X11'
+arch=('x86_64' 'aarch64')
+url='https://github.com/kodejeet/lilt'
+license=('MIT')
+depends=('glibc' 'libxkbcommon')
+optdepends=(
+  'glib2: launch applications via gio/gdbus'
+  'fontconfig: automatic font discovery'
+  'librsvg: render SVG application icons'
+  'dbus: resident activation over the session bus'
+  'xdg-terminal-exec: launch Terminal=true desktop entries'
+  'cantarell-fonts: default UI font'
+  'ttf-dejavu: fallback UI font'
+)
+makedepends=('cargo' 'pkgconf')
+# Disable makepkg's GCC -flto=auto flag so bundled libsqlite3-sys links cleanly
+# with rustc's lld linker (Cargo still enables fat LTO for Rust code), and skip
+# the empty -debug package because release binaries are stripped by Cargo.
+options=('!lto' '!debug')
+source=("${pkgname}-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+# Optional build flag: pass LILT_WAYLAND_ONLY=1 to omit the x11rb backend.
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  if [[ -n "${LILT_WAYLAND_ONLY:-}" ]]; then
+    cargo build --locked --release --no-default-features --features ui --bins
+  else
+    cargo build --locked --release --bins
+  fi
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  if [[ -n "${LILT_WAYLAND_ONLY:-}" ]]; then
+    cargo test --locked --no-default-features --features ui
+  else
+    cargo test --locked
+  fi
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "${srcdir}/target/release/lilt" "${pkgdir}/usr/bin/lilt"
+  install -Dm755 "${srcdir}/target/release/lilt-ui" "${pkgdir}/usr/bin/lilt-ui"
+  install -Dm644 packaging/local.lilt.Launcher.desktop \
+    "${pkgdir}/usr/share/applications/local.lilt.Launcher.desktop"
+  install -d "${pkgdir}/usr/lib/systemd/user"
+  sed 's|^ExecStart=.*|ExecStart=/usr/bin/lilt-ui --resident|' packaging/lilt.service \
+    > "${pkgdir}/usr/lib/systemd/user/lilt.service"
+  chmod 644 "${pkgdir}/usr/lib/systemd/user/lilt.service"
+  install -Dm644 packaging/config "${pkgdir}/usr/share/doc/${pkgname}/config.example"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 THIRD_PARTY_NOTICES.md \
+    "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+}

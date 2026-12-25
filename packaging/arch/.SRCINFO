@@ -1,0 +1,23 @@
+pkgbase = lilt
+	pkgdesc = Lightweight native Rust application launcher for Wayland and X11
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/kodejeet/lilt
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	makedepends = pkgconf
+	depends = glibc
+	depends = libxkbcommon
+	optdepends = glib2: launch applications via gio/gdbus
+	optdepends = fontconfig: automatic font discovery
+	optdepends = librsvg: render SVG application icons
+	optdepends = dbus: resident activation over the session bus
+	optdepends = xdg-terminal-exec: launch Terminal=true desktop entries
+	optdepends = cantarell-fonts: default UI font
+	optdepends = ttf-dejavu: fallback UI font
+	source = lilt-0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = lilt
