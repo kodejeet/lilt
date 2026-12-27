@@ -1,7 +1,7 @@
 # Maintainer: Lilt Maintainers <maintainers@lilt.local>
 pkgname=lilt
-pkgver=0.1.0
-pkgrel=1
+pkgver=@VERSION@
+pkgrel=@RELEASE@
 pkgdesc='Lightweight native Rust application launcher for Wayland and X11'
 arch=('x86_64' 'aarch64')
 url='https://github.com/kodejeet/lilt'
@@ -22,7 +22,7 @@ makedepends=('cargo' 'pkgconf')
 # the empty -debug package because release binaries are stripped by Cargo.
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('@SOURCE_SHA256@')
 
 # Optional build flag: pass LILT_WAYLAND_ONLY=1 to omit the x11rb backend.
 build() {

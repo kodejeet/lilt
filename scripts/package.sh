@@ -23,7 +23,7 @@ usage() {
 Usage: ./scripts/package.sh [OPTIONS]
   --all           Build portable tarball, source tarball, .deb, .rpm (if rpmbuild present), and SHA256SUMS
   --tarball       Build reproducible portable binary tarball (.tar.gz)
-  --source-tar    Build reproducible source tarball (for Arch PKGBUILD / RPM source builds)
+  --source-tar    Build source tarball and matching checksum-pinned Arch recipes
   --deb           Build Debian/Ubuntu .deb package (requires dpkg-deb)
   --rpm           Build Fedora/RHEL/openSUSE .rpm package (requires rpmbuild)
   --checksums     Generate SHA256SUMS for artifacts in --out
@@ -61,6 +61,10 @@ while (( $# > 0 )); do
     shift
 done
 
+if [[ ! $LILT_VERSION =~ ^[0-9][0-9a-zA-Z.+_]*$ || ! $LILT_RELEASE =~ ^[0-9]+$ ]]; then
+    echo "Invalid package version or release" >&2
+    exit 2
+fi
 mkdir -p -- "$out_dir"
 work=$(mktemp -d "${TMPDIR:-/tmp}/lilt-pkg.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -108,7 +112,15 @@ build_source_tarball() {
         exit 1
     fi
     git archive --format=tar --prefix="${stem}/" HEAD | gzip -n -9 > "$archive"
-    echo "Built source tarball: $archive"
+    # Hash outside the archive to avoid a self-referential checksum.
+    local digest recipe
+    digest=$(sha256sum < "$archive")
+    for recipe in PKGBUILD .SRCINFO; do
+        sed -e "s/@SOURCE_SHA256@/${digest%% *}/g" \
+            -e "s/@VERSION@/$LILT_VERSION/g" -e "s/@RELEASE@/$LILT_RELEASE/g" \
+            "packaging/arch/$recipe.in" > "$out_dir/$recipe"
+    done
+    echo "Built source tarball and Arch recipes: $archive"
 }
 
 build_deb() {
@@ -214,4 +226,4 @@ build_checksums() {
 (( do_tarball )) && build_tarball
 (( do_deb )) && build_deb
 (( do_rpm )) && build_rpm
-(( do_checksums )) && build_checksums
+if (( do_checksums )); then build_checksums; fi
