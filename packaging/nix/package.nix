@@ -39,6 +39,7 @@ rustPlatform.buildRustPackage {
     "--skip=ui::draw::tests::renderer_loads_a_visible_fixture_font"
     "--skip=ui::draw::tests::host_fallback_renders_cjk_when_a_system_font_is_available"
     "--skip=ui::icons::tests::missing_converter_oversized_output_timeout_and_large_svg_are_bounded"
+    "--skip=failed_install_reverts_fresh_and_upgraded_files"
     "--skip=clean_install_upgrade_and_uninstall_preserve_modified_files"
     "--skip=custom_prefix_check_dry_run_rollback_and_history_preservation"
     "--skip=optional_xdg_autostart_installs_preserves_modifications_and_removes"

@@ -44,36 +44,12 @@ source scripts/paths.sh
 validate_paths
 check_ownership
 
+# Preflight both entries before deleting anything they may reference.
+check_startup_files 1 1
 if [[ -f $unit ]]; then
-    unit_check=$(mktemp)
-    render_unit packaging/lilt.service "$unit_check"
-    if same_contents "$unit_check" "$unit"; then
-        rm -f -- "$unit_check"
-        if command -v systemctl >/dev/null 2>&1 &&
-           { systemctl --user is-active --quiet lilt.service ||
-             systemctl --user is-enabled --quiet lilt.service; }; then
-            echo "First run: systemctl --user disable --now lilt.service" >&2
-            exit 1
-        fi
-        if [[ -L $config/systemd/user/graphical-session.target.wants/lilt.service ]]; then
-            echo "First run: systemctl --user disable --now lilt.service" >&2
-            exit 1
-        fi
-        rm -- "$unit"
-    else
-        rm -f -- "$unit_check"
-        echo "Keeping modified unit: $unit" >&2
-    fi
+    check_unit_inactive
+    rm -- "$unit"
 fi
-if [[ -f $autostart_file ]]; then
-    auto_check=$(mktemp)
-    render_autostart packaging/autostart/local.lilt.Launcher.desktop "$auto_check"
-    if same_contents "$auto_check" "$autostart_file"; then
-        rm -f -- "$auto_check" "$autostart_file"
-    else
-        rm -f -- "$auto_check"
-        echo "Keeping modified autostart entry: $autostart_file" >&2
-    fi
-fi
+rm -f -- "$autostart_file"
 rm -f -- "$binary" "$ui_binary" "$desktop"
 printf 'Retained your settings at %s and history at %s. Remove any manual shortcut from your desktop settings.\n' "$settings" "$history_db"

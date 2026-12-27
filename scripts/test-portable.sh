@@ -27,3 +27,43 @@ if ./scripts/check-portable.sh "$root" > "$root/result" 2>&1; then
     exit 1
 fi
 grep -q 'requires GLIBC_2.35' "$root/result"
+
+# Installer guard uses the detected host ABI rather than a fixed portable
+# baseline. Exercise it separately on these same ELF fixtures.
+bash -eu -o pipefail -s -- "$root" <<'BASH'
+source scripts/paths.sh
+root=$1
+arch=$(detect_host_arch)
+reject() {
+    if "$@" >"$root/rejection" 2>&1; then
+        echo "Unexpected success: $*" >&2
+        exit 1
+    fi
+}
+binary_compatible "$root/lilt" "$arch" glibc 2.34
+reject binary_compatible "$root/lilt-ui" "$arch" glibc 2.34
+grep -q GLIBC_2.35 "$root/rejection"
+other=aarch64
+[[ $arch != aarch64 ]] || other=x86_64
+reject binary_compatible "$root/lilt" "$other" glibc 2.45
+reject binary_compatible "$root/lilt" "$arch" musl 1.2
+reject binary_compatible "$root/lilt" "$arch" glibc unknown
+reject binary_compatible "$root/main.c" "$arch" glibc 2.45
+for bad in 2 2.34.rc 2.34.1.0 2.34x '' unknown; do
+    reject version_le "$bad" 2.34
+    reject version_le 2.34 "$bad"
+done
+reject version_le 2.34.1 2.34
+version_le 2.9 2.10
+cc -fPIE -pie -Wl,-z,pack-relative-relocs "$root/main.c" -L"$root" -lnew -o "$root/lilt-ui"
+reject binary_compatible "$root/lilt-ui" "$arch" glibc 2.45
+grep -q DT_RELR "$root/rejection"
+mkdir "$root/empty"
+PATH="$root/empty" reject binary_compatible "$root/lilt" "$arch" glibc 2.45
+grep -q 'readelf required' "$root/rejection"
+readelf() { echo "unparseable"; }
+reject binary_compatible "$root/lilt" "$arch" glibc 2.45
+readelf() { command readelf "$@"; return 1; }
+reject binary_compatible "$root/lilt" "$arch" glibc 2.45
+echo "Installer ELF rejection checks passed"
+BASH

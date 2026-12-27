@@ -21,8 +21,22 @@ fn make_executable(path: &Path) {
 }
 
 fn write_binary(path: &Path, label: &str) {
-    fs::write(path, format!("#!/bin/sh\necho {label}\nexit 0\n")).unwrap();
-    make_executable(path);
+    // Use a real native dynamic ELF, distinct for each upgrade generation.
+    let source = path.with_extension("c");
+    fs::write(&source, "int main(void) { return 0; }").unwrap();
+    assert!(
+        Command::new("cc")
+            .arg("-Wl,-z,nopack-relative-relocs")
+            .arg(&source)
+            .arg("-o")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut bytes = fs::read(path).unwrap();
+    bytes.extend_from_slice(label.as_bytes());
+    fs::write(path, bytes).unwrap();
 }
 
 struct Fixture {
@@ -133,11 +147,11 @@ impl Fixture {
     }
 
     fn assert_installed(&self, label: &str, ui_label: &str) {
-        assert!(fs::read_to_string(self.binary()).unwrap().contains(label));
+        assert!(fs::read(self.binary()).unwrap().ends_with(label.as_bytes()));
         assert!(
-            fs::read_to_string(self.ui_binary())
+            fs::read(self.ui_binary())
                 .unwrap()
-                .contains(ui_label)
+                .ends_with(ui_label.as_bytes())
         );
         let desktop = self.desktop_text();
         assert!(
@@ -240,7 +254,7 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
     );
 
     // A locally modified unit is refused by install --with-service and kept
-    // by uninstall while still removing the binaries and desktop entry.
+    // by uninstall along with the binaries and desktop entry.
     let output = fixture.run("install.sh", &["--with-service"]);
     assert!(output.status.success());
     fs::write(fixture.unit(), "modified unit\n").unwrap();
@@ -260,22 +274,13 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
         "modified unit\n"
     );
     let output = fixture.run("uninstall.sh", &[]);
-    assert!(
-        output.status.success(),
-        "uninstall with modified unit failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Modified unit"));
     assert_eq!(
         fs::read_to_string(fixture.unit()).unwrap(),
         "modified unit\n"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Keeping modified unit"),
-        "uninstaller did not report keeping modified unit"
-    );
-    assert!(!fixture.binary().exists());
-    assert!(!fixture.ui_binary().exists());
-    assert!(!fixture.desktop().exists());
+    fixture.assert_installed("v2", "v2-ui");
     assert_eq!(
         fs::read_to_string(fixture.settings()).unwrap(),
         "results=8\n"
@@ -293,7 +298,7 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
     fs::create_dir_all(state.join("lilt")).unwrap();
     let history = state.join("lilt/history.sqlite3");
     fs::write(&history, "keep-history").unwrap();
-    let custom_prefix = fixture.root.join("custom");
+    let custom_prefix = fixture.root.join("space prefix");
     let custom_prefix_str = custom_prefix.to_str().unwrap();
 
     let run_with_state = |script: &str, args: &[&str]| {
@@ -344,14 +349,14 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        fs::read_to_string(custom_prefix.join("bin/lilt"))
+        fs::read(custom_prefix.join("bin/lilt"))
             .unwrap()
-            .contains("v1")
+            .ends_with(b"v1")
     );
     let rendered_unit =
         fs::read_to_string(custom_prefix.join("lib/systemd/user/lilt.service")).unwrap();
     assert!(rendered_unit.contains(&format!(
-        "ExecStart={} --resident",
+        "ExecStart=\"{}\" --resident",
         custom_prefix.join("bin/lilt-ui").display()
     )));
     fs::write(fixture.settings(), "results=6\n").unwrap();
@@ -368,10 +373,32 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        fs::read_to_string(custom_prefix.join("bin/lilt"))
+        fs::read(custom_prefix.join("bin/lilt"))
             .unwrap()
-            .contains("v2")
+            .ends_with(b"v2")
     );
+
+    // A different prefix cannot direct a rollback into the original tree.
+    assert!(
+        !run_with_state("install.sh", &["--rollback"])
+            .status
+            .success()
+    );
+    let installed = custom_prefix.join("bin/lilt");
+    let desktop = custom_prefix.join("share/applications/local.lilt.Launcher.desktop");
+    for path in [
+        &installed,
+        &desktop,
+        &custom_prefix.join("lib/systemd/user/lilt.service"),
+    ] {
+        let original = fs::read(path).unwrap();
+        let edited = [original.as_slice(), b"# user edit\n"].concat();
+        fs::write(path, &edited).unwrap();
+        let output = run_with_state("install.sh", &["--rollback", "--prefix", custom_prefix_str]);
+        assert!(!output.status.success(), "overwrote {}", path.display());
+        assert_eq!(fs::read(path).unwrap(), edited);
+        fs::write(path, original).unwrap();
+    }
 
     // Explicit --rollback restores v1 while preserving config and history.
     let output = run_with_state("install.sh", &["--rollback", "--prefix", custom_prefix_str]);
@@ -381,14 +408,14 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        fs::read_to_string(custom_prefix.join("bin/lilt"))
+        fs::read(custom_prefix.join("bin/lilt"))
             .unwrap()
-            .contains("v1")
+            .ends_with(b"v1")
     );
     assert!(
-        fs::read_to_string(custom_prefix.join("bin/lilt-ui"))
+        fs::read(custom_prefix.join("bin/lilt-ui"))
             .unwrap()
-            .contains("v1-ui")
+            .ends_with(b"v1-ui")
     );
     assert_eq!(
         fs::read_to_string(fixture.settings()).unwrap(),
@@ -450,9 +477,48 @@ fn optional_xdg_autostart_installs_preserves_modifications_and_removes() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Modified autostart"));
     let output = fixture.run("uninstall.sh", &[]);
-    assert!(output.status.success());
+    assert!(!output.status.success());
+    fixture.assert_installed("v1", "v1-ui");
+
     assert_eq!(
         fs::read_to_string(&autostart).unwrap(),
         "custom autostart\n"
     );
+}
+
+#[test]
+fn failed_install_reverts_fresh_and_upgraded_files() {
+    let f = Fixture::new("failure");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    let dir = f.config.join("lilt");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = f.run("install.sh", &[]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!output.status.success());
+    assert!(!f.binary().exists() && !f.ui_binary().exists() && !f.desktop().exists());
+
+    // Inject a late rename failure after the binaries, desktop and settings.
+    let fail = f.root.join("fakebin/mv");
+    let inject = || {
+        fs::write(&fail, "#!/bin/bash\nif [[ ${!#} == */lilt.service ]]; then exit 1; fi\nexec /usr/bin/mv \"$@\"\n").unwrap();
+        make_executable(&fail);
+    };
+    inject();
+    assert!(!f.run("install.sh", &["--with-service"]).status.success());
+    assert!(!f.binary().exists() && !f.ui_binary().exists() && !f.desktop().exists());
+    assert!(!f.settings().exists() && !f.unit().exists());
+    fs::remove_file(&fail).unwrap();
+    assert!(f.run("install.sh", &[]).status.success());
+    let before = f.desktop_text();
+    fs::write(f.settings(), "results=8\n").unwrap();
+    write_binary(&f.repo.join("target/release/lilt"), "v2");
+    inject();
+    assert!(!f.run("install.sh", &["--with-service"]).status.success());
+    assert!(fs::read(f.binary()).unwrap().ends_with(b"v1"));
+    assert_eq!(f.desktop_text(), before);
+    assert_eq!(fs::read_to_string(f.settings()).unwrap(), "results=8\n");
+    assert!(!f.unit().exists());
 }

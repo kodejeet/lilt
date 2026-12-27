@@ -33,18 +33,16 @@ backup_dir=$state/lilt/install-backup
 
 validate_paths() {
     local path
+    if [[ $backup_dir != /* || -L $backup_dir || ( -e $backup_dir && ! -d $backup_dir ) ]]; then
+        printf 'Refusing unsafe backup directory: %s\n' "$backup_dir" >&2
+        exit 1
+    fi
     for path in "$binary" "$ui_binary" "$desktop" "$settings" "$unit" "$autostart_file"; do
-        if [[ $path != /* || -L $path || ( -e $path && ! -f $path ) ]]; then
+        if [[ $path != /* || $path =~ [[:cntrl:]] || -L $path || ( -e $path && ! -f $path ) ]]; then
             printf 'Refusing unsafe path: %s\n' "$path" >&2
             exit 1
         fi
     done
-}
-
-# Compare installed files by digest so the scripts only require sha256sum
-# (already needed for ownership checks), not diffutils' cmp.
-same_contents() {
-    [[ $(sha256sum < "$1") == "$(sha256sum < "$2")" ]]
 }
 
 # Refuse to overwrite or remove files owned by a system package manager.
@@ -83,32 +81,26 @@ check_package_owner() {
 # not replace or remove unrelated programs sharing the short names.
 check_ownership() {
     check_package_owner
+    local dispatcher_hash= ui_hash= digest
     if [[ -f $desktop ]]; then
-        grep -Eq '^X-Lilt-SHA256=[0-9a-f]{64}$' "$desktop" || {
-            echo "Unmanaged desktop file: $desktop" >&2
+        dispatcher_hash=$(sed -n 's/^X-Lilt-SHA256=//p' "$desktop")
+        ui_hash=$(sed -n 's/^X-Lilt-UI-SHA256=//p' "$desktop")
+        if [[ ! $dispatcher_hash =~ ^[0-9a-f]{64}$ || ! $ui_hash =~ ^[0-9a-f]{64}$ ]] ||
+           ! matches_rendered "$desktop" render_desktop "$dispatcher_hash" "$ui_hash"; then
+            echo "Unmanaged or modified desktop entry: $desktop" >&2
             exit 1
-        }
-        if [[ -f $ui_binary ]]; then
-            grep -Eq '^X-Lilt-UI-SHA256=[0-9a-f]{64}$' "$desktop" || {
-                echo "Unmanaged or modified UI binary: $ui_binary" >&2
-                exit 1
-            }
         fi
     fi
     if [[ -f $binary ]]; then
-        local digest expected
         digest=$(sha256sum < "$binary")
-        expected=$(sed -n 's/^X-Lilt-SHA256=//p' "$desktop" 2>/dev/null || true)
-        if [[ -z $expected || ${digest%% *} != "$expected" ]]; then
+        if [[ ${digest%% *} != "$dispatcher_hash" ]]; then
             echo "Unmanaged or modified binary: $binary" >&2
             exit 1
         fi
     fi
     if [[ -f $ui_binary ]]; then
-        local ui_digest ui_expected
-        ui_digest=$(sha256sum < "$ui_binary")
-        ui_expected=$(sed -n 's/^X-Lilt-UI-SHA256=//p' "$desktop" 2>/dev/null || true)
-        if [[ -z $ui_expected || ${ui_digest%% *} != "$ui_expected" ]]; then
+        digest=$(sha256sum < "$ui_binary")
+        if [[ ${digest%% *} != "$ui_hash" ]]; then
             echo "Unmanaged or modified UI binary: $ui_binary" >&2
             exit 1
         fi
@@ -184,75 +176,57 @@ detect_libc() {
 }
 
 version_le() {
-    local a=$1 b=$2
-    local a1=${a%%.*} a2=${a#*.}
-    local b1=${b%%.*} b2=${b#*.}
-    a2=${a2%%.*}
-    b2=${b2%%.*}
-    [[ $a1 =~ ^[0-9]+$ && $a2 =~ ^[0-9]+$ && $b1 =~ ^[0-9]+$ && $b2 =~ ^[0-9]+$ ]] || return 0
-    (( a1 < b1 || (a1 == b1 && a2 <= b2) ))
+    local re='^([0-9]{1,6})\.([0-9]{1,6})(\.([0-9]{1,6}))?$'
+    [[ $1 =~ $re ]] || return 1
+    local a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) c=$((10#${BASH_REMATCH[4]:-0}))
+    [[ $2 =~ $re ]] || return 1
+    local x=$((10#${BASH_REMATCH[1]})) y=$((10#${BASH_REMATCH[2]})) z=$((10#${BASH_REMATCH[4]:-0}))
+    (( a < x || (a == x && (b < y || (b == y && c <= z))) ))
 }
 
-elf_arch() {
-    local file=$1
-    command -v readelf >/dev/null 2>&1 || return 0
-    local hdr line
-    hdr=$(readelf -h "$file" 2>/dev/null || true)
-    [[ -n $hdr ]] || return 0
-    while IFS= read -r line; do
-        if [[ $line == *Machine:* ]]; then
-            if [[ $line == *X86-64* ]]; then
-                echo "x86_64"
-            elif [[ $line == *AArch64* ]]; then
-                echo "aarch64"
-            else
-                line=${line#*Machine:}
-                line=${line#"${line%%[![:space:]]*}"}
-                echo "${line%%[[:space:]]*}"
-            fi
-            return 0
-        fi
-    done <<< "$hdr"
-}
+# Inspect without executing the candidate. GNU readelf output is locale-sensitive.
+binary_compatible() {
+    local file=$1 host_arch=$2 libc_impl=$3 libc_ver=$4 info line v seen=0
+    command -v readelf >/dev/null 2>&1 || {
+        echo "Cannot verify $file: install binutils (readelf required)." >&2
+        return 1
+    }
+    if ! info=$(LC_ALL=C readelf -W -h -l -d -V -- "$file") ||
+       [[ ! $info =~ Class:[[:space:]]+ELF64 || $info != *"little endian"* ||
+          ! $info =~ Type:[[:space:]]+(DYN|EXEC) || $info != *"(NEEDED)"* ]]; then
+        echo "Cannot read a supported ELF executable from $file." >&2
+        return 1
+    fi
+    if [[ $info == *"(RELR)"* || $info == *GLIBC_ABI_DT_RELR* ]]; then
+        echo "$file: packed relocations (DT_RELR) are not portable. Rebuild Lilt." >&2
+        return 1
+    fi
+    case "$host_arch" in
+        x86_64) [[ $info =~ Machine:[[:space:]]+Advanced[[:space:]]Micro[[:space:]]Devices[[:space:]]X86-64 ]] ;;
+        aarch64) [[ $info =~ Machine:[[:space:]]+AArch64 ]] ;;
+        *) false ;;
+    esac || { echo "$file: missing or incompatible ELF machine for $host_arch." >&2; return 1; }
 
-elf_max_glibc() {
-    local file=$1
-    command -v readelf >/dev/null 2>&1 || return 0
-    local info line word v p1 p2 m1=0 m2=0 seen=0
-    info=$(readelf --version-info --wide "$file" 2>/dev/null || true)
-    [[ -n $info ]] || return 0
+    if [[ $libc_impl == musl && $info == *"Requesting program interpreter: /"*ld-musl-*.so.1\]* &&
+          $info == *"Shared library: [libc.musl-"* && $info != *GLIBC_* ]]; then
+        return 0
+    fi
+    if [[ $libc_impl != glibc || $info != *"Requesting program interpreter: /"*ld-linux-*.so.*\]* ||
+          $info != *"Shared library: [libc.so.6]"* ]]; then
+        echo "$file: unknown or incompatible ELF interpreter for $libc_impl." >&2
+        return 1
+    fi
     while IFS= read -r line; do
         [[ $line == *"Name: GLIBC_"* ]] || continue
-        for word in $line; do
-            [[ $word =~ ^GLIBC_([0-9]+)\.([0-9]+) ]] || continue
-            p1=${BASH_REMATCH[1]}
-            p2=${BASH_REMATCH[2]}
-            if (( !seen || p1 > m1 || (p1 == m1 && p2 > m2) )); then
-                m1=$p1; m2=$p2; seen=1
-            fi
-        done
+        v=${line#*Name: GLIBC_}
+        v=${v%%[[:space:]]*}
+        if ! version_le "$v" "$libc_ver"; then
+            echo "$file: unsupported GLIBC_$v (host glibc $libc_ver)." >&2
+            return 1
+        fi
+        seen=1
     done <<< "$info"
-    (( seen )) && echo "$m1.$m2" || true
-}
-
-binary_compatible() {
-    local file=$1
-    local host_arch=$2
-    local libc_impl=$3
-    local libc_ver=$4
-    local b_arch b_glibc
-    b_arch=$(elf_arch "$file")
-    if [[ -n $b_arch && $b_arch != "$host_arch" ]]; then
-        return 1
-    fi
-    b_glibc=$(elf_max_glibc "$file")
-    if [[ $libc_impl == musl && -n $b_glibc ]]; then
-        return 1
-    fi
-    if [[ $libc_impl == glibc && $libc_ver != unknown && -n $b_glibc ]]; then
-        version_le "$b_glibc" "$libc_ver" || return 1
-    fi
-    return 0
+    (( seen )) || { echo "$file: missing glibc version information." >&2; return 1; }
 }
 
 has_libxkbcommon() {
@@ -341,127 +315,60 @@ report_environment() {
     fi
 }
 
+render_desktop() {
+    local line
+    while IFS= read -r line; do
+        if [[ $line == Exec=* ]]; then printf 'Exec="%s"\n' "$binary"
+        else printf '%s\n' "$line"; fi
+    done < packaging/local.lilt.Launcher.desktop
+    printf 'X-Lilt-SHA256=%s\nX-Lilt-UI-SHA256=%s\n' "$1" "$2"
+}
+
 render_unit() {
-    local template=$1
-    local out=$2
-    if [[ $ui_binary == "$HOME/.local/bin/lilt-ui" ]]; then
-        cp -- "$template" "$out"
-    else
-        local line
-        : > "$out"
-        while IFS= read -r line || [[ -n $line ]]; do
-            if [[ $line == ExecStart=* ]]; then
-                printf 'ExecStart=%s --resident\n' "$ui_binary" >> "$out"
-            else
-                printf '%s\n' "$line" >> "$out"
-            fi
-        done < "$template"
-    fi
+    local line
+    while IFS= read -r line; do
+        if [[ $line != ExecStart=* || $ui_binary == "$HOME/.local/bin/lilt-ui" ]]; then
+            printf '%s\n' "$line"
+        elif [[ $ui_binary == *" "* || $ui_binary == *"'"* ]]; then
+            printf 'ExecStart="%s" --resident\n' "$ui_binary"
+        else
+            printf 'ExecStart=%s --resident\n' "$ui_binary"
+        fi
+    done < packaging/lilt.service
 }
 
 render_autostart() {
-    local template=$1
-    local out=$2
     local line
-    : > "$out"
-    while IFS= read -r line || [[ -n $line ]]; do
-        if [[ $line == Exec=* ]]; then
-            printf 'Exec="%s" --resident\n' "$ui_binary" >> "$out"
-        else
-            printf '%s\n' "$line" >> "$out"
-        fi
-    done < "$template"
+    while IFS= read -r line; do
+        if [[ $line == Exec=* ]]; then printf 'Exec="%s" --resident\n' "$ui_binary"
+        else printf '%s\n' "$line"; fi
+    done < packaging/autostart/local.lilt.Launcher.desktop
 }
 
-save_backup() {
-    local include_unit=$1
-    local include_autostart=${2:-0}
-    rm -rf -- "$backup_dir"
-    mkdir -p -- "$backup_dir"
-    local manifest="$backup_dir/manifest"
-    : > "$manifest"
-    local entry key path
-    for entry in "binary:$binary" "ui_binary:$ui_binary" "desktop:$desktop"; do
-        key=${entry%%:*}
-        path=${entry#*:}
-        if [[ -f $path ]]; then
-            cp -p -- "$path" "$backup_dir/$key"
-            printf '%s=%s\n' "$key" "$path" >> "$manifest"
-        fi
-    done
-    if (( include_unit )) && [[ -f $unit ]]; then
-        cp -p -- "$unit" "$backup_dir/unit"
-        printf 'unit=%s\n' "$unit" >> "$manifest"
-    fi
-    if (( include_autostart )) && [[ -f $autostart_file ]]; then
-        cp -p -- "$autostart_file" "$backup_dir/autostart"
-        printf 'autostart=%s\n' "$autostart_file" >> "$manifest"
-    fi
-    printf 'include_unit=%d\n' "$include_unit" >> "$manifest"
-    printf 'include_autostart=%d\n' "$include_autostart" >> "$manifest"
-    printf 'settings_path=%s\n' "$settings" >> "$manifest"
+matches_rendered() {
+    local path=$1 actual expected
+    shift
+    actual=$(sha256sum < "$path") || return 1
+    expected=$("$@" | sha256sum) || return 1
+    [[ $actual == "$expected" ]]
 }
 
-restore_backup() {
-    local manifest="$backup_dir/manifest"
-    if [[ ! -f $manifest ]]; then
-        echo "No installation backup found at $backup_dir" >&2
-        return 1
+check_startup_files() {
+    if (( $1 )) && [[ -f $unit ]] && ! matches_rendered "$unit" render_unit; then
+        echo "Modified unit: $unit. Back up and move the edited file before continuing." >&2
+        exit 1
     fi
-    local restored=0 key target tmp
-    local saw_binary=0 saw_ui=0 saw_desktop=0 saw_unit=0 saw_autostart=0 include_unit=0 include_autostart=0
-    while IFS='=' read -r key target; do
-        case "$key" in
-            binary)
-                mkdir -p -- "$(dirname -- "$target")"
-                tmp=$(mktemp -- "$target.rollback.XXXXXX")
-                cp -p -- "$backup_dir/binary" "$tmp"
-                mv -fT -- "$tmp" "$target"
-                saw_binary=1; restored=1
-                ;;
-            ui_binary)
-                mkdir -p -- "$(dirname -- "$target")"
-                tmp=$(mktemp -- "$target.rollback.XXXXXX")
-                cp -p -- "$backup_dir/ui_binary" "$tmp"
-                mv -fT -- "$tmp" "$target"
-                saw_ui=1; restored=1
-                ;;
-            desktop)
-                mkdir -p -- "$(dirname -- "$target")"
-                tmp=$(mktemp -- "$target.rollback.XXXXXX")
-                cp -p -- "$backup_dir/desktop" "$tmp"
-                mv -fT -- "$tmp" "$target"
-                saw_desktop=1; restored=1
-                ;;
-            unit)
-                mkdir -p -- "$(dirname -- "$target")"
-                tmp=$(mktemp -- "$target.rollback.XXXXXX")
-                cp -p -- "$backup_dir/unit" "$tmp"
-                mv -fT -- "$tmp" "$target"
-                saw_unit=1; restored=1
-                ;;
-            autostart)
-                mkdir -p -- "$(dirname -- "$target")"
-                tmp=$(mktemp -- "$target.rollback.XXXXXX")
-                cp -p -- "$backup_dir/autostart" "$tmp"
-                mv -fT -- "$tmp" "$target"
-                saw_autostart=1; restored=1
-                ;;
-            include_unit) include_unit=$target ;;
-            include_autostart) include_autostart=$target ;;
-        esac
-    done < "$manifest"
-    (( saw_binary )) || rm -f -- "$binary"
-    (( saw_ui )) || rm -f -- "$ui_binary"
-    (( saw_desktop )) || rm -f -- "$desktop"
-    if (( include_unit )) && (( ! saw_unit )); then
-        rm -f -- "$unit"
+    if (( $2 )) && [[ -f $autostart_file ]] && ! matches_rendered "$autostart_file" render_autostart; then
+        echo "Modified autostart entry: $autostart_file. Back up and move the edited file before continuing." >&2
+        exit 1
     fi
-    if (( include_autostart )) && (( ! saw_autostart )); then
-        rm -f -- "$autostart_file"
+}
+
+check_unit_inactive() {
+    if [[ -L $config/systemd/user/graphical-session.target.wants/lilt.service ]] ||
+       { command -v systemctl >/dev/null 2>&1 &&
+         { systemctl --user is-active --quiet lilt.service || systemctl --user is-enabled --quiet lilt.service; }; }; then
+        echo "First run: systemctl --user disable --now lilt.service" >&2
+        exit 1
     fi
-    if (( ! restored )); then
-        echo "Backup manifest did not restore any files (fresh install rolled back)." >&2
-    fi
-    printf 'Rolled back installation; retained user config (%s) and history (%s).\n' "$settings" "$history_db"
 }
