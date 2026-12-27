@@ -9,18 +9,21 @@ cd -- "$(dirname -- "$0")/.."
 portable=${LILT_PORTABLE_DIR:-$PWD/target/portable}
 musl=${LILT_MUSL_DIR:-$PWD/target/musl}
 out_dir=${LILT_MATRIX_DIR:-$PWD/target/matrix-results}
+source scripts/matrix-common.sh
 mkdir -p "$out_dir"
 tsv="$out_dir/distros.tsv"
 
+core_only=0
 with_nix=0
 with_silverblue=0
 declare -a filter=()
 while (( $# > 0 )); do
     case "$1" in
+        --core) core_only=1 ;;
         --with-nix) with_nix=1 ;;
         --with-silverblue) with_silverblue=1 ;;
         -h|--help)
-            echo "Usage: ./scripts/test-matrix-distros.sh [--with-nix] [--with-silverblue] [id ...]"
+            echo "Usage: ./scripts/test-matrix-distros.sh [--core] [--with-nix] [--with-silverblue] [id ...]"
             exit 0
             ;;
         *) filter+=("$1") ;;
@@ -48,16 +51,13 @@ record() {
     exit 2
 }
 
-if (( ${#filter[@]} == 0 )); then
-    printf 'id\tlabel\timage\tstatus\tdetails\n' > "$tsv"
-elif [[ ! -f $tsv ]]; then
-    printf 'id\tlabel\timage\tstatus\tdetails\n' > "$tsv"
-fi
+# Each invocation records one run. Never mix old rows with a filtered rerun.
+printf 'id\tlabel\timage\tstatus\tdetails\n' > "$tsv"
 
 run_container_check() {
     local id=$1 label=$2 image=$3 pm=$4 kind=$5
     local log="$out_dir/distro-$id.log"
-    local src_dir=$portable
+    local src_dir=$portable limit=240
     local mount_path=/portable
     if [[ $kind == musl ]]; then
         if [[ ! -x $musl/lilt || ! -x $musl/lilt-ui ]]; then
@@ -68,10 +68,12 @@ run_container_check() {
         mount_path=/musl
     fi
 
-    if timeout 240 docker run --rm -i \
+    # zypper refreshes remote repository metadata on every disposable run.
+    [[ $pm != zypper ]] || limit=900
+    if matrix_run "$log" distros "$id" timeout "$limit" docker run --rm -i \
         -v "$PWD:/work:ro" \
         -v "$src_dir:$mount_path:ro" \
-        "$image" sh -s "$pm" "$mount_path" "$kind" >"$log" 2>&1 <<'CONTAINER'
+        "$image" sh -s "$pm" "$mount_path" "$kind" <<'CONTAINER'
 set -eu
 pm=$1
 src=$2
@@ -87,8 +89,18 @@ case "$pm" in
         dnf install -y --setopt=install_weak_deps=False bash binutils libxkbcommon xkeyboard-config fontconfig dejavu-sans-fonts >/dev/null
         ;;
     zypper)
-        zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null
-        zypper --non-interactive install --no-recommends bash coreutils binutils libxkbcommon0 xkeyboard-config fontconfig dejavu-fonts >/dev/null
+        # Leap includes large non-OSS, codec and update channels. Use only the
+        # signed base repository for this minimum-runtime check.
+        if [ -f /etc/zypp/repos.d/repo-oss.repo ]; then
+            # Avoid redirecting each package to a different regional mirror.
+            sed -i 's|^baseurl=http://download.opensuse.org/distribution/leap/|baseurl=https://downloadcontent.opensuse.org/distribution/leap/|' /etc/zypp/repos.d/repo-oss.repo
+            zypper --non-interactive --gpg-auto-import-keys refresh repo-oss >/dev/null
+            set -- --repo repo-oss
+        else
+            zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null
+            set --
+        fi
+        zypper --non-interactive --no-refresh install "$@" --no-recommends bash coreutils binutils libxkbcommon0 xkeyboard-config fontconfig dejavu-fonts >/dev/null
         ;;
     pacman)
         pacman -Sy --noconfirm --quiet --needed bash coreutils binutils libxkbcommon xkeyboard-config fontconfig ttf-dejavu >/dev/null
@@ -112,14 +124,12 @@ HOME=/tmp/home ./install.sh --check --prefix /tmp/home/.local --source "$src"
 if [ "$pm" = gentoo ]; then
     ldd --version | head -n1
     if [ -e /usr/lib64/libxkbcommon.so.0 ] || [ -e /usr/lib/libxkbcommon.so.0 ]; then
-        "$src/lilt" --help
-        "$src/lilt-ui" --help
-        echo "DISTRO_RESULT=PASS_FULL"
+        echo "Gentoo UI library found"
     else
         "$src/lilt" --help
         echo "DISTRO_RESULT=PASS_DISPATCHER_NO_XKB"
+        exit 0
     fi
-    exit 0
 fi
 
 HOME=/tmp/home ./install.sh --prefix /tmp/home/.local --source "$src" --with-autostart
@@ -127,10 +137,13 @@ HOME=/tmp/home ./install.sh --prefix /tmp/home/.local --source "$src" --with-aut
 /tmp/home/.local/bin/lilt --help
 /tmp/home/.local/bin/lilt-ui --help
 test -f /tmp/home/.config/autostart/local.lilt.Launcher.desktop
+HOME=/tmp/home ./install.sh --rollback --prefix /tmp/home/.local
+/tmp/home/.local/bin/lilt-ui --help
 HOME=/tmp/home ./uninstall.sh --prefix /tmp/home/.local
 test ! -e /tmp/home/.local/bin/lilt
 test ! -e /tmp/home/.local/bin/lilt-ui
 test ! -e /tmp/home/.config/autostart/local.lilt.Launcher.desktop
+echo "LIFECYCLE=PASS"
 echo "DISTRO_RESULT=PASS_FULL"
 CONTAINER
     then
@@ -140,8 +153,10 @@ CONTAINER
         res=$(awk -F= '/^DISTRO_RESULT=/ {print $2; exit}' "$log" || true)
         if [[ $res == PASS_DISPATCHER_NO_XKB ]]; then
             record "$id" "$label" "$image" "PARTIAL" "libc=${libc:-unknown}; service=${svc:-unknown}; dispatcher loaded; libxkbcommon.so.0 absent in minimal stage3"
+        elif [[ $res != PASS_FULL ]]; then
+            record "$id" "$label" "$image" "FAIL" "No completion marker in $log"
         else
-            record "$id" "$label" "$image" "PASS" "libc=${libc:-unknown}; service=${svc:-unknown}; install/upgrade/autostart/help/uninstall verified"
+            record "$id" "$label" "$image" "PASS" "libc=${libc:-unknown}; service=${svc:-unknown}; install/upgrade/autostart/help/rollback/uninstall verified"
         fi
     else
         record "$id" "$label" "$image" "FAIL" "See $log"
@@ -149,6 +164,8 @@ CONTAINER
 }
 
 specs=(
+    "opensuse-leap|openSUSE Leap 15.6|opensuse/leap:15.6|zypper|glibc"
+    "opensuse-tumbleweed|openSUSE Tumbleweed|opensuse/tumbleweed:latest|zypper|glibc"
     "ubuntu-22.04|Ubuntu 22.04|ubuntu:22.04|apt|glibc"
     "ubuntu-24.04|Ubuntu 24.04|ubuntu:24.04|apt|glibc"
     "ubuntu-26.04|Ubuntu 26.04|ubuntu:26.04|apt|glibc"
@@ -156,8 +173,6 @@ specs=(
     "debian-13|Debian 13 (trixie)|debian:trixie|apt|glibc"
     "fedora|Fedora 45|fedora:45|dnf|glibc"
     "arch|Arch Linux|archlinux:latest|pacman|glibc"
-    "opensuse-tumbleweed|openSUSE Tumbleweed|opensuse/tumbleweed:latest|zypper|glibc"
-    "opensuse-leap|openSUSE Leap 15.6|opensuse/leap:15.6|zypper|glibc"
     "rocky-9|Rocky Linux 9|rockylinux/rockylinux:9|dnf|glibc"
     "alma-9|AlmaLinux 9|almalinux:9|dnf|glibc"
     "linux-mint-22|Linux Mint 22|linuxmintd/mint22-amd64:latest|apt|glibc"
@@ -167,11 +182,24 @@ specs=(
     "gentoo|Gentoo (stage3)|gentoo/stage3:latest|gentoo|glibc"
 )
 
+# Keep downloads sequential by default. Each job writes a distinct log and
+# appends a single short TSV record. Wait for every job before optional probes.
+jobs=${LILT_MATRIX_JOBS:-1}
+[[ $jobs =~ ^[1-4]$ ]] || { echo "LILT_MATRIX_JOBS must be 1 to 4" >&2; exit 2; }
+running=0
 for spec in "${specs[@]}"; do
     IFS='|' read -r id label image pm kind <<< "$spec"
     want "$id" || continue
-    run_container_check "$id" "$label" "$image" "$pm" "$kind"
+    if (( core_only )) && [[ $id == gentoo ]]; then continue; fi
+    run_container_check "$id" "$label" "$image" "$pm" "$kind" &
+    running=$((running + 1))
+    if (( running >= jobs )); then
+        wait -n
+        running=$((running - 1))
+    fi
 done
+while (( running )); do wait -n; running=$((running - 1)); done
+if (( core_only )); then exit 0; fi
 
 if want "pop-os"; then
     record "pop-os" "Pop!_OS" "none" "DERIVED" "No official Docker Hub image; Ubuntu-based, covered via Ubuntu 22.04/24.04/26.04"
@@ -183,11 +211,12 @@ fi
 if want "fedora-silverblue"; then
     log="$out_dir/distro-fedora-silverblue.log"
     if (( with_silverblue )); then
-        if timeout 300 docker run --rm -i -v "$PWD:/work:ro" -v "$portable:/portable:ro" \
-            quay.io/fedora-ostree-desktops/silverblue:41 bash -eu -s >"$log" 2>&1 <<'SB'
+        if matrix_run "$log" distros fedora-silverblue timeout 300 docker run --rm -i -v "$PWD:/work:ro" -v "$portable:/portable:ro" \
+            quay.io/fedora-ostree-desktops/silverblue:41 bash -eu -s <<'SB'
 mkdir -p /tmp/pkg /tmp/home
 cp -a /work/install.sh /work/uninstall.sh /work/scripts /work/packaging /tmp/pkg/
 cd /tmp/pkg
+dnf install -y binutils libxkbcommon >/dev/null
 HOME=/tmp/home ./install.sh --check --prefix /tmp/home/.local --source /portable
 HOME=/tmp/home ./install.sh --prefix /tmp/home/.local --source /portable --with-autostart
 /tmp/home/.local/bin/lilt --help
@@ -201,13 +230,13 @@ SB
             record "fedora-silverblue" "Fedora Silverblue" "quay.io/fedora-ostree-desktops/silverblue:41" "FAIL" "See $log"
         fi
     else
-        if timeout 60 docker run --rm -i -v "$PWD:/work:ro" -v "$portable:/portable:ro" \
-            fedora:45 bash -eu -s >"$log" 2>&1 <<'SBSIM'
+        if matrix_run "$log" distros fedora-silverblue timeout 60 docker run --rm -i -v "$PWD:/work:ro" -v "$portable:/portable:ro" \
+            fedora:45 bash -eu -s <<'SBSIM'
 touch /run/ostree-booted
 mkdir -p /tmp/pkg /tmp/home
 cp -a /work/install.sh /work/uninstall.sh /work/scripts /work/packaging /tmp/pkg/
 cd /tmp/pkg
-HOME=/tmp/home ./install.sh --check --prefix /tmp/home/.local --source /portable | tee /tmp/out
+HOME=/tmp/home ./install.sh --check --prefix /tmp/home/.local | tee /tmp/out
 grep -q "Immutable root:  ostree" /tmp/out
 echo "DISTRO_RESULT=PASS_SIMULATED"
 SBSIM
@@ -222,17 +251,18 @@ fi
 if want "nixos"; then
     log="$out_dir/distro-nixos.log"
     if (( with_nix )); then
-        if timeout 480 docker run --rm -v "$PWD:/src:ro" nixos/nix:latest sh -eu -c '
-cp -a /src /tmp/lilt
-rm -rf /tmp/lilt/target
-git config --global --add safe.directory /tmp/lilt
+        if matrix_run "$log" distros nixos timeout 1200 docker run --rm -v "$PWD:/src:ro" nixos/nix:latest bash -eu -c '
+mkdir /tmp/lilt
 cd /tmp/lilt
-out=$(nix --extra-experimental-features "nix-command flakes" build .#lilt --no-link --print-out-paths)
+cp -a /src/{.cargo,Cargo.*,build.rs,flake.*,src,scripts,packaging,tests,examples,*.sh,*.md,LICENSE} .
+out=$(nix --extra-experimental-features "nix-command flakes" build .#lilt --no-update-lock-file --no-link --print-out-paths)
 test -f "$out/share/doc/lilt/autostart.desktop.example"
+test -f "$out/share/applications/local.lilt.Launcher.desktop"
+grep -Fx "ExecStart=$out/bin/lilt-ui --resident" "$out/lib/systemd/user/lilt.service"
 "$out/bin/lilt" --help
 "$out/bin/lilt-ui" --help
 echo "DISTRO_RESULT=PASS_FULL"
-' >"$log" 2>&1; then
+'; then
             record "nixos" "NixOS" "nixos/nix:latest" "PASS" "nix build .#lilt (checkPhase, installPhase, autostart.desktop.example, --help) verified"
         else
             record "nixos" "NixOS" "nixos/nix:latest" "FAIL" "See $log"

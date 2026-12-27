@@ -74,5 +74,5 @@ env \
         ui::tests::wayland_lifecycle_soak -- --exact --ignored --nocapture --test-threads=1
 INNER
 
-/usr/bin/dbus-run-session -- bash "$root/session.sh" "$root" "$cycles"
+dbus-run-session -- bash "$root/session.sh" "$root" "$cycles"
 echo "Lifecycle soak passed: $cycles open/filter/launch/dismiss cycles"

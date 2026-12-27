@@ -115,16 +115,17 @@ xa_res = x11.XInternAtom(dpy, b"RESOURCE_MANAGER", 0)
 
 def find_lilt():
     r = ctypes.c_ulong(); p = ctypes.c_ulong(); ch = ctypes.POINTER(ctypes.c_ulong)(); n = ctypes.c_uint()
-    if not x11.XQueryTree(dpy, root, ctypes.byref(r), ctypes.byref(p), ctypes.byref(ch), ctypes.byref(n)): return 0
-    found = 0
+    assert x11.XQueryTree(dpy, root, ctypes.byref(r), ctypes.byref(p), ctypes.byref(ch), ctypes.byref(n))
+    found = []
     for i in range(n.value):
         w = ch[i]
         t = ctypes.c_ulong(); f = ctypes.c_int(); ni = ctypes.c_ulong(); ba = ctypes.c_ulong(); pr = ctypes.POINTER(ctypes.c_ubyte)()
         if x11.XGetWindowProperty(dpy, w, xa_class, 0, 32, 0, 31, ctypes.byref(t), ctypes.byref(f), ctypes.byref(ni), ctypes.byref(ba), ctypes.byref(pr)) == 0 and pr:
             raw = bytes(pr[:ni.value]); x11.XFree(pr)
-            if b"lilt" in raw.lower(): found = w; break
+            if b"lilt" in raw.lower(): found.append(w)
     if ch: x11.XFree(ch)
-    return found
+    assert len(found) <= 1, f"duplicate Lilt windows: {found}"
+    return found[0] if found else 0
 
 def geom(w):
     r = ctypes.c_ulong(); x = ctypes.c_int(); y = ctypes.c_int(); ww = ctypes.c_uint(); hh = ctypes.c_uint(); b = ctypes.c_uint(); d = ctypes.c_uint()
@@ -231,12 +232,17 @@ start_res() {
 stop_res() {
     if [[ -n $ui ]]; then kill "$ui" 2>/dev/null || true; wait "$ui" 2>/dev/null || true; ui=""; fi
 }
-start_res
-
 echo "=== 2. Broken WAYLAND_DISPLAY fallback to X11 ==="
-WAYLAND_DISPLAY=wayland-nonexistent LILT_BACKEND=auto timeout 5 "$bin/lilt-ui" >/dev/null 2>"$root/fallback.err" &
-fp=$!; sleep 0.25; kill "$fp" 2>/dev/null || true; wait "$fp" 2>/dev/null || true
-grep -qi 'wayland' "$root/fallback.err" && echo "PASS: broken WAYLAND_DISPLAY warns and falls back"
+WAYLAND_DISPLAY=wayland-nonexistent LILT_BACKEND=auto timeout 10 "$bin/lilt-ui" >/dev/null 2>"$root/fallback.err" &
+fp=$!
+python3 "$drv" wait 5 >/dev/null
+python3 "$drv" luma | awk '$1 > 0 { drawn=1 } END { exit !drawn }'
+grep -q 'falling back to X11' "$root/fallback.err"
+python3 "$drv" key Escape
+python3 "$drv" gone 5
+wait "$fp"
+echo "PASS: broken Wayland socket produced a rendered, dismissible X11 window"
+start_res
 
 echo "=== 3. Alt+1..Alt+8, Alt+9 (out-of-range), Alt+0 (last visible) ==="
 # With rows=8, 10+ apps show 8 visible slots; Alt+1..8 launch slots 1..8, Alt+0 launches slot 8, Alt+9 does nothing.
@@ -385,7 +391,7 @@ for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.03; done
 [[ $(cat "$HOME/launched") == Epsilon ]]
 echo "PASS: SQLite persistence & ranking across resident restart"
 
-echo "=== 9. Failed launch keeps panel open; Terminal=true without helper errors ==="
+echo "=== 9. Failed launch reports an error and keeps the panel open ==="
 timeout 5 "$bin/lilt"
 python3 "$drv" wait 5 >/dev/null
 python3 "$drv" type "brokenapp"
@@ -394,7 +400,11 @@ sleep 0.25
 python3 "$drv" wait 1 >/dev/null || { echo "FAIL: broken launch should keep panel open" >&2; exit 1; }
 python3 "$drv" key Escape
 python3 "$drv" gone 5
-grep -qi 'broken\|no such file\|lilt-missing-bin' "$HOME/ui.err" || echo "  (note: error reported via gio stderr)"
+grep -Ei 'broken|no such file|lilt-missing-bin|launch.+fail|fail.+launch' "$HOME/ui.err" || {
+    cat "$HOME/ui.err" >&2
+    echo "Missing launch failure diagnostic" >&2
+    exit 1
+}
 echo "PASS: failed launch keeps panel open safely"
 
 echo "=== 10. All 5 scales on X11 (100%, 125%, 150%, 175%, 200%) via Xft.dpi ==="
@@ -441,24 +451,41 @@ for _ in $(seq 1 20); do
     pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done
-python3 "$drv" wait 5 >/dev/null
+# Check the settled burst twice and require the same, single rendered panel.
+panel=$(python3 "$drv" wait 5)
+python3 "$drv" luma | awk '$1 > 0 { drawn=1 } END { exit !drawn }'
+[[ $(python3 "$drv" wait 1) == "$panel" ]]
 python3 "$drv" key Escape
 python3 "$drv" gone 5
 kill -0 "$ui"
-echo "PASS: 20 concurrent lilt invocations all exited 0 with resident intact"
+echo "PASS: 20 concurrent invocations left one stable panel and a live resident"
 
-echo "=== 13. Display server disconnection (hidden) ==="
-kill -9 "$xvfb"
-wait "$xvfb" 2>/dev/null || true
-for _ in $(seq 1 50); do
-    if ! kill -0 "$ui" 2>/dev/null; then break; fi
-    sleep 0.05
+echo "=== 13. Graceful and abrupt X11 server disconnection ==="
+for signal in TERM KILL; do
+    if [[ $signal == KILL ]]; then
+        Xvfb "$DISPLAY" -screen 0 1920x1080x24 -ac -noreset >"$HOME/xvfb.log" 2>&1 &
+        xvfb=$!
+        for _ in $(seq 1 100); do [[ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]] && break; sleep 0.03; done
+        start_res
+        timeout 5 "$bin/lilt"
+        python3 "$drv" wait 5 >/dev/null
+    fi
+    kill -0 "$ui"
+    kill -s "$signal" "$xvfb"
+    wait "$xvfb" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        kill -0 "$ui" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -0 "$ui" 2>/dev/null; then
+        echo "FAIL: resident still alive after Xvfb $signal" >&2
+        exit 1
+    fi
+    status=0
+    wait "$ui" || status=$?
+    (( status == 0 || status == 1 )) || { echo "Unexpected resident status $status" >&2; exit 1; }
+    ui=""
+    echo "PASS: resident exited after Xvfb $signal (status $status)"
 done
-if kill -0 "$ui" 2>/dev/null; then
-    echo "FAIL: resident still alive after Xvfb kill" >&2
-    exit 1
-fi
-echo "PASS: resident exited cleanly after X11 disconnect"
-ui=""
 echo "ALL FUNCTIONAL X11 QA CHECKS PASSED"
 SESSION

@@ -2162,19 +2162,19 @@ mod tests {
         );
         assert_eq!(end.memfds, 0, "hidden resident retained a memfd buffer");
         assert!(
-            end.fds <= baseline.fds + 2,
+            end.fds <= baseline.fds,
             "file descriptors leaked: baseline {} end {}",
             baseline.fds,
             end.fds
         );
         assert!(
-            end.rss_kib <= baseline.rss_kib + 4096,
+            end.rss_kib <= baseline.rss_kib + 1024,
             "RSS grew by {} KiB over {} cycles",
             end.rss_kib.saturating_sub(baseline.rss_kib),
             cycles - warmup
         );
         assert!(
-            end.pss_kib <= baseline.pss_kib + 2048,
+            end.pss_kib <= baseline.pss_kib + 512,
             "PSS grew by {} KiB over {} cycles",
             end.pss_kib.saturating_sub(baseline.pss_kib),
             cycles - warmup

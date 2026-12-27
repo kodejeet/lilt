@@ -5,7 +5,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 
-for tool in Xvfb dbus-run-session gdbus gio timeout python3; do
+for tool in Xvfb dbus-run-session gdbus gio timeout python3 xclip setxkbmap; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }
 done
 
@@ -201,8 +201,27 @@ def tap(sym_name, mod=None):
     x11.XFlush(dpy)
     time.sleep(0.04)
 
+class Attributes(ctypes.Structure):
+    _fields_ = [
+        ("geometry", ctypes.c_int * 6), ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong), ("gravity_and_backing", ctypes.c_int * 4),
+        ("backing", ctypes.c_ulong * 2), ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong), ("installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("other_masks", ctypes.c_long * 2),
+        ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p),
+    ]
+x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(Attributes)]
+
 cmd = sys.argv[1]
-if cmd == "wait-window":
+if cmd == "wait-wm":
+    # Only one client can own SubstructureRedirectMask on the root.
+    attrs = Attributes()
+    for _ in range(200):
+        if x11.XGetWindowAttributes(dpy, root, ctypes.byref(attrs)) and attrs.all_event_masks & (1 << 20):
+            sys.exit(0)
+        time.sleep(0.05)
+    sys.exit("No window manager claimed the X11 root")
+elif cmd == "wait-window":
     deadline = time.monotonic() + float(sys.argv[2])
     while time.monotonic() < deadline:
         w = find_lilt()
@@ -305,7 +324,13 @@ elif cmd == "focus-other":
     other = x11.XCreateSimpleWindow(dpy, root, 0, 0, 100, 100, 0, 0, 0)
     x11.XMapWindow(dpy, other)
     x11.XFlush(dpy)
-    time.sleep(0.08)
+    attrs = Attributes()
+    for _ in range(100):
+        if x11.XGetWindowAttributes(dpy, other, ctypes.byref(attrs)) and attrs.map_state == 2:
+            break
+        time.sleep(0.02)
+    else:
+        sys.exit("Focus target did not become viewable")
     x11.XSetInputFocus(dpy, other, 1, 0)
     x11.XFlush(dpy)
     time.sleep(0.15)
@@ -346,7 +371,7 @@ done
 
 export HOME="$root" XDG_RUNTIME_DIR="$root/run" XDG_CONFIG_HOME="$root/config"
 export XDG_CACHE_HOME="$root/cache" XDG_DATA_HOME="$root/data" XDG_STATE_HOME="$root/state"
-export XDG_DATA_DIRS="$root/empty" LILT_HISTORY="$root/history.sqlite3"
+export XDG_DATA_DIRS=/usr/local/share:/usr/share LILT_HISTORY="$root/history.sqlite3"
 export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=x11 DISPLAY="$disp"
 
 dbus-run-session -- bash -eu -o pipefail -s -- "$bin" "$probe_ui" "$root/x11_driver.py" "${LILT_X11_WM:-}" <<'SESSION'
@@ -354,6 +379,7 @@ bin=$1
 probe_ui=$2
 driver=$3
 wm_cmd=$4
+trap 'echo "X11 check failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -ac -noreset +extension RANDR +extension XKB +extension SHAPE +extension XTEST >"$HOME/xvfb.log" 2>&1 &
 xvfb=$!
 wm=
@@ -369,11 +395,30 @@ for _ in $(seq 1 100); do
     if [[ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]]; then break; fi
     sleep 0.03
 done
+check_wm() {
+    if ! kill -0 "$wm" 2>/dev/null || ! python3 "$driver" wait-wm || ! kill -0 "$wm" 2>/dev/null; then
+        tail -30 "$HOME/wm.log" >&2
+        echo "Window manager unavailable: $wm_cmd" >&2
+        exit 1
+    fi
+}
 if [[ -n $wm_cmd ]]; then
     $wm_cmd >"$HOME/wm.log" 2>&1 &
     wm=$!
-    sleep 0.4
+    check_wm
+    # Allow initial layout and focus changes to settle after claiming the root.
+    if [[ $wm_cmd == gnome-shell* ]]; then
+        # Dismiss the overview shown by GNOME Shell at startup.
+        sleep 3
+        python3 "$driver" key Escape
+        sleep 0.5
+    else
+        sleep 0.5
+    fi
+    check_wm
 fi
+# Keep system schemas visible to the WM. Only Lilt uses the fixture catalog.
+export XDG_DATA_DIRS="$HOME/empty"
 
 # Probe scaling checks: default 1x, LILT_SCALE=1.25, and Xft.dpi=192 (2x).
 if [[ -n $probe_ui ]]; then
@@ -409,8 +454,8 @@ echo "X11 window: $win"
 python3 "$driver" has-pixels
 timeout 5 "$bin/lilt"
 if ! python3 "$driver" has-xtst; then
-    echo "XTest not available; basic X11 probe + present checks passed"
-    exit 0
+    echo "XTest required for integration checks" >&2
+    exit 2
 fi
 python3 "$driver" key Escape
 python3 "$driver" wait-gone 5
@@ -530,5 +575,11 @@ python3 "$driver" wait-height 157 5 >/dev/null
 python3 "$driver" key Escape
 python3 "$driver" wait-gone 5
 
-echo "X11 integration passed (${wm_cmd:-bare Xvfb}): scaling, live DPI, warm activation, filtering, Escape, Return, Alt+1/Alt+2, editing, pointer click, Ctrl+S, FocusOut, clipboard, layout reload"
+if [[ -n $wm ]]; then
+    check_wm
+    echo "WM_ACTIVE=$wm_cmd"
+fi
+digits=Alt+1/Alt+2
+[[ -z ${LILT_X11_SKIP_ALT_DIGITS:-} ]] || digits="Alt+digits skipped (WM binding)"
+echo "X11 integration passed (${wm_cmd:-bare Xvfb}): scaling, live DPI, warm activation, filtering, Escape, Return, $digits, editing, pointer click, Ctrl+S, FocusOut, clipboard, layout reload"
 SESSION

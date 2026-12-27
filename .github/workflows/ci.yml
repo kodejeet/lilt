@@ -33,6 +33,8 @@ jobs:
             fonts-cantarell \
             librsvg2-bin \
             dbus
+      - name: Exercise matrix evidence rejection cases
+        run: ./scripts/test-verify-matrix.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Enforce locked dependencies
@@ -77,6 +79,25 @@ jobs:
           name: portable-linux-x86_64
           path: target/portable/
           if-no-files-found: error
+
+  packages:
+    needs: portable
+    name: Package lifecycle (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, rpm, arch]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-linux-x86_64
+          path: target/portable
+      - run: |
+          chmod +x target/portable/lilt target/portable/lilt-ui
+          ./scripts/test-packages.sh "${{ matrix.format }}"
 
   compatibility:
     needs: portable
@@ -291,9 +312,17 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: [portable, musl]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Wayland probe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev
+          cargo build --locked --release --features probe --target-dir target/probe --bins
       - uses: actions/download-artifact@v4
         with:
           name: portable-linux-x86_64
@@ -305,13 +334,19 @@ jobs:
       - name: Run distribution container matrix
         run: |
           chmod +x target/portable/lilt target/portable/lilt-ui target/musl/lilt target/musl/lilt-ui
-          ./scripts/test-matrix-distros.sh
-      - name: Run headless Wayland smoke matrix (Sway, Labwc, Wayfire, Weston)
-        run: ./scripts/test-matrix-wayland.sh sway labwc wayfire weston
-      - name: Run X11 WM matrix (Openbox, i3, xfwm4, marco, muffin, kwin_x11, AwesomeWM, bspwm, dwm)
-        run: ./scripts/test-matrix-x11.sh openbox i3 xfce xfce-nocmp mate cinnamon kwin_x11 awesome bspwm dwm
+          ./scripts/test-matrix-distros.sh --with-nix
+      - name: Run headless Wayland smoke matrix (Mutter, Niri, Sway, Labwc, Wayfire, River, Weston)
+        run: ./scripts/test-matrix-wayland.sh mutter niri sway labwc wayfire river weston
+      - name: Run all X11 window managers
+        run: ./scripts/test-matrix-x11.sh
       - name: Verify matrix logs and repository invariants
-        run: ./scripts/verify-matrix.sh
+        run: |
+          # The scheduled job deliberately omits GPU-only Wayland targets.
+          ./scripts/verify-matrix.sh --allow-partial
+          cd target/matrix-results
+          awk -F '\t' 'NR > 1 && $4 != "PASS" {exit 1} END {if (NR != 8) exit 1}' wayland.tsv
+          awk -F '\t' 'NR > 1 && $4 != "PASS" {exit 1} END {if (NR != 12) exit 1}' x11.tsv
+          awk -F '\t' 'NR > 1 && $1 !~ /^(gentoo|pop-os|endeavouros|fedora-silverblue)$/ && $4 != "PASS" {exit 1} END {if (NR != 21) exit 1}' distros.tsv
       - uses: actions/upload-artifact@v4
         if: always()
         with:

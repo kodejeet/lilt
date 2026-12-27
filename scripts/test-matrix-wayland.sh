@@ -9,17 +9,20 @@ portable=${LILT_PORTABLE_DIR:-$PWD/target/portable}
 probe_dir=${LILT_PROBE_DIR:-$PWD/target/probe/release}
 out_dir=${LILT_MATRIX_DIR:-$PWD/target/matrix-results}
 img=${LILT_WAYLAND_IMAGE:-lilt-wayland-arch}
+source scripts/matrix-common.sh
 mkdir -p "$out_dir"
 tsv="$out_dir/wayland.tsv"
 
 declare -a filter=()
 rebuild_image=0
+daemon_dri=0
 while (( $# > 0 )); do
     case "$1" in
         --rebuild-image) rebuild_image=1 ;;
+        --dri) daemon_dri=1 ;;
         -h|--help)
-            echo "Usage: ./scripts/test-matrix-wayland.sh [--rebuild-image] [compositor ...]"
-            echo "Compositors: gnome mutter kwin hyprland sway niri wayfire river labwc weston cosmic"
+            echo "Usage: ./scripts/test-matrix-wayland.sh [--rebuild-image] [--dri] [compositor ...]"
+            echo "Compositors: mutter kwin hyprland sway niri wayfire river labwc weston cosmic"
             exit 0
             ;;
         *) filter+=("$1") ;;
@@ -47,13 +50,12 @@ record() {
     exit 2
 }
 if [[ ! -x $probe_dir/lilt-ui ]]; then
-    CARGO_NET_OFFLINE=true cargo +stable build --locked --release \
+    cargo +stable build --locked --release \
         --features probe --target-dir target/probe --bins
 fi
 
-if (( ${#filter[@]} == 0 )) || [[ ! -f $tsv ]]; then
-    printf 'id\tlabel\trole\tstatus\tdetails\n' > "$tsv"
-fi
+# Each invocation records one run. Never mix old rows with a filtered rerun.
+printf 'id\tlabel\trole\tstatus\tdetails\n' > "$tsv"
 
 if (( rebuild_image )) || ! docker image inspect "$img" >/dev/null 2>&1; then
     echo "Building reusable Wayland test image: $img"
@@ -73,9 +75,11 @@ DOCKERFILE
 fi
 
 dri_args=()
-if [[ -e /dev/dri/renderD128 ]]; then
-    dri_gid=$(stat -c %g /dev/dri/renderD128)
-    dri_args=(--device /dev/dri/renderD128 --group-add "$dri_gid")
+if (( daemon_dri )) || [[ -e /dev/dri/renderD128 ]]; then
+    # The Docker daemon and CLI may have different device namespaces.
+    dri_gid=$(docker run --rm --network none --device /dev/dri/renderD128:/dev/dri/renderD128:rw \
+        "$img" stat -c %g /dev/dri/renderD128)
+    dri_args=(--device /dev/dri/renderD128:/dev/dri/renderD128:rw --group-add "$dri_gid")
 fi
 
 run_compositor() {
@@ -87,12 +91,13 @@ run_compositor() {
         (( ${#dri_args[@]} > 0 )) || return 1
         extra_docker+=("${dri_args[@]}")
     fi
-    timeout 90 docker run --rm -i "${extra_docker[@]}" \
+    matrix_run "$log" wayland "$id" timeout 90 docker run --rm --network none -i "${extra_docker[@]}" \
         -v "$portable:/bin-lilt:ro" \
         -v "$probe_dir:/bin-probe:ro" \
-        "$img" bash -s "$id" >"$log" 2>&1 <<'SESSION'
+        "$img" bash -s "$id" "$expect_role" <<'SESSION'
 set -euo pipefail
 comp=$1
+expected=$2
 export HOME=/home/tester
 mkdir -p "$HOME"/{run,config,cache,data/applications,empty}
 chown -R tester:tester "$HOME"
@@ -268,7 +273,7 @@ case \"\$comp\" in
         wm=\$!
         ;;
     niri)
-        start_mutter_parent
+        start_sway_parent
         export WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=niri
         niri -c \"\$HOME/niri.kdl\" >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
@@ -307,9 +312,11 @@ elif ! grep -q '^timing configure ' \"\$HOME/auto.err\"; then
     exit 1
 fi
 echo \"AUTO_ROLE=\$auto_role\"
+[[ \"\$auto_role\" == \"$expected\" ]] || exit 1
 
 LILT_TIMING=1 LILT_WAYLAND_SHELL=xdg timeout 8 /bin-probe/lilt-ui >\"\$HOME/xdg.out\" 2>\"\$HOME/xdg.err\" || {
     echo 'XDG_PROBE_FAILED'
+    tail -n 15 \"\$HOME/wm.log\" || true
     cat \"\$HOME/xdg.err\"
     exit 1
 }
@@ -342,6 +349,7 @@ if timeout 5 wtype -s 100 term -s 100 -k Return >/dev/null 2>&1; then
         echo \"WTYPE_LAUNCH=\$(cat \"\$HOME/launched\")\"
     else
         echo 'WTYPE_LAUNCH=NO_LAUNCH'
+        exit 1
     fi
 else
     echo 'WTYPE_LAUNCH=UNSUPPORTED'
@@ -369,7 +377,7 @@ for spec in "${specs[@]}"; do
     IFS='|' read -r id label expect_role <<< "$spec"
     want "$id" || continue
     mode=sw
-    if [[ $id == hyprland || $id == niri || $id == cosmic || $id == kwin ]]; then
+    if [[ $id == hyprland || $id == cosmic || $id == kwin ]]; then
         [[ ${#dri_args[@]} -gt 0 ]] && mode=dri
     fi
     if run_compositor "$id" "$label" "$expect_role" "$mode"; then

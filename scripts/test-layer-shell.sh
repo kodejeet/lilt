@@ -8,7 +8,11 @@ for tool in dbus-run-session sway wtype gio gdbus timeout; do
 done
 bin=${LILT_TEST_BIN:-$PWD/target/release}
 [[ -x $bin/lilt && -x $bin/lilt-ui ]] || { echo "Run ./scripts/release.sh first" >&2; exit 2; }
-cargo +stable build --locked --release --features probe --target-dir target/probe --bins
+if [[ -z ${LILT_PROBE_DIR:-} ]]; then
+    cargo +stable build --locked --release --features probe --target-dir target/probe --bins
+    LILT_PROBE_DIR="$PWD/target/probe/release"
+fi
+export LILT_PROBE_DIR
 
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
@@ -65,7 +69,7 @@ if LILT_WAYLAND_SHELL=invalid timeout 5 "$bin/lilt-ui" 2>"$HOME/invalid"; then
 fi
 grep -q 'LILT_WAYLAND_SHELL must be' "$HOME/invalid"
 for role in auto layer xdg; do
-    LILT_TIMING=1 LILT_WAYLAND_SHELL=$role timeout 5 target/probe/release/lilt-ui \
+    LILT_TIMING=1 LILT_WAYLAND_SHELL=$role timeout 5 "$LILT_PROBE_DIR/lilt-ui" \
         >"$HOME/frame" 2>"$HOME/timing" || { cat "$HOME/timing" >&2; exit 1; }
     grep -q '^frame ' "$HOME/frame"
     if [[ $role == xdg ]]; then

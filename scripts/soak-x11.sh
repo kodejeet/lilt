@@ -8,6 +8,7 @@ cd -- "$(dirname -- "$0")/.."
 
 cycles=${SOAK_CYCLES:-1000}
 idle_s=${SOAK_IDLE_SECONDS:-30}
+[[ $cycles =~ ^[1-9][0-9]*$ && $idle_s =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive cycles and idle seconds" >&2; exit 2; }
 bin=${LILT_TEST_BIN:-$PWD/target/release}
 [[ -x $bin/lilt && -x $bin/lilt-ui ]] || { echo "Missing binaries in $bin" >&2; exit 2; }
 for tool in Xvfb dbus-run-session gdbus gio timeout python3; do
@@ -93,10 +94,21 @@ xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int,
 dpy = x11.XOpenDisplay(disp)
 assert dpy
 # Ignore transient BadWindow races when scanning XQueryTree while Lilt destroys a window.
-ERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-_ignore_x_err = ERR_CB(lambda d, e: 0)
+class XError(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("resourceid", ctypes.c_ulong), ("serial", ctypes.c_ulong),
+                ("error_code", ctypes.c_ubyte), ("request_code", ctypes.c_ubyte)]
+
+errors = []
+ERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XError))
+@ERR_CB
+def on_error(display, event):
+    err = event.contents
+    if (err.error_code, err.request_code) != (3, 20):  # BadWindow on GetProperty
+        errors.append((err.error_code, err.request_code))
+    return 0
 x11.XSetErrorHandler.argtypes = [ERR_CB]
-x11.XSetErrorHandler(_ignore_x_err)
+x11.XSetErrorHandler(on_error)
 root = x11.XDefaultRootWindow(dpy)
 xa_wm_class = x11.XInternAtom(dpy, b"WM_CLASS", 0)
 xa_string = 31
@@ -107,7 +119,7 @@ def find_lilt():
     children = ctypes.POINTER(ctypes.c_ulong)()
     n = ctypes.c_uint()
     if not x11.XQueryTree(dpy, root, ctypes.byref(r), ctypes.byref(p), ctypes.byref(children), ctypes.byref(n)):
-        return 0
+        raise RuntimeError("XQueryTree failed")
     found = 0
     for i in range(n.value):
         w = children[i]
@@ -124,6 +136,7 @@ def find_lilt():
                 break
     if children:
         x11.XFree(children)
+    assert not errors, errors
     return found
 
 def tap(sym):
@@ -158,19 +171,23 @@ def sample(label):
     ticks = int(fields[11]) + int(fields[12])
     with open(f"/proc/{pid}/maps") as f:
         memfd = sum(1 for ln in f if "memfd:" in ln)
+    assert min(rss, pss, pdirty, hwm) > 0, "invalid memory counters"
     print(f"sample={label} rss_kib={rss} pss_kib={pss} private_dirty_kib={pdirty} vmhwm_kib={hwm} fds={fds} memfd={memfd} ticks={ticks}", flush=True)
     return rss, pss, pdirty, hwm, fds, memfd, ticks
 
-# Warm up 1 cycle so fonts/index settle before baseline.
+# Record cold-start resources before SQLite and launch helpers are used.
 subprocess.check_call([lilt_bin], timeout=5)
 wait_win(True)
 tap("Escape")
 wait_win(False)
 time.sleep(0.1)
-b = sample("baseline")
+cold = sample("cold")
+b = cold
+warmup = min(20, cycles // 5)
 
 t0 = time.monotonic()
 open_lat = []
+samples = []
 launches = 0
 for i in range(cycles):
     ts = time.monotonic()
@@ -185,8 +202,13 @@ for i in range(cycles):
     else:
         tap("Escape")
     wait_win(False)
+    if i + 1 == warmup:
+        # Include first-use launch/history allocations in the steady-state baseline.
+        time.sleep(0.1)
+        b = sample("baseline")
+        assert b[4] <= cold[4] and b[5] == 0, "FD or memfd retained during warmup"
     if i in (cycles // 4 - 1, cycles // 2 - 1, (3 * cycles) // 4 - 1):
-        sample(f"cycle_{i+1}")
+        samples.append(sample(f"cycle_{i+1}"))
 elapsed = time.monotonic() - t0
 time.sleep(0.2)
 after = sample(f"after_{cycles}")
@@ -209,13 +231,17 @@ print(f"idle_check seconds={t_stop - t_start:.2f} cpu_ticks={idle_ticks} cpu_pct
 
 launched_path = os.path.join(home, "launched")
 with open(launched_path) as f:
-    got_launches = sum(1 for _ in f)
-print(f"launched_records={got_launches} expected={launches}", flush=True)
-assert got_launches >= launches - 1, f"missing launches: {got_launches} < {launches}"
-assert after[4] <= b[4] + 1, f"fd leak: baseline={b[4]} after={after[4]}"
-assert after[5] == 0, f"memfd retained: {after[5]}"
-assert after[1] <= b[1] + 1024, f"PSS grew too much: baseline={b[1]} after={after[1]}"
+    records = f.read().splitlines()
+print(f"launched_records={len(records)} expected={launches}", flush=True)
+assert records == ["Terminal"] * launches, f"unexpected launch records: {records}"
+# Shared pages can change attribution. Bound growth in KiB at every checkpoint.
+for current in samples + [after, post]:
+    for idx, (name, limit) in enumerate((("RSS", 1024), ("PSS", 512), ("Private_Dirty", 512), ("VmHWM", 1024))):
+        assert current[idx] <= b[idx] + limit, f"{name} grew too much: {b[idx]} -> {current[idx]}"
+    assert current[4] <= b[4], f"fd growth: {b[4]} -> {current[4]}"
+    assert current[5] == 0, f"memfd retained: {current[5]}"
+assert not errors, errors
 assert idle_ticks == 0, f"idle CPU not zero: {idle_ticks} ticks"
-print(f"X11 soak passed: {cycles} cycles, {launches} launches, zero idle CPU, flat memory/fds")
+print(f"X11 soak passed: {cycles} cycles, {launches} launches, zero idle CPU, bounded memory, no FD growth")
 PY
 SESSION

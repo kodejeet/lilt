@@ -168,6 +168,7 @@ function state() {
   try { sessionMode = Main.sessionMode.currentMode; } catch (_) {}
   return JSON.stringify({
     overview: Main.overview.visible,
+    shortcuts_ready: Main.actionMode === Shell.ActionMode.NORMAL,
     workspace: ws.get_active_workspace_index(),
     n_workspaces: ws.get_n_workspaces(),
     focus: winInfo(focus),
@@ -714,7 +715,14 @@ def start_remote_desktop():
                          '/org/gnome/Mutter/RemoteDesktop',
                          'org.gnome.Mutter.RemoteDesktop', 'CreateSession')[0]
     dbus_call('org.gnome.Mutter.RemoteDesktop', rdp_path, RD, 'Start')
-    time.sleep(0.2)
+    # A shell extension can answer commands before normal keybindings work.
+    # Create the virtual keyboard before the first measured Alt+Space.
+    keycode(42, True)
+    keycode(42, False)
+    wait_for(lambda: state().get('overview') or state().get('shortcuts_ready'),
+             'GNOME startup', 10.0)
+    cmd('overview off')
+    wait_for(lambda: state().get('shortcuts_ready'), 'GNOME normal keybinding mode', 10.0)
 
 
 def history_rows():

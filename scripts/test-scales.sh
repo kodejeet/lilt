@@ -136,5 +136,5 @@ SCALES
 SH
 
 # Suppress the private bus daemon's shutdown diagnostics on stderr.
-/usr/bin/dbus-run-session -- bash "$root/session.sh" "$root" "$ui"
+dbus-run-session -- bash "$root/session.sh" "$root" "$ui"
 echo "Scaling test passed: 100%, 125%, 150%, 175% and 200%"
