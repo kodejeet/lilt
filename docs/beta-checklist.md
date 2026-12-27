@@ -6,10 +6,12 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 
 ## Beta bar
 
-- [x] Complete daily launcher session matrix coverage (live GNOME Wayland checks and automated suites pass, including `scripts/test-matrix.sh` in a private headless GNOME Shell 50 session for mixed-DPI/multi-monitor placement, monitor hotplug, runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch; real logout/login remains a manual check)
+- [x] Complete daily launcher session matrix coverage (earlier live GNOME Wayland checks and automated suites pass, including `scripts/test-matrix.sh` in a private headless GNOME Shell 50 session for mixed-DPI/multi-monitor placement, monitor hotplug, runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch; real logout/login remains a manual check)
 - [x] Safe install, upgrade and uninstall (`tests/install.rs`; real systemd logout/login remains a manual check)
 - [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding, rejection tests and deterministic parser property tests)
-- [x] Predictable resident memory and idle CPU (hidden idle 0 CPU ticks and ~3.2–3.5 MiB PSS with bounded caches; row-by-row PNG decode/downscale keeps transient decode buffers bounded, with controlled query memory 3,112→1,260 KiB anonymous, 10,656→8,852 KiB RSS and 6,862→5,058 KiB PSS; a 500-cycle headless Mutter lifecycle soak of the feature tree bounded hidden RSS at 8,048→8,112 KiB, PSS at 3,450→3,456 KiB, file descriptors at 9 and `memfd` mappings at 0)
+- [x] Check memory growth over 1,000 cycles on both backends. See [measured deltas and limits](benchmarks.md) for the warm-up and sampling rules.
+- [x] Verify native X11 under eleven WM configurations and bare Xvfb.
+- [ ] Confirm the candidate in a real logout/login cycle with a user-configured shortcut and optional resident service.
 - [x] Documented limitations (README, engineering notes and troubleshooting)
 - [x] `Alt+1`–`Alt+0` launches the corresponding visible result, with `Alt+0` launching the last visible result; top-row and keypad digits work, repeats/out-of-range slots are ignored and probe builds validate the slot without launching or writing history
 - [x] Persistent SQLite launch history and bounded frequency/recency (frecency) ranking; exact matches still rank ahead, empty queries list top-frecency apps, history is loaded only on presentation and written only after a successful launch
@@ -58,10 +60,10 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 ## 4. Wayland and window behavior matrix
 
 - [x] Automatic Layer Shell selection and forced xdg-shell on headless Sway, nested KWin and nested Niri. See [verification notes](engineering.md#layer-shell-verification).
-- [ ] Check keyboard focus, launch, dismissal and repeat activation on a running Hyprland session. Only the legacy binding has passed config validation.
+- [ ] Check dismissal and repeat activation in a full Hyprland login session. Nested Hyprland passed presentation, shell fallback and a keyboard launch.
 
 - [x] Test fractional scales at 100%, 125%, 150% and 200% (`scripts/test-scales.sh`, private headless Mutter)
-- [x] Two warm fresh-surface cycles, hidden `memfd=0`, query reset and Alt+digit launch/history checks (`scripts/test-wayland.sh` and `src/ui.rs` tests)
+- [x] Two warm fresh-surface cycles, hidden `memfd=0`, query reset and Alt+digit launch/history checks (`scripts/test-wayland-headless.sh` and `src/ui.rs` tests)
 - [x] Mixed-DPI multi-monitor setup, monitor hotplug and runtime scale changes (`scripts/test-matrix.sh`: both monitor layouts at 2x/1x and 1x/2x, live 125/150/200% scaling, monitor removal/re-addition)
 - [x] Overview, workspace switch, Alt+Tab, lock screen, fullscreen windows, rapid repeated Alt+Space and immediate reopen after launch (`scripts/test-matrix.sh`)
 - [x] Verify each matrix case ends hidden with `memfd=0`, query reset and normal focus on next presentation (`scripts/test-matrix.sh`: 23 tracked presentations, 24 hidden checks, immediate reopen visible in ~99 ms, `editor` filtered to 89 px and history persisted)
@@ -78,7 +80,8 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 
 - [x] Choose and add a [LICENSE](../LICENSE) (MIT) and [third-party notices](../THIRD_PARTY_NOTICES.md) covering all 74 locked Rust crates and bundled SQLite 3.55.0
 - [ ] Add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1` (deferred; no tag was created)
-- [x] Test clean install → upgrade → uninstall, including modified config preservation and modified unit refusal/retention (`tests/install.rs`)
+- [x] Test fresh-install failure, upgrade, rollback, uninstall and protection of changed config, startup files and binaries.
+- [x] Reject missing or inconsistent matrix evidence. Verify both GNU and musl installer inputs with `readelf`.
 - [ ] Publish checksummed source/binary release artifacts, or a `.deb` if broader testing is wanted (deferred; nothing was published)
 - [x] Document supported GNOME/Wayland versions, optional dependencies and beta limitations (README compatibility table, Linux distribution packages, limitations and troubleshooting)
 
@@ -99,8 +102,8 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 
 - Full AT-SPI screen-reader tree
 - Complete IME/text-input-v3 and HarfBuzz shaping
-- Plugins, search providers, query history, custom themes, GUI settings and X11 support
+- Plugins, search providers, query history, custom themes and GUI settings
 - GNOME Shell extension integration
 - Page Up/Down
 
-No release, tag or artifact was created by the beta-completion work.
+Package builds are test artifacts. No release or tag was created.

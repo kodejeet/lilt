@@ -1,6 +1,29 @@
 # Measurement protocol
 
-## Size, startup and font-mapping pass, December 22, 2026
+## Beta audit rerun, December 27, 2026
+
+These figures are bytes on disk. The December 22 “After” column and the Phase 4 package hashes below are historical.
+
+| Build | `lilt` | `lilt-ui` | Total |
+| --- | ---: | ---: | ---: |
+| Native GNU x86-64 at `0bc840a` | 56,512 | 2,320,368 | 2,376,880 |
+| Native GNU x86-64 after disabling packed relocations | 57,776 | 2,421,928 | 2,479,704 |
+| Portable GNU x86-64, glibc 2.34 | 60,424 | 2,400,272 | 2,460,696 |
+| Dynamic musl x86-64 | 324,216 | 3,056,528 | 3,380,744 |
+| GNU ARM64 cross-build | 332,560 | 2,839,312 | 3,171,872 |
+
+The native pair grew by 102,824 bytes on disk. The installer rejects packed relocations across both GNU build paths. The portable pair already used unpacked relocations. Disk size alone does not measure a change in resident memory.
+
+### Isolated 1,000-cycle reruns
+
+| Backend | RSS, KiB | PSS, KiB | Private dirty, KiB | File descriptors |
+| --- | ---: | ---: | ---: | ---: |
+| Headless Mutter | 7,988 → 8,092 | 4,378 → 4,423 | Unmeasured | 9 → 9 |
+| Xvfb | 7,104 → 7,132 | 4,310 → 4,340 | 2,276 → 2,304 | 10 → 10 |
+
+Wayland checks final RSS growth ≤1,024 KiB, PSS growth ≤512 KiB and no final descriptor growth. Hidden mappings were zero and the maximum observed descriptor count was 10. X11 uses the 20th cycle as its steady-state baseline after launch and history initialization. At each quarter, end and post-idle sample, RSS and VmHWM may grow by up to 1,024 KiB, PSS and private dirty by up to 512 KiB. The X11 test requires zero retained memfd mappings and no descriptor growth at those checkpoints. Exactly 100 of 100 expected Terminal launches were recorded. The X11 process accumulated zero CPU ticks over the subsequent 30 seconds.
+
+## Historical size, startup and font-mapping pass, December 22, 2026
 
 Measured on Ubuntu 26.04 x86-64 in the same GNOME 50.1 Wayland session.
 "Before" is `feat/beta-completion` at `f64fc4e` built with the previous stable
@@ -219,7 +242,7 @@ after 31 warm cycles).
 | `"設定"` | 1,269 | 1,266 | 1,322 | 1,295 |
 | `"qxyp"` | 2,595 | 2,476 | 2,619 | 2,512 |
 
-*Search code did not change between Phases 2 and 6; variance on short 1-char `"t"` vs `"term"` is CPU frequency scaling noise.*
+The results are mixed. Median `t` latency rose from 8,488 to 15,427 ns and p95 for `te` rose from 14,635 to 18,352 ns, while `term` improved. These samples cannot establish the cause or distinguish run-to-run variability from a repeatable regression.
 
 ### Packaging artifact sizes and SHA-256 (`target/dist`, generated at Phase 4)
 
@@ -231,7 +254,7 @@ after 31 warm cycles).
 | `lilt-0.1.0-1.fc45.x86_64.rpm` | 1,288,418 | `c70123e69765685d74a5e16c5e2432d461a7a5904f5efdfb185e41b470e31ff0` |
 | `lilt-0.1.0-1-x86_64.pkg.tar.zst` (Arch container, Phase 4) | 1,932,745 | Built inside `lilt-test-arch` |
 
-*Note:* `target/dist/` artifacts were built during Phase 4 (`1200313`). Re-run `./scripts/package.sh` after merging Phase 5/6 if publishing final Phase 6 artifacts.
+*Note:* `target/dist/` artifacts were built during Phase 4 (`1200313`). They predate Phases 5 and 6. Rebuild from the exact commit being distributed and generate fresh checksums.
 
 `lilt` still links only `libc.so.6`; `lilt-ui` links only
 `libxkbcommon.so.0`, `libm.so.6` and `libc.so.6`, with SQLite compiled in
