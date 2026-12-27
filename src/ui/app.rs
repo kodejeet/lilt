@@ -540,7 +540,9 @@ impl App {
     pub(super) fn reload_catalog(&mut self) {
         #[cfg(feature = "probe")]
         tick("catalog");
-        if let Some(apps) = self.catalog.refresh() {
+        let apps = self.catalog.refresh();
+        self.icons.refresh(apps.is_some());
+        if let Some(apps) = apps {
             self.index = Index::new(apps);
         }
         #[cfg(feature = "probe")]

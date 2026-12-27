@@ -10,6 +10,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::Cursor,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, OnceLock},
@@ -128,39 +129,84 @@ pub struct Icon {
     pub pixels: Vec<u8>,
 }
 
+// Follow symlinks. A replacement may preserve the old length and mtime,
+// while an in-place write can leave the inode and parent directory intact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Version {
+    device: u64,
+    inode: u64,
+    ctime: i64,
+    nanos: i64,
+    len: u64,
+    kind: fs::FileType,
+}
+
+impl Version {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            ctime: meta.ctime(),
+            nanos: meta.ctime_nsec(),
+            len: meta.len(),
+            kind: meta.file_type(),
+        })
+    }
+}
+
+struct Source {
+    path: PathBuf,
+    version: Option<Version>,
+}
+
+impl Source {
+    fn new(path: PathBuf) -> Self {
+        let version = Version::read(&path);
+        Self { path, version }
+    }
+
+    fn unchanged(&self) -> bool {
+        Version::read(&self.path) == self.version
+    }
+
+    fn is_dir(&self) -> bool {
+        self.version.is_some_and(|v| v.kind.is_dir())
+    }
+}
+
 pub struct IconEvent {
-    name: String,
-    size: u32,
+    key: (String, u32),
+    source: Arc<Source>,
     icon: Option<Icon>,
 }
 
 enum Entry {
-    Pending(usize),
-    Ready(Option<Icon>),
+    Pending(Arc<Source>, usize),
+    Ready(Arc<Source>, Icon),
+    Missing,
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
         match self {
-            Self::Pending(bytes) => *bytes,
-            Self::Ready(Some(icon)) => icon.pixels.len(),
-            Self::Ready(None) => 0,
+            Self::Pending(_, bytes) => *bytes,
+            Self::Ready(_, icon) => icon.pixels.len(),
+            Self::Missing => 0,
         }
     }
 }
 
 enum Resolved {
-    Icon(Icon),
-    Svg(PathBuf),
+    Icon(Source, Icon),
+    Svg(Source),
     None,
 }
 
 pub struct Cache {
     entries: HashMap<(String, u32), Entry>,
     bytes: usize,
-    dirs: Vec<Vec<PathBuf>>,
-    roots: Vec<PathBuf>,
-    prepared: bool,
+    paths: Option<IconPaths>,
     sender: Sender<IconEvent>,
 }
 
@@ -169,21 +215,31 @@ impl Cache {
         Self {
             entries: HashMap::new(),
             bytes: 0,
-            dirs: Vec::new(),
-            roots: Vec::new(),
-            prepared: false,
+            paths: None,
             sender,
         }
     }
 
-    fn prepare(&mut self) {
-        if self.prepared {
+    /// Run once on opening the panel, never on a keystroke or a timer.
+    /// Directory changes can introduce a higher-priority match even when
+    /// the previous file still exists. Rebuild the search order lazily.
+    pub(super) fn refresh(&mut self, catalog_changed: bool) {
+        if catalog_changed || self.paths.as_ref().is_some_and(IconPaths::changed) {
+            self.paths = None;
+            self.entries.clear();
+            self.bytes = 0;
             return;
         }
-        self.prepared = true;
-        self.roots = icon_roots();
-        let themes = theme_chain(&self.roots, active_theme().as_deref());
-        self.dirs = icon_dirs(&self.roots, &themes);
+        self.entries.retain(|_, entry| {
+            let keep = match entry {
+                Entry::Pending(source, _) | Entry::Ready(source, _) => source.unchanged(),
+                Entry::Missing => false,
+            };
+            if !keep {
+                self.bytes -= entry.bytes();
+            }
+            keep
+        });
     }
 
     pub fn get(&mut self, description: Option<&str>, size: u32) -> Option<&Icon> {
@@ -193,44 +249,55 @@ impl Cache {
             self.load(description, size, &key);
         }
         match self.entries.get(&key) {
-            Some(Entry::Ready(Some(icon))) => Some(icon),
+            Some(Entry::Ready(_, icon)) => Some(icon),
             _ => None,
         }
     }
 
     fn load(&mut self, description: &str, size: u32, key: &(String, u32)) {
-        self.prepare();
-        match resolve(description, size, &self.dirs, &self.roots) {
-            Resolved::Icon(icon) => {
-                self.insert(key.clone(), Entry::Ready(Some(icon)));
+        let resolved = if description.starts_with('/') {
+            inspect(PathBuf::from(description), size)
+        } else {
+            self.paths
+                .get_or_insert_with(IconPaths::discover)
+                .resolve(description, size)
+        };
+        match resolved {
+            Resolved::Icon(source, icon) => {
+                self.insert(key.clone(), Entry::Ready(Arc::new(source), icon));
             }
-            Resolved::Svg(path) => {
+            Resolved::Svg(source) => {
                 let reserve = (size as usize * size as usize * 4).min(CACHE_BYTES);
-                self.insert(key.clone(), Entry::Pending(reserve));
+                let source = Arc::new(source);
+                self.insert(key.clone(), Entry::Pending(source.clone(), reserve));
                 let sender = self.sender.clone();
-                let name = description.to_owned();
+                let run_key = key.clone();
                 let fail_sender = self.sender.clone();
-                let fail_name = description.to_owned();
-                let fail = Arc::new(move || {
-                    let _ = fail_sender.send(IconEvent {
-                        name: fail_name.clone(),
-                        size,
-                        icon: None,
-                    });
-                });
+                let fail_key = key.clone();
+                let fail_source = source.clone();
                 let task = SvgTask {
                     run: Box::new(move || {
-                        let icon = rasterize_svg(&path, size);
-                        let _ = sender.send(IconEvent { name, size, icon });
+                        let icon = rasterize_svg(&source.path, size);
+                        let _ = sender.send(IconEvent {
+                            key: run_key,
+                            source,
+                            icon,
+                        });
                     }),
-                    fail,
+                    fail: Arc::new(move || {
+                        let _ = fail_sender.send(IconEvent {
+                            key: fail_key.clone(),
+                            source: fail_source.clone(),
+                            icon: None,
+                        });
+                    }),
                 };
                 if !submit_svg_task(task) {
-                    self.insert(key.clone(), Entry::Ready(None));
+                    self.insert(key.clone(), Entry::Missing);
                 }
             }
             Resolved::None => {
-                self.insert(key.clone(), Entry::Ready(None));
+                self.insert(key.clone(), Entry::Missing);
             }
         }
     }
@@ -238,12 +305,22 @@ impl Cache {
     /// Install an asynchronously rasterized icon. Returns true when visible
     /// pixels became available and the panel should redraw.
     pub fn complete(&mut self, event: IconEvent) -> bool {
-        let key = (event.name, event.size);
-        if !matches!(self.entries.get(&key), Some(Entry::Pending(_))) {
+        // Each job owns a distinct source. A late result (including failure)
+        // must never satisfy a newer request for the same name and size.
+        let Some(Entry::Pending(source, _)) = self.entries.get(&event.key) else {
+            return false;
+        };
+        if !Arc::ptr_eq(source, &event.source) {
             return false;
         }
         let available = event.icon.is_some();
-        self.insert(key, Entry::Ready(event.icon));
+        self.insert(
+            event.key,
+            match event.icon {
+                Some(icon) => Entry::Ready(event.source, icon),
+                None => Entry::Missing,
+            },
+        );
         available
     }
 
@@ -437,31 +514,91 @@ fn visit_theme(
 }
 
 // Keep each theme together so a parent PNG cannot shadow a child SVG.
-// Breeze uses apps/48, while hicolor uses 48x48/apps. The index can also
-// declare custom subdirectories. Only accept paths within the theme.
-fn icon_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<Vec<PathBuf>> {
+// Track the search directories themselves, plus parents where new size
+// directories may appear. An absent icon root can be created by an installer.
+struct IconPaths {
+    groups: Vec<Vec<Source>>,
+    parents: Vec<Source>,
+    roots: Vec<Source>,
+    searched: usize,
+}
+
+impl IconPaths {
+    fn discover() -> Self {
+        let roots = icon_roots();
+        let themes = theme_chain(&roots, active_theme().as_deref());
+        Self::new(roots, &themes)
+    }
+
+    fn changed(&self) -> bool {
+        // Later directories cannot shadow a cached hit. Do not stat hundreds
+        // of unused hicolor directories on each warm activation.
+        self.parents
+            .iter()
+            .chain(&self.roots)
+            .chain(self.groups.iter().flatten().take(self.searched))
+            .any(|s| !s.unchanged())
+    }
+
+    fn new(roots: Vec<PathBuf>, themes: &[String]) -> Self {
+        let mut parents = Vec::new();
+        let groups = icon_dirs(&roots, themes, &mut parents);
+        Self {
+            groups,
+            parents,
+            roots: roots.into_iter().map(Source::new).collect(),
+            searched: 0,
+        }
+    }
+
+    fn resolve(&mut self, description: &str, size: u32) -> Resolved {
+        if description.contains('/') {
+            return Resolved::None;
+        }
+        let files = ["png", "svg", "svgz"].map(|ext| format!("{description}.{ext}"));
+        let mut offset = 0;
+        for group in self.groups.iter().chain([&self.roots]) {
+            for file in &files {
+                for (i, base) in group.iter().enumerate() {
+                    self.searched = self.searched.max(offset + i + 1);
+                    if base.is_dir() {
+                        match inspect(base.path.join(file), size) {
+                            Resolved::None => continue,
+                            found => return found,
+                        }
+                    }
+                }
+            }
+            offset += group.len();
+        }
+        Resolved::None
+    }
+}
+
+fn icon_dirs(roots: &[PathBuf], themes: &[String], parents: &mut Vec<Source>) -> Vec<Vec<Source>> {
     let mut groups = Vec::new();
     for theme in themes {
         let mut dirs = Vec::new();
         for root in roots {
-            let base = root.join(theme);
+            let base = Source::new(root.join(theme));
             if !base.is_dir() {
                 continue;
             }
             for size in SIZES {
-                let size_dir = base.join(size);
+                let size_dir = Source::new(base.path.join(size));
                 if size_dir.is_dir() {
                     dirs.extend(
                         CONTEXTS
                             .iter()
-                            .map(|context| size_dir.join(context))
-                            .filter(|dir| dir.is_dir()),
+                            .map(|c| Source::new(size_dir.path.join(c)))
+                            .filter(Source::is_dir),
                     );
+                    parents.push(size_dir);
                 }
             }
-            if let Ok(text) =
-                limited::read_to_string_limited(&base.join("index.theme"), MAX_THEME_BYTES)
-            {
+            // Breeze uses apps/48, while hicolor uses 48x48/apps.
+            let index = Source::new(base.path.join("index.theme"));
+            if let Ok(text) = limited::read_to_string_limited(&index.path, MAX_THEME_BYTES) {
                 for key in ["Directories", "ScaledDirectories"] {
                     for entry in setting(&text, "[Icon Theme]", key)
                         .unwrap_or_default()
@@ -476,13 +613,19 @@ fn icon_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<Vec<PathBuf>> {
                         {
                             continue;
                         }
-                        let dir = base.join(relative);
-                        if !dirs.contains(&dir) && dir.is_dir() {
-                            dirs.push(dir);
+                        let dir = base.path.join(relative);
+                        if !dirs.iter().any(|d| d.path == dir) {
+                            let dir = Source::new(dir);
+                            if dir.is_dir() {
+                                dirs.push(dir);
+                            } else {
+                                parents.push(dir);
+                            }
                         }
                     }
                 }
             }
+            parents.extend([base, index]);
         }
         if !dirs.is_empty() {
             groups.push(dirs);
@@ -491,47 +634,23 @@ fn icon_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<Vec<PathBuf>> {
     groups
 }
 
-fn resolve(description: &str, size: u32, dirs: &[Vec<PathBuf>], roots: &[PathBuf]) -> Resolved {
-    if description.starts_with('/') {
-        let path = Path::new(description);
-        return if path.is_file() {
-            inspect(path, size)
-        } else {
-            Resolved::None
-        };
-    }
-    if description.contains('/') {
+fn inspect(path: PathBuf, size: u32) -> Resolved {
+    let source = Source::new(path);
+    if !source.version.is_some_and(|v| v.kind.is_file()) {
         return Resolved::None;
     }
-    let files = ["png", "svg", "svgz"].map(|ext| format!("{description}.{ext}"));
-    for group in dirs.iter().map(Vec::as_slice).chain(std::iter::once(roots)) {
-        for file in &files {
-            for base in group {
-                let path = base.join(file);
-                if path.is_file() {
-                    match inspect(&path, size) {
-                        Resolved::None => continue,
-                        found => return found,
-                    }
-                }
-            }
-        }
-    }
-    Resolved::None
-}
-
-fn inspect(path: &Path, size: u32) -> Resolved {
-    let is_svg = path
+    let is_svg = source
+        .path
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("svg") || extension.eq_ignore_ascii_case("svgz")
         });
     if is_svg {
-        return Resolved::Svg(path.to_owned());
+        return Resolved::Svg(source);
     }
-    match load_png(path, size) {
-        Some(icon) => Resolved::Icon(icon),
+    match load_png(&source.path, size) {
+        Some(icon) => Resolved::Icon(source, icon),
         None => Resolved::None,
     }
 }
@@ -540,19 +659,10 @@ fn icon_roots() -> Vec<PathBuf> {
     let dirs = data_dirs();
     let mut roots: Vec<PathBuf> = dirs
         .iter()
-        .filter(|dir| dir.is_dir())
         .map(|dir| dir.join("icons"))
-        .chain(
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".icons"))
-                .filter(|dir| dir.is_dir()),
-        )
-        .chain(
-            dirs.iter()
-                .map(|dir| dir.join("pixmaps"))
-                .filter(|dir| dir.is_dir()),
-        )
-        .chain(std::iter::once(PathBuf::from("/usr/share/pixmaps")).filter(|dir| dir.is_dir()))
+        .chain(std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".icons")))
+        .chain(dirs.iter().map(|dir| dir.join("pixmaps")))
+        .chain(std::iter::once(PathBuf::from("/usr/share/pixmaps")))
         .collect();
     roots.dedup();
     roots
@@ -1086,6 +1196,141 @@ mod tests {
     }
 
     #[test]
+    fn resident_refreshes_reinstalled_and_replaced_icons() {
+        // Give the real catalog and theme resolver a private XDG tree without
+        // mutating the environment of other tests.
+        use std::env;
+        let Some(root) = env::var_os("LILT_ICON_FIXTURE") else {
+            let root = temp_dir("resident");
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::icons::tests::resident_refreshes_reinstalled_and_replaced_icons",
+                ])
+                .env("LILT_ICON_FIXTURE", &root)
+                .env("HOME", &root)
+                .env("XDG_DATA_HOME", &root)
+                .env("XDG_DATA_DIRS", root.join("system"))
+                .env("LILT_ICON_THEME", "hicolor")
+                .status()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let root = PathBuf::from(root);
+        let desktop = root.join("applications/example.desktop");
+        let entry =
+            "[Desktop Entry]\nType=Application\nName=Example\nExec=/bin/true\nIcon=example\n";
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        fs::write(&desktop, entry).unwrap();
+        let file = root.join("icons/hicolor/64x64/apps/example.png");
+        let write = |path: &Path, red| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut image = Pixmap::new(2, 2).unwrap();
+            image.fill(tiny_skia::Color::from_rgba8(red, 0, 0, 255));
+            image.save_png(path).unwrap();
+        };
+        write(&file, 20);
+        let (sender, _rx) = calloop::channel::channel();
+        let mut app = crate::ui::app::App::new(true, 7, "example".into(), Cache::new(sender));
+        let pixel = |app: &mut crate::ui::app::App, size| {
+            let name = app.index.app(0).icon.as_deref();
+            app.icons.get(name, size).map(|icon| icon.pixels[0])
+        };
+        app.reload_catalog();
+        assert_eq!(pixel(&mut app, 30), Some(20));
+        fs::remove_file(&desktop).unwrap();
+        fs::remove_file(&file).unwrap();
+        app.reload_catalog();
+        assert!(app.index.is_empty());
+        assert_eq!(app.icons.bytes, 0);
+
+        fs::write(&desktop, entry).unwrap();
+        write(&file, 80);
+        app.reload_catalog();
+        assert_eq!(pixel(&mut app, 30), Some(80));
+        assert_eq!(pixel(&mut app, 60), Some(80));
+
+        // An in-place update can leave the desktop file and mtime untouched.
+        let modified = file.metadata().unwrap().modified().unwrap();
+        write(&file, 160);
+        fs::File::open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(pixel(&mut app, 30), Some(80)); // no I/O on redraw
+        app.reload_catalog();
+        assert_eq!(app.icons.bytes, 0);
+        assert_eq!(pixel(&mut app, 30), Some(160));
+        assert_eq!(pixel(&mut app, 60), Some(160));
+        app.reload_catalog();
+        assert_eq!(app.icons.bytes, (30 * 30 + 60 * 60) * 4);
+
+        let preferred = root.join("icons/hicolor/32x32@2x/apps/example.png");
+        write(&preferred, 240);
+        app.reload_catalog();
+        assert_eq!(pixel(&mut app, 30), Some(240));
+        fs::remove_file(preferred).unwrap();
+        fs::remove_file(&file).unwrap();
+        app.reload_catalog();
+        assert_eq!(pixel(&mut app, 30), None);
+        write(&file, 120);
+        app.reload_catalog();
+        assert_eq!(pixel(&mut app, 30), Some(120));
+    }
+
+    #[test]
+    fn absolute_icon_follows_retargeted_symlink_and_recovers_from_a_miss() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("absolute");
+        let link = root.join("current.png");
+        let (sender, _rx) = calloop::channel::channel();
+        let mut cache = Cache::new(sender);
+        let name = link.to_str();
+        assert!(cache.get(name, 1).is_none());
+        for red in [10, 200] {
+            let path = root.join(format!("{red}.png"));
+            let mut image = Pixmap::new(1, 1).unwrap();
+            image.fill(tiny_skia::Color::from_rgba8(red, 0, 0, 255));
+            image.save_png(&path).unwrap();
+            symlink(path, root.join("next")).unwrap();
+            fs::rename(root.join("next"), &link).unwrap();
+            cache.refresh(false);
+            assert_eq!(cache.get(name, 1).unwrap().pixels[0], red);
+            assert_eq!(cache.bytes, 4);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_svg_result_cannot_replace_a_new_request() {
+        let (sender, _rx) = calloop::channel::channel();
+        let mut cache = Cache::new(sender);
+        let key = ("example".to_owned(), 1);
+        let job = || Arc::new(Source::new("example.svg".into()));
+        let old = job();
+        cache.insert(key.clone(), Entry::Pending(old.clone(), 4));
+        cache.refresh(true);
+        let current = job();
+        cache.insert(key.clone(), Entry::Pending(current.clone(), 4));
+        let result = |source, red| IconEvent {
+            key: key.clone(),
+            source,
+            icon: Some(Icon {
+                width: 1,
+                height: 1,
+                pixels: vec![red, 0, 0, 255],
+            }),
+        };
+        assert!(!cache.complete(result(old, 20)));
+        assert!(cache.get(Some("example"), 1).is_none());
+        assert!(cache.complete(result(current, 80)));
+        assert_eq!(cache.get(Some("example"), 1).unwrap().pixels[0], 80);
+        assert_eq!(cache.bytes, 4);
+    }
+
+    #[test]
     fn corrupt_over_and_huge_png_inputs_are_rejected() {
         let root = temp_dir("png");
         let corrupt = root.join("corrupt.png");
@@ -1542,12 +1787,9 @@ mod tests {
         let roots = std::slice::from_ref(&root);
         let chain = theme_chain(roots, Some("BreezeCustom"));
         assert_eq!(chain, ["BreezeCustom", "Parent", "hicolor"]);
-        let dirs = icon_dirs(roots, &chain);
-        assert!(matches!(resolve("test", 32, &dirs, roots), Resolved::Svg(path) if path == svg));
-        assert!(matches!(
-            resolve("../test", 32, &dirs, roots),
-            Resolved::None
-        ));
+        let mut paths = IconPaths::new(roots.to_vec(), &chain);
+        assert!(matches!(paths.resolve("test", 32), Resolved::Svg(source) if source.path == svg));
+        assert!(matches!(paths.resolve("../test", 32), Resolved::None));
         fs::remove_dir_all(root).unwrap();
     }
 
