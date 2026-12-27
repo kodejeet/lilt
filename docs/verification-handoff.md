@@ -46,7 +46,7 @@ The active installation, live clipboard, service and desktop were left alone. Th
 
 ## 1. Branch Stack & Exact Commit Graph
 
-Linear stacked local branches — merging **only** the tip branch (`feat/compatibility-matrix`) brings in all six phases cleanly (or merge sequentially in the order listed below if preserving phase PR boundaries):
+The six branches form one linear history. The graph below ends at the pre-audit tip. The [verified follow-up](https://github.com/kodejeet/lilt/actions/runs/52150148008) ends at `096fb4b`, which includes all six phases.
 
 ```text
 main (f4773bd)
@@ -261,10 +261,10 @@ Use `--dri` when the Docker daemon can expose a render node. Without it, GPU-dep
 
 ## 8. Independent verification checklist
 
-Before approving merge/release, verify directly from the repo (do not trust prose alone):
+Verify the candidate from a checkout with full history.
 
-- [ ] `git rev-parse --short main` equals `f4773bd`.
-- [ ] `git merge-base --is-ancestor <branch> HEAD` passes for all 5 prior phase branches.
+- [ ] `git merge-base --is-ancestor f4773bd HEAD` confirms the original base.
+- [ ] `git merge-base --is-ancestor 096fb4b HEAD` confirms all six phases and the reviewed follow-up.
 - [ ] `git grep -n '\bunsafe\b' src/` shows only `src/ui/draw.rs:369` (plus comments).
 - [ ] `readelf -d target/release/lilt-ui target/portable/lilt-ui` shows zero `libX11`, `libxcb`, `libxkbcommon-x11`, `libgtk`, `libQt`, `libsqlite3`, `libgcc_s`.
 - [ ] Run `./scripts/verify-matrix.sh` on the newly generated directory. Inspect all reported gaps or failed rows.

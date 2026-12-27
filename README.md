@@ -4,9 +4,73 @@ A keyboard-driven Rust launcher for Linux on Wayland and X11. One build supports
 
 ![Animated demo of Lilt filtering applications, moving the selection and selecting the query](./docs/demo.gif)
 
-The GIF is a trimmed screen recording of Lilt on GNOME Wayland, showing application filtering and the light palette toggle (`Ctrl+S`).
+## Quick start
 
-Type an app name or abbreviation, use **↑** / **↓** (or **Ctrl+K** / **Ctrl+J**) to move through results, and press **Enter** or **Alt+1**–**Alt+0** to launch. **Alt+1**–**Alt+9** launch the corresponding visible result and **Alt+0** launches the last visible result; top-row and keypad digits work, repeats are ignored and unavailable slots do nothing. **Ctrl+A** selects the query; typing, **Backspace** and **Delete** edit or replace it, **Ctrl+Backspace** / **Ctrl+W** delete the previous word, **Ctrl+U** discards the line and **Ctrl+V** pastes text from the Wayland clipboard (text/plain, capped at 64 KiB). **Ctrl+S** toggles between the default dark Midnight palette and the light warm-cream palette (press again to return to dark). The caret blinks while editing. Moving the pointer over a result highlights it, and left-clicking a result launches it; right/middle buttons and scrolling are ignored. **Esc**, losing keyboard focus, or clicking outside the panel when the compositor moves keyboard focus closes the panel. Lilt keeps no query history. Successful launches are stored locally in SQLite and used as a frecency tie-breaker; exact matches still rank first. See [Accessibility, pointer and text limitations](docs/engineering.md#accessibility-pointer-and-text-limitations).
+On Linux, install [stable Rust](https://rustup.rs/) and the [build dependencies](#linux-distribution-packages) for your distribution. On Ubuntu or Debian, run `sudo apt install build-essential pkg-config binutils libxkbcommon-dev xkb-data`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/scripts/bootstrap.sh | bash
+```
+
+Run as your regular user. The [installer](scripts/bootstrap.sh) checks the SHA-256 of a pinned source snapshot, builds both binaries and installs them in `~/.local/bin`. The first build takes a few minutes.
+
+<details>
+<summary><h3>Alternative methods to install</h3></summary>
+
+#### Homebrew on Linux
+
+Homebrew manages the build dependencies. Install from the [kodejeet tap](https://github.com/kodejeet/homebrew-tap).
+
+```sh
+brew tap kodejeet/tap
+brew trust --formula kodejeet/tap/lilt  # Homebrew 7+
+brew install kodejeet/tap/lilt
+```
+
+Run `lilt` to open the launcher. Use `command -v lilt` to get the path for your desktop shortcut. Remove it with `brew uninstall kodejeet/tap/lilt`.
+
+#### wget
+
+Use the same prerequisites as the curl installer. This works without curl.
+
+```sh
+wget -nv -O- https://raw.githubusercontent.com/kodejeet/lilt/main/scripts/bootstrap.sh | bash
+```
+
+#### Build from a checkout
+
+To build the current `main` with stable Rust, run the following commands.
+
+```sh
+git clone https://github.com/kodejeet/lilt.git
+cd lilt
+cargo build --locked --release --bins
+./install.sh --source target/release
+```
+
+For the smaller nightly build, see [Build and test](#build-and-test). For Nix and native package recipes, see [Packaging](#packaging-and-per-user-installation).
+
+</details>
+
+Run `~/.local/bin/lilt` after a per-user install, then [bind Alt+Space](#per-user-installation-and-altspace). Lilt runs on demand unless you enable [resident mode](#optional-resident-mode).
+
+## Controls
+
+Type an app name or abbreviation. Exact matches come first. Lilt uses successful launches to break ties and keeps no query history.
+
+| Action | Shortcut |
+| --- | --- |
+| Move through results | **↑** / **↓** or **Ctrl+K** / **Ctrl+J** |
+| Launch the selected app | **Enter** or left-click |
+| Launch a visible result by position | **Alt+1** through **Alt+9** |
+| Launch the last visible result | **Alt+0** |
+| Select all or paste | **Ctrl+A** or **Ctrl+V** |
+| Delete the previous word | **Ctrl+Backspace** or **Ctrl+W** |
+| Clear the query | **Ctrl+U** |
+| Toggle dark and light mode | **Ctrl+S** |
+| Dismiss | **Esc** or move focus away |
+
+Top-row and keypad digits work. Unavailable slots and repeated launch keys are ignored. Hover to select a result. Right-click, middle-click and scrolling are ignored. See [input and accessibility limits](docs/engineering.md#accessibility-pointer-and-text-limitations).
 
 ## Compatibility
 
@@ -57,7 +121,7 @@ Package names verified for the compatibility checks. Runtime packages are enough
 | Arch Linux | `fontconfig`, `libxkbcommon`, `glib2` (`gio`, `gdbus`), `librsvg`, `cantarell-fonts` or `ttf-dejavu`, `dbus`, `systemd`; optional `xdg-terminal-exec` | `base-devel`, `pkgconf`, `desktop-file-utils` |
 | openSUSE Tumbleweed | `fontconfig`, `libxkbcommon0`, `glib2-tools` (`gio`, `gdbus`), `rsvg-convert`, `cantarell-fonts` or `dejavu-fonts`, `dbus-1`, `systemd`; optional `xdg-terminal-exec` | `gcc`, `pkgconf-pkg-config`, `libxkbcommon-devel`, `xkeyboard-config`, `desktop-file-utils` |
 
-The package names above were checked in the container images/repositories (not every optional runtime or validation package was installed in each image); package splits can differ in older releases. On distributions whose packaged Rust is older than this tree requires (notably Debian 13), install stable Rust with rustup before running Cargo. Release builds also need nightly Rust with `rust-src` (`rustup toolchain install nightly --component rust-src`); `scripts/release.sh` checks for it and prints that command if missing. Development tests that exercise Wayland keyboard/clipboard behavior additionally need `dbus-run-session`, `wl-copy` and a Wayland session; `scripts/test-scales.sh` needs `dbus-run-session`, `mutter` and `python3-gi`. `scripts/soak.sh` runs the lifecycle soak in a private headless Mutter session and needs `dbus-run-session`, `mutter`, `timeout` and stable Cargo. `scripts/test-dbus.sh` needs `dbus-run-session`, `mutter`, `python3-gi`, `gdbus`, `timeout` and stable Cargo (it builds the probe binaries). `scripts/test-matrix.sh` needs the release binaries from `scripts/release.sh`, `dbus-run-session`, GNOME Shell with headless Wayland virtual-monitor support, `gsettings`, `glib-compile-schemas`, `gdbus`, `gio`, `python3-gi` with Gio and Gtk 3, and `timeout`; it uses a private session, settings, fixtures and history path and never touches the live desktop.
+The package names above were checked in the container images/repositories (not every optional runtime or validation package was installed in each image); package splits can differ in older releases. On distributions whose packaged Rust is older than this tree requires (notably Debian 13), install stable Rust with rustup before running Cargo. The size-optimized `scripts/release.sh` build also needs nightly Rust with `rust-src` (`rustup toolchain install nightly --component rust-src`); `scripts/release.sh` checks for it and prints that command if missing. Development tests that exercise Wayland keyboard/clipboard behavior additionally need `dbus-run-session`, `wl-copy` and a Wayland session; `scripts/test-scales.sh` needs `dbus-run-session`, `mutter` and `python3-gi`. `scripts/soak.sh` runs the lifecycle soak in a private headless Mutter session and needs `dbus-run-session`, `mutter`, `timeout` and stable Cargo. `scripts/test-dbus.sh` needs `dbus-run-session`, `mutter`, `python3-gi`, `gdbus`, `timeout` and stable Cargo (it builds the probe binaries). `scripts/test-matrix.sh` needs the release binaries from `scripts/release.sh`, `dbus-run-session`, GNOME Shell with headless Wayland virtual-monitor support, `gsettings`, `glib-compile-schemas`, `gdbus`, `gio`, `python3-gi` with Gio and Gtk 3, and `timeout`; it uses a private session, settings, fixtures and history path and never touches the live desktop.
 
 ## How it works
 
@@ -67,22 +131,11 @@ The package names above were checked in the container images/repositories (not e
 
 In the [Wayland benchmarks](docs/benchmarks.md), the optimized resident probe on the prior optimization commit (`79a1829`) used about 2.4 MiB of proportional memory while hidden and 2.9 MiB while visible, and recorded zero idle CPU ticks over 12 seconds. Both previously measured beta-completion release executables together are 2,165,504 bytes (2.07 MiB), including bundled SQLite, streaming PNG icon decoding, font fallback and SVG-worker code. PNG icons are decoded and downscaled row-by-row to avoid retaining full-size decoded temporaries in glibc's arena; a controlled query run reduced post-query anonymous memory from 3,112 to 1,260 KiB and RSS from 10,656 to 8,852 KiB. The release build uses nightly Rust's `build-std` with immediate abort and maps immutable OS fonts read-only; the measurements include startup trade-offs and the earlier GTK comparison.
 
-## Quick start
-
-With stable Rust for tests and nightly Rust with `rust-src` for release builds installed, plus the [build prerequisites](#build-and-test), run these commands from the repository root.
-
-```sh
-./scripts/release.sh
-./target/release/lilt
-```
-
-For a global hotkey, follow [per-user installation and Alt+Space](#per-user-installation-and-altspace). See [planned features](todos.md) for deferred work.
-
 ## Build and test
 
 Cargo schedules one build job at a time. Development builds are incremental with debug symbols disabled. See [build profiles and trade-offs](docs/engineering.md#build-profiles-and-trade-offs).
 
-Development and tests use stable Rust (a recent stable toolchain is required; this tree uses edition 2024 and let-chains, so Debian 13's rustc 1.85.1 is too old). Release builds use nightly Rust with `rust-src` (`rustup toolchain install nightly --component rust-src`), a C toolchain, a compatible linker, `pkg-config` and the `libxkbcommon` development files. `scripts/release.sh` compiles `std` and `panic_abort` with `optimize_for_size` and immediate abort, removes unwind, backtrace and location/formatting metadata, and uses the bundled `rust-lld` for section GC and identical-code folding; it accepts `--target` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl` (adding `-Ctarget-feature=-crt-static` on musl). The commands below assume rustup and Cargo’s default `target/` directory. See [Compatibility](#compatibility) for runtime requirements and [Linux distribution packages](#linux-distribution-packages) for other distributions.
+Development and tests use stable Rust (a recent stable toolchain is required; this tree uses edition 2024 and let-chains, so Debian 13's rustc 1.85.1 is too old). The size-optimized release script uses nightly Rust with `rust-src` (`rustup toolchain install nightly --component rust-src`), a C toolchain, a compatible linker, `pkg-config` and the `libxkbcommon` development files. `scripts/release.sh` compiles `std` and `panic_abort` with `optimize_for_size` and immediate abort, removes unwind, backtrace and location/formatting metadata, and uses the bundled `rust-lld` for section GC and identical-code folding; it accepts `--target` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl` (adding `-Ctarget-feature=-crt-static` on musl). The commands below assume rustup and Cargo’s default `target/` directory. See [Compatibility](#compatibility) for runtime requirements and [Linux distribution packages](#linux-distribution-packages) for other distributions.
 
 Only if prerequisites are missing, these Ubuntu packages cover the build, optional SVG conversion, font rendering and validation tools:
 
@@ -93,7 +146,6 @@ sudo apt install build-essential pkg-config libxkbcommon-dev xkb-data librsvg2-b
 Run from the repository root. Resolve dependencies once and keep the generated lockfile under version control after review. The initial fetch needs access to the Rust package registry.
 
 ```sh
-cd "$HOME/projects/extension/gnome/launcher"
 cargo +stable fetch --locked
 cargo +stable test --locked --no-default-features
 ./scripts/dev.sh stable
@@ -172,6 +224,10 @@ None of the packages automatically modify desktop shortcuts, enable user service
 
 ## Per-user installation and Alt+Space
 
+If you installed with curl or wget, run the same command again to upgrade when the pinned snapshot changes. To roll back or remove that installation, append `-s -- --rollback` or `-s -- --uninstall` after `bash`. Homebrew installs use `brew upgrade` and `brew uninstall`.
+
+From a checkout or unpacked portable tarball, use the local installer.
+
 ```sh
 ./install.sh --check       # inspect arch, libc, distro hints, service manager, and deps (no writes)
 ./install.sh --check --source target/portable  # validate both binaries without writing
@@ -189,7 +245,7 @@ The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}
 
 1. Open **Settings → Keyboard → View and Customize Shortcuts**.
 2. Under **Windows**, clear or reassign **Activate the window menu** if it owns **Alt+Space**.
-3. Under **Custom Shortcuts**, add **Lilt**. Use the absolute command printed by the installer. On this host it is `/home/kode/.local/bin/lilt`. Quote the full path if it contains spaces.
+3. Under **Custom Shortcuts**, add **Lilt**. Use the absolute command printed by the installer, or run `command -v lilt` for Homebrew. Quote the full path if it contains spaces.
 4. Assign **Alt+Space**. Keep the command the same in both modes.
 
 See [GNOME's shortcut instructions](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html). Lilt has no global keyboard listener. GNOME decides the final window placement and whether to give it focus. Each presentation creates a fresh xdg toplevel so Mutter treats it as a new window; the [Wayland design notes](docs/engineering.md#window-management) explain why exact centering and guaranteed activation cannot be promised.
@@ -224,7 +280,7 @@ By default (`LILT_BACKEND=auto`), Lilt prefers native Wayland when available and
 
 Without a resident, each `lilt` invocation exits when the UI is dismissed or after launching an application. For a warm session, either run `~/.local/bin/lilt --resident` in a terminal and leave it open, or install the optional unit. Start with no existing Lilt UI instance. The resident starts hidden and accepts normal `lilt` invocations on the session bus. Stop a foreground resident with Ctrl+C.
 
-To opt in at login, install the optional unit and enable it explicitly.
+To opt in at login from a checkout or portable tarball, install the optional unit and enable it explicitly. With curl or wget, append `-s -- --with-service` after `bash` in place of the first command below.
 
 ```sh
 ./install.sh --with-service
@@ -239,7 +295,7 @@ On xdg-shell, Lilt uses a shortcut’s activation token to request focus when av
 
 The dispatcher keeps the warm path small: it authenticates to the session bus and sends the `org.freedesktop.Application.Activate` call directly without loading GIO, GTK or the UI, then exits when the resident accepts it. If no resident is listening, it `exec`s the sibling `lilt-ui` as a one-shot process. The resident does not read application desktop files until its first presentation; hiding destroys its Wayland surface, viewport and shared-memory buffer while keeping the sorted application index, mapped fonts and bounded icon/glyph caches, with no SQLite connection held.
 
-To return to on-demand use, run `systemctl --user disable --now lilt.service`. To remove Lilt, stop any resident first and then run the following.
+To return to on-demand use, run `systemctl --user disable --now lilt.service`. Stop any resident before removing Lilt. From a checkout or portable tarball, run the following.
 
 ```sh
 ./uninstall.sh
