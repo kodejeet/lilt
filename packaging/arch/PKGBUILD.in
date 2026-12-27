@@ -17,6 +17,7 @@ optdepends=(
   'ttf-dejavu: fallback UI font'
 )
 makedepends=('cargo' 'pkgconf')
+checkdepends=('fontconfig' 'ttf-dejavu' 'glib2')
 # Disable makepkg's GCC -flto=auto flag so bundled libsqlite3-sys links cleanly
 # with rustc's lld linker (Cargo still enables fat LTO for Rust code), and skip
 # the empty -debug package because release binaries are stripped by Cargo.

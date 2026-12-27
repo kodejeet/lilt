@@ -12,7 +12,7 @@ case "$format" in
     rpm)
         image=fedora:45 ;;
     arch)
-        image=archlinux:latest
+        image=${LILT_ARCH_IMAGE:-archlinux:latest}
         ./scripts/package.sh --source-tar --out "$work" ;;
     *) echo "Unknown package format: $format" >&2; exit 2 ;;
 esac
@@ -43,7 +43,7 @@ case "$1" in
         rpm -qf /usr/bin/lilt
         remove=(rpm -e lilt) ;;
     arch)
-        pacman -Syu --noconfirm --needed base-devel rust libxkbcommon >/dev/null
+        pacman -Syu --noconfirm --needed base-devel rust libxkbcommon fontconfig ttf-dejavu glib2 >/dev/null
         useradd -m builder
         mkdir /tmp/build
         cd /tmp/build
