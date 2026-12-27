@@ -183,7 +183,7 @@ None of the packages automatically modify desktop shortcuts, enable user service
 
 Before installing, Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It rejects packed relocations and unreadable ELF files. It stages files, including a missing config, before replacing destinations. A failed install restores previous files and removes new ones. Settings (`results=6`, `7` or `8`) and SQLite history survive upgrades, rollback and removal.
 
-The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected.
+The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected. Spaces in binary paths are supported. For `--with-service`, choose a binary directory without apostrophes because systemd rejects them in executable paths.
 
 ### GNOME
 

@@ -338,6 +338,17 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
     );
     assert!(!custom_prefix.exists());
 
+    // A quoted apostrophe is valid in a desktop entry, but systemd rejects
+    // it in the executable path. Refuse the unit before writing any files.
+    let apostrophe = fixture.root.join("user's prefix");
+    let path = apostrophe.to_str().unwrap();
+    let output = run_with_state("install.sh", &["--prefix", path, "--with-service"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("apostrophe"));
+    assert!(!apostrophe.exists());
+    let output = run_with_state("install.sh", &["--prefix", path, "--dry-run"]);
+    assert!(output.status.success());
+
     // Install v1 to custom prefix, then upgrade to v2 with config and history present.
     let output = run_with_state(
         "install.sh",

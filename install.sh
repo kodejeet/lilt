@@ -154,6 +154,12 @@ else
 
     (( check_only )) && exit 0
 fi
+# systemd rejects apostrophes even inside a quoted ExecStart executable.
+# Check after loading rollback options, before staging any files.
+if (( with_service )) && [[ $ui_binary == *"'"* ]]; then
+    echo "systemd cannot run a binary with an apostrophe in its path. Choose a different --bin-dir or omit --with-service." >&2
+    exit 1
+fi
 (( with_service )) && keys+=(unit)
 (( with_autostart )) && keys+=(autostart)
 

@@ -1046,6 +1046,9 @@ export LILT_MATRIX_BIN="$dispatch"
 export LILT_HISTORY="$root/history.sqlite3"
 export LILT_MATRIX_HOST_DATA_DIRS="$4"
 
+# GNOME also binds Alt+Space to its window menu. Only change the private
+# keyfile under the temporary XDG_CONFIG_HOME, never the user's dconf.
+gsettings set org.gnome.desktop.wm.keybindings activate-window-menu "[]"
 gsettings --schemadir "$root/schema" set org.gnome.shell.extensions.liltmatrix \
     toggle-lilt "['<Alt>space']"
 gsettings set org.gnome.shell enabled-extensions "['liltmatrix@local']"
