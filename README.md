@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/demo.gif" width="460" alt="Lilt filtering apps as you type and moving the selection with the keyboard">
+  <img src="./docs/midnight-glass.webp" width="680" alt="Lilt in Midnight Glass with System Monitor selected above six other applications">
 </p>
 
 ## Quick start
