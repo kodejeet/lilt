@@ -78,16 +78,28 @@ impl WaylandSurface for Panel {
 }
 
 impl Panel {
-    pub(super) fn resize(&mut self, new_height: u32) {
+    pub(super) fn shadow_margins(&self) -> super::draw::ShadowMargins {
+        match self {
+            Self::Layer { .. } => super::draw::ShadowMargins::ZERO,
+            Self::Xdg(_) => super::draw::ShadowMargins::AMBIENT,
+        }
+    }
+
+    pub(super) fn resize(&mut self, new_height: u32, shadow: super::draw::ShadowMargins) {
         match self {
             Self::Layer { surface, height } => {
                 // Avoid a new configure on every caret blink or icon update.
                 if *height != new_height {
-                    surface.set_size(WIDTH, new_height);
+                    surface.set_size(
+                        WIDTH + shadow.left + shadow.right,
+                        new_height + shadow.top + shadow.bottom,
+                    );
                     *height = new_height;
                 }
             }
-            Self::Xdg(window) => window.set_window_geometry(0, 0, WIDTH, new_height),
+            Self::Xdg(window) => {
+                window.set_window_geometry(shadow.left, shadow.top, WIDTH, new_height)
+            }
         }
     }
 }

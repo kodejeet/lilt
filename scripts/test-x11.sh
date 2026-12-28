@@ -311,7 +311,7 @@ elif cmd == "click-row":
     rx, ry, ww, hh = get_geom(w)
     slot = int(sys.argv[2])
     tx = rx + ww // 2
-    ty = ry + 44 + 1 + 5 + slot * 34 + 17
+    ty = ry + 42 + 1 + 7 + slot * 32 + 16
     xtst.XTestFakeMotionEvent(dpy, -1, tx, ty, 0)
     x11.XFlush(dpy)
     time.sleep(0.05)
@@ -461,11 +461,11 @@ python3 "$driver" key Escape
 python3 "$driver" wait-gone 5
 [[ ! -e $HOME/launched ]]
 
-# 2. Reopen, filter "term" (3 rows -> 1 row, height 157 -> 89), press Return.
+# 2. Reopen, filter "term" (3 rows -> 1 row, height 165 -> 101), press Return.
 timeout 5 "$bin/lilt"
 python3 "$driver" wait-window 5 >/dev/null
 python3 "$driver" type term
-python3 "$driver" wait-height 89 5
+python3 "$driver" wait-height 101 5
 python3 "$driver" key Return
 python3 "$driver" wait-gone 5
 for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
@@ -473,10 +473,10 @@ for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
 rm -f "$HOME/launched"
 
 if [[ -z ${LILT_X11_SKIP_ALT_DIGITS:-} ]]; then
-    # 3. Reopen, check query reset (height 157 for 3 entries), Alt+1 launches
+    # 3. Reopen, check query reset (height 165 for 3 entries), Alt+1 launches
     #    the top frecency-ranked result (Terminal from step 2).
     timeout 5 "$bin/lilt"
-    python3 "$driver" wait-height 157 5 >/dev/null
+    python3 "$driver" wait-height 165 5 >/dev/null
     python3 "$driver" key Alt_L 1
     python3 "$driver" wait-gone 5
     for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
@@ -487,16 +487,16 @@ fi
 # 3b. Verify Ctrl+A / Backspace / Ctrl+U / Ctrl+W editing (and Alt+2 launch
 #     when the WM does not reserve Mod1+digit for workspace/tag switching).
 timeout 5 "$bin/lilt"
-python3 "$driver" wait-height 157 5 >/dev/null
+python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" type "term extra"
 python3 "$driver" wait-height 115 5 >/dev/null
 python3 "$driver" key Control_L w
 python3 "$driver" key Control_L w
-python3 "$driver" wait-height 157 5 >/dev/null
+python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" type "ed"
-python3 "$driver" wait-height 89 5 >/dev/null
+python3 "$driver" wait-height 101 5 >/dev/null
 python3 "$driver" key Control_L u
-python3 "$driver" wait-height 157 5 >/dev/null
+python3 "$driver" wait-height 165 5 >/dev/null
 if [[ -z ${LILT_X11_SKIP_ALT_DIGITS:-} ]]; then
     python3 "$driver" key Alt_L 2
     python3 "$driver" wait-gone 5
@@ -510,7 +510,7 @@ fi
 
 # 4. Reopen, click row 1 with pointer (should launch a visible app).
 timeout 5 "$bin/lilt"
-python3 "$driver" wait-height 157 5 >/dev/null
+python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" click-row 1
 python3 "$driver" wait-gone 5
 for _ in $(seq 1 50); do [[ -s $HOME/launched ]] && break; sleep 0.04; done
@@ -520,7 +520,7 @@ rm -f "$HOME/launched"
 # 5. Reopen, toggle Ctrl+S light theme without resizing, live Xft.dpi change
 #    while visible, then focus another window to verify FocusOut dismissal.
 timeout 5 "$bin/lilt"
-python3 "$driver" wait-height 157 5 >/dev/null
+python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" key Control_L s
 sleep 0.1
 python3 "$driver" has-pixels
@@ -536,18 +536,18 @@ python3 "$driver" wait-gone 5
 if command -v xclip >/dev/null; then
     printf 'term' | xclip -selection clipboard -i
     timeout 5 "$bin/lilt"
-    python3 "$driver" wait-height 157 5 >/dev/null
+    python3 "$driver" wait-height 165 5 >/dev/null
     python3 "$driver" key Control_L v
-    python3 "$driver" wait-height 89 5 >/dev/null
+    python3 "$driver" wait-height 101 5 >/dev/null
     python3 "$driver" key Escape
     python3 "$driver" wait-gone 5
 
     head -c 70000 /dev/zero | tr '\0' 'a' | xclip -selection clipboard -i
     timeout 5 "$bin/lilt"
-    python3 "$driver" wait-height 157 5 >/dev/null
+    python3 "$driver" wait-height 165 5 >/dev/null
     python3 "$driver" key Control_L v
     sleep 0.25
-    python3 "$driver" wait-height 157 5 >/dev/null
+    python3 "$driver" wait-height 165 5 >/dev/null
     python3 "$driver" key Escape
     python3 "$driver" wait-gone 5
 fi
@@ -556,7 +556,7 @@ fi
 #    non-Latin key press changes empty-query rows to "No matching apps"=115).
 if command -v setxkbmap >/dev/null; then
     timeout 5 "$bin/lilt"
-    python3 "$driver" wait-height 157 5 >/dev/null
+    python3 "$driver" wait-height 165 5 >/dev/null
     setxkbmap ru
     sleep 0.15
     # Physical keycode 26 is 'e' on US, 'у' on Russian; no app matches 'у'.
@@ -571,7 +571,7 @@ fi
 # 8. Verify warm activation still works cleanly after clipboard, layout switch,
 #    DPI change and focus loss, and resident keeps zero idle bugs.
 timeout 5 "$bin/lilt"
-python3 "$driver" wait-height 157 5 >/dev/null
+python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" key Escape
 python3 "$driver" wait-gone 5
 

@@ -74,15 +74,78 @@ pub(super) fn claim_panel_scoped(
     }
 }
 
-pub(super) fn frame_dimensions(hits: &Hits, scale: f32) -> Result<(u32, u32, u32, usize), String> {
+pub(super) fn frame_dimensions_with_shadow(
+    hits: &Hits,
+    scale: f32,
+    shadow: draw::ShadowMargins,
+) -> Result<(u32, u32, u32, usize), String> {
     let height = layout_height(hits);
-    let pixel_width = ((draw::WIDTH as f32) * scale).round().max(1.0) as u32;
-    let pixel_height = ((height as f32) * scale).round().max(1.0) as u32;
+    let total_w = draw::WIDTH + shadow.left + shadow.right;
+    let total_h = height + shadow.top + shadow.bottom;
+    let pixel_width = ((total_w as f32) * scale).round().max(1.0) as u32;
+    let pixel_height = ((total_h as f32) * scale).round().max(1.0) as u32;
     let bytes = (pixel_width as usize)
         .checked_mul(pixel_height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "window is too large".to_owned())?;
     Ok((height, pixel_width, pixel_height, bytes))
+}
+
+/// Partition a rounded rectangle into horizontal `(x, y, width, height)` spans.
+/// With `strict_inset = false` the rows round to match the panel silhouette
+/// (used for X11's 1-bit SHAPE mask); with `strict_inset = true` every span
+/// stays strictly inside the rounded arc so compositor blur regions never leak
+/// outside anti-aliased corners.
+pub(super) fn rounded_region_spans(
+    width: u32,
+    height: u32,
+    radius: f32,
+    strict_inset: bool,
+) -> Vec<(i32, i32, u32, u32)> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let radius = radius.min(width as f32 * 0.5).min(height as f32 * 0.5);
+    let side = (radius.ceil() as u32).min(height / 2).min(width / 2);
+    if side == 0 {
+        return vec![(0, 0, width, height)];
+    }
+    let inset = |y: u32| -> u32 {
+        let edge_offset = if strict_inset { 0.0 } else { 0.5 };
+        let dy = radius - (y as f32 + edge_offset);
+        if dy <= 0.0 {
+            return 0;
+        }
+        let dx = (radius * radius - dy * dy).max(0.0).sqrt();
+        let pad = radius - dx;
+        let pad = if strict_inset {
+            pad.ceil()
+        } else {
+            pad.round()
+        };
+        pad.max(0.0).min((width / 2) as f32) as u32
+    };
+    let mut spans = Vec::with_capacity(side as usize * 2 + 1);
+    for y in 0..side {
+        let pad = inset(y);
+        let span_w = width.saturating_sub(pad * 2);
+        if span_w > 0 {
+            spans.push((pad as i32, y as i32, span_w, 1));
+        }
+    }
+    let mid_h = height.saturating_sub(side * 2);
+    if mid_h > 0 {
+        spans.push((0, side as i32, width, mid_h));
+    }
+    for i in 0..side {
+        let y = height - side + i;
+        let pad = inset(side - 1 - i);
+        let span_w = width.saturating_sub(pad * 2);
+        if span_w > 0 {
+            spans.push((pad as i32, y as i32, span_w, 1));
+        }
+    }
+    spans
 }
 
 #[cfg(feature = "probe")]
@@ -123,7 +186,7 @@ pub(super) fn layout_height(hits: &Hits) -> u32 {
 
 pub(super) fn panel_height(count: usize) -> u32 {
     if count > 0 {
-        draw::HEADER + 1 + draw::LIST_PAD * 2 + count as u32 * draw::ROW
+        draw::HEADER + 1 + draw::LIST_PAD + draw::LIST_BOTTOM + count as u32 * draw::ROW
     } else {
         draw::HEADER + 1 + draw::MESSAGE_HEIGHT
     }
@@ -373,7 +436,7 @@ pub(super) fn row_at_point(hits: &Hits, x: f32, y: f32) -> Option<usize> {
     if !(1.0..(draw::ROW as f32 - 1.0)).contains(&within_row) {
         return None;
     }
-    if !(7.0..(draw::WIDTH as f32 - 7.0)).contains(&x) {
+    if !(draw::ROW_INSET..(draw::WIDTH as f32 - draw::ROW_INSET)).contains(&x) {
         return None;
     }
     Some(slot)
@@ -463,6 +526,7 @@ pub(super) struct App {
     pub(super) selected: usize,
     pub(super) failed: bool,
     pub(super) light: bool,
+    pub(super) blur_active: bool,
     pub(super) caret_visible: bool,
     pub(super) resident: bool,
     pub(super) rows: usize,
@@ -485,6 +549,7 @@ impl App {
             selected: 0,
             failed: false,
             light: false,
+            blur_active: false,
             caret_visible: true,
             resident,
             rows,
@@ -560,8 +625,12 @@ impl App {
         tick("history_loaded");
     }
 
-    pub(super) fn frame_geometry(&self, scale: f32) -> Result<(u32, u32, u32, usize), String> {
-        frame_dimensions(&self.hits, scale)
+    pub(super) fn frame_geometry(
+        &self,
+        scale: f32,
+        shadow: draw::ShadowMargins,
+    ) -> Result<(u32, u32, u32, usize), String> {
+        frame_dimensions_with_shadow(&self.hits, scale, shadow)
     }
 
     pub(super) fn interpret_key(
@@ -648,8 +717,10 @@ impl App {
         pixel_width: u32,
         pixel_height: u32,
         scale: f32,
+        shadow: draw::ShadowMargins,
     ) -> Result<(), String> {
-        let (height, expected_width, expected_height, expected) = self.frame_geometry(scale)?;
+        let (height, expected_width, expected_height, expected) =
+            self.frame_geometry(scale, shadow)?;
         if pixel_width != expected_width || pixel_height != expected_height {
             return Err("frame dimensions do not match panel scale".into());
         }
@@ -675,6 +746,7 @@ impl App {
             width: draw::WIDTH,
             height,
             scale,
+            shadow,
             query: &self.query,
             query_selected: self.query_selected,
             caret_visible: self.caret_visible,
@@ -683,6 +755,7 @@ impl App {
             selected: self.selected,
             message,
             light: self.light,
+            blur: self.blur_active,
         };
         #[cfg(feature = "probe")]
         let draw_start = Instant::now();
