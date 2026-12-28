@@ -66,4 +66,29 @@ reject binary_compatible "$root/lilt" "$arch" glibc 2.45
 readelf() { command readelf "$@"; return 1; }
 reject binary_compatible "$root/lilt" "$arch" glibc 2.45
 echo "Installer ELF rejection checks passed"
+
+# Exercise host detection without relying on the test runner's distribution.
+getconf() { echo 'glibc 2.44'; }
+[[ $(PATH="$root/empty" detect_libc) == 'glibc 2.44' ]]
+getconf() { return 1; }
+ldd() { echo 'ldd (GNU libc) 2.44'; }
+[[ $(detect_libc) == 'glibc 2.44' ]]
+ldd() { echo 'ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43'; }
+[[ $(detect_libc) == 'glibc 2.43' ]]
+ldd() { printf 'musl libc (x86_64)\nVersion 1.2.6\n' >&2; return 1; }
+[[ $(detect_libc) == 'musl 1.2.6' ]]
+ldd() { echo 'BusyBox v1.37.0'; return 1; }
+[[ $(detect_libc) != glibc* ]]
+
+ldconfig() {
+    printf '\tlibxkbcommon.so.0 (libc6) => /custom/lib/libxkbcommon.so.0\n'
+    # Leave more than a pipe buffer after the match.
+    printf '%1048576s\n' ''
+}
+xkbcommon_in_cache
+ldconfig() { echo '  libxkbcommon.so.01 (libc6) => /custom/lib/libxkbcommon.so.01'; }
+reject xkbcommon_in_cache
+ldconfig() { echo '  libxkbcommon.so.0 (libc6) => /custom/lib/libxkbcommon.so.0'; return 1; }
+reject xkbcommon_in_cache
+echo "Installer libc and library cache checks passed"
 BASH

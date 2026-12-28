@@ -286,6 +286,13 @@ detect_distro_family() {
 # Prints "<impl> <version>" (e.g. "glibc 2.39", "musl unknown", "unknown unknown").
 detect_libc() {
     local out="" first=""
+    # Some minimal glibc installations omit ldd. Query the running libc
+    # directly when possible, without parsing distribution release numbers.
+    if out=$(getconf GNU_LIBC_VERSION 2>/dev/null) &&
+       [[ $out =~ ^glibc[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
+        echo "glibc ${BASH_REMATCH[1]}"
+        return
+    fi
     if command -v ldd >/dev/null 2>&1; then
         out=$(ldd --version 2>&1 || true)
         if [[ ${out,,} == *musl* ]]; then
@@ -297,7 +304,8 @@ detect_libc() {
             return
         fi
         IFS= read -r first <<< "$out" || true
-        if [[ $first =~ ([0-9]+\.[0-9]+) ]]; then
+        if [[ ${first,,} == *glibc* || ${first,,} == *'gnu libc'* ]] &&
+           [[ $first =~ ([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
             echo "glibc ${BASH_REMATCH[1]}"
             return
         fi
@@ -363,16 +371,21 @@ binary_compatible() {
     (( seen )) || { echo "$file: missing glibc version information." >&2; return 1; }
 }
 
+xkbcommon_in_cache() {
+    # Drain the entire cache. With pipefail, grep -q can leave ldconfig
+    # writing to a closed pipe and turn a match into a false negative.
+    ldconfig -p 2>/dev/null | grep -E '^[[:space:]]*libxkbcommon\.so\.0[[:space:]]' >/dev/null
+}
+
 has_libxkbcommon() {
-    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libxkbcommon\.so\.0'; then
-        return 0
-    fi
-    local p
-    for p in /usr/lib/libxkbcommon.so.0 /usr/lib64/libxkbcommon.so.0 \
-             /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 \
-             /usr/lib/aarch64-linux-gnu/libxkbcommon.so.0 \
-             /lib/x86_64-linux-gnu/libxkbcommon.so.0; do
-        [[ -e $p ]] && return 0
+    if command -v ldconfig >/dev/null && xkbcommon_in_cache; then return 0; fi
+    local dir
+    local -a dirs
+    IFS=':;' read -r -a dirs <<< "${LD_LIBRARY_PATH:-}"
+    for dir in "${dirs[@]}" /lib /usr/lib /usr/lib64 /usr/local/lib \
+               /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu \
+               /lib/x86_64-linux-gnu /lib/aarch64-linux-gnu; do
+        [[ $dir == /* && -f $dir/libxkbcommon.so.0 ]] && return 0
     done
     return 1
 }
