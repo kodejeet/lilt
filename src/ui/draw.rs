@@ -16,14 +16,50 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut,
     PremultipliedColorU8, Rect, Stroke, Transform,
 };
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use ttf_parser::{Face, GlyphId, OutlineBuilder, Tag};
 
 pub const WIDTH: u32 = 460;
-pub const HEADER: u32 = 44;
-pub const ROW: u32 = 34;
-pub const LIST_PAD: u32 = 5;
-pub const MESSAGE_HEIGHT: u32 = 70;
+pub const HEADER: u32 = 42;
+pub const ROW: u32 = 32;
+pub const LIST_PAD: u32 = 7;
+pub const LIST_BOTTOM: u32 = 19;
+pub const ROW_INSET: f32 = 9.0;
+pub const MESSAGE_HEIGHT: u32 = 72;
 pub const CORNER_RADIUS: f32 = 14.0;
+/// Subtle optical Medium weight applied when a variable font exposes `wght`.
+const UI_FONT_WEIGHT: u16 = 480;
+const SELECTED_WEIGHT: u16 = 600;
+
+/// Transparent outer margins reserved for the soft ambient drop shadow.
+/// Panel coordinates remain anchored at `(0, 0)..(WIDTH, height)` inside the
+/// shadow inset; compositors without alpha support use `ZERO`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShadowMargins {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl ShadowMargins {
+    pub const ZERO: Self = Self {
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+    };
+    /// Exact integer offsets at 1.0x, 1.25x, 1.5x, 1.75x and 2.0x scales.
+    pub const AMBIENT: Self = Self {
+        left: 16,
+        right: 16,
+        top: 12,
+        bottom: 20,
+    };
+
+    pub const fn is_zero(self) -> bool {
+        self.left == 0 && self.right == 0 && self.top == 0 && self.bottom == 0
+    }
+}
 
 /// Keep a corrupted or unusually large font file from being loaded wholesale.
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
@@ -60,15 +96,20 @@ type Rgb = (u8, u8, u8);
 type Rgba = (u8, u8, u8, u8);
 
 /// Every colour used by the renderer. Keeping this a flat `Copy` table lets
-/// both themes share the exact same geometry and drawing code without heap
-/// allocation or per-frame colour lookups.
+/// both themes and blur/opaque modes share the exact same geometry and drawing
+/// code without heap allocation or per-frame colour lookups.
 #[derive(Clone, Copy)]
 struct Palette {
     bg: Rgba,
     header_bg: Rgba,
-    border: Rgba,
+    border_top: Rgba,
+    border_side_top: Rgba,
+    border_side_bot: Rgba,
+    border_bottom: Rgba,
     inner_highlight: Rgba,
     inner_edge: Rgba,
+    inner_shadow: Rgba,
+    outer_shadow: Rgba,
     divider: Rgba,
     divider_shadow: Rgba,
     esc_bg: Rgba,
@@ -86,45 +127,66 @@ struct Palette {
     icon_glyph: Rgba,
 }
 
-/// Default Midnight Glass palette: translucent charcoal with thin white rim,
-/// subtle inner highlight and soft lavender selection accents.
-const DARK: Palette = Palette {
-    bg: (22, 22, 29, 200),
-    header_bg: (27, 27, 35, 206),
-    border: (242, 240, 255, 96),
-    inner_highlight: (255, 255, 255, 46),
-    inner_edge: (255, 255, 255, 16),
-    divider: (255, 255, 255, 30),
-    divider_shadow: (0, 0, 0, 42),
-    esc_bg: (255, 255, 255, 8),
-    esc_border: (255, 255, 255, 50),
-    selection: (182, 158, 238, 86),
-    selected_row: (178, 156, 240, 60),
-    selected_row_border: (226, 214, 255, 36),
-    accent: (204, 178, 248),
-    indicator: (212, 184, 250),
-    text: (250, 249, 255),
-    row_text: (224, 222, 236),
-    dim: (180, 176, 196),
-    esc: (196, 194, 212),
+/// Midnight Glass palette for compositors with native backdrop blur enabled.
+const DARK_BLUR: Palette = Palette {
+    bg: (20, 22, 48, 177),
+    header_bg: (23, 25, 52, 180),
+    border_top: (250, 249, 255, 184),
+    border_side_top: (239, 235, 255, 156),
+    border_side_bot: (236, 232, 255, 138),
+    border_bottom: (234, 230, 255, 148),
+    inner_highlight: (255, 255, 255, 41),
+    inner_edge: (246, 234, 255, 27),
+    inner_shadow: (4, 3, 20, 26),
+    outer_shadow: (4, 3, 10, 68),
+    divider: (232, 227, 255, 86),
+    divider_shadow: (7, 6, 20, 28),
+    esc_bg: (255, 255, 255, 5),
+    esc_border: (234, 229, 255, 82),
+    selection: (186, 166, 244, 84),
+    selected_row: (184, 141, 255, 49),
+    selected_row_border: (234, 226, 255, 4),
+    accent: (225, 181, 252),
+    indicator: (222, 185, 255),
+    text: (252, 251, 255),
+    row_text: (239, 238, 249),
+    dim: (187, 184, 207),
+    esc: (206, 204, 222),
     icon_fallback: (255, 255, 255, 24),
     icon_glyph: (220, 216, 236, 190),
 };
 
-/// Frosted warm cream light palette matching the same glass geometry.
-const LIGHT: Palette = Palette {
-    bg: (244, 240, 232, 230),
-    header_bg: (247, 243, 236, 234),
-    border: (82, 68, 58, 56),
-    inner_highlight: (255, 255, 255, 176),
-    inner_edge: (255, 255, 255, 92),
+/// Automatic nearly-opaque Midnight Glass fallback when compositor blur is
+/// unavailable, preventing unblurred terminal text from muddying labels while
+/// preserving crisp rim lighting, inner shadow and glass depth.
+const DARK_OPAQUE: Palette = Palette {
+    bg: (28, 29, 77, 253),
+    header_bg: (31, 33, 79, 253),
+    selected_row: (177, 134, 245, 51),
+    selected_row_border: (230, 222, 255, 4),
+    outer_shadow: (3, 3, 10, 76),
+    ..DARK_BLUR
+};
+
+/// Frosted warm cream light palette for blur-capable compositors (`Ctrl+S`).
+const LIGHT_BLUR: Palette = Palette {
+    bg: (245, 241, 234, 224),
+    header_bg: (248, 244, 238, 230),
+    border_top: (255, 255, 255, 200),
+    border_side_top: (92, 76, 66, 64),
+    border_side_bot: (82, 68, 58, 56),
+    border_bottom: (76, 62, 54, 62),
+    inner_highlight: (255, 255, 255, 186),
+    inner_edge: (255, 255, 255, 96),
+    inner_shadow: (70, 56, 44, 22),
+    outer_shadow: (20, 16, 14, 54),
     divider: (82, 68, 58, 34),
-    divider_shadow: (255, 255, 255, 90),
+    divider_shadow: (255, 255, 255, 96),
     esc_bg: (0, 0, 0, 7),
     esc_border: (92, 80, 72, 60),
-    selection: (238, 178, 96, 108),
-    selected_row: (244, 188, 112, 102),
-    selected_row_border: (206, 132, 52, 46),
+    selection: (238, 178, 96, 104),
+    selected_row: (244, 188, 112, 92),
+    selected_row_border: (206, 132, 52, 20),
     accent: (74, 52, 46),
     indicator: (226, 72, 24),
     text: (14, 11, 10),
@@ -135,9 +197,22 @@ const LIGHT: Palette = Palette {
     icon_glyph: (112, 96, 86, 200),
 };
 
+/// Nearly-opaque warm alabaster fallback when compositor blur is unavailable.
+const LIGHT_OPAQUE: Palette = Palette {
+    bg: (245, 241, 234, 253),
+    header_bg: (248, 244, 238, 253),
+    outer_shadow: (20, 16, 14, 62),
+    ..LIGHT_BLUR
+};
+
 impl Palette {
-    const fn for_theme(light: bool) -> Self {
-        if light { LIGHT } else { DARK }
+    const fn for_theme(light: bool, blur: bool) -> Self {
+        match (light, blur) {
+            (false, true) => DARK_BLUR,
+            (false, false) => DARK_OPAQUE,
+            (true, true) => LIGHT_BLUR,
+            (true, false) => LIGHT_OPAQUE,
+        }
     }
 }
 
@@ -147,6 +222,7 @@ pub struct Frame<'a> {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    pub shadow: ShadowMargins,
     pub query: &'a str,
     pub query_selected: bool,
     pub caret_visible: bool,
@@ -155,6 +231,7 @@ pub struct Frame<'a> {
     pub selected: usize,
     pub message: &'a str,
     pub light: bool,
+    pub blur: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -228,6 +305,16 @@ impl OutlineBuilder for OutlinePath {
     fn close(&mut self) {
         self.builder.close();
     }
+}
+
+fn parse_face(data: &[u8], weight: u16) -> Option<Face<'_>> {
+    let mut face = Face::parse(data, 0).ok()?;
+    if face.is_variable() {
+        let _ = face.set_variation(Tag::from_bytes(b"wght"), f32::from(weight));
+        // Keep the text cut consistent across monitor scales.
+        let _ = face.set_variation(Tag::from_bytes(b"opsz"), 14.0);
+    }
+    Some(face)
 }
 
 fn rasterize_glyph(face: &Face<'_>, character: char, px: f32) -> (Metrics, Vec<u8>) {
@@ -393,7 +480,9 @@ pub struct Renderer {
     units_per_em: f32,
     ascender: f32,
     descender: f32,
-    glyphs: HashMap<(char, u32), Glyph>,
+    cap_height: Option<f32>,
+    weight: u16,
+    glyphs: HashMap<(char, u32, u16), Glyph>,
     glyph_bytes: usize,
 }
 
@@ -422,10 +511,10 @@ impl Renderer {
             candidates.push(PathBuf::from(path));
         }
         candidates.extend([
-            PathBuf::from("/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf"),
-            PathBuf::from("/usr/share/fonts/cantarell/Cantarell-VF.otf"),
             PathBuf::from("/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/adwaita/AdwaitaSans-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf"),
+            PathBuf::from("/usr/share/fonts/cantarell/Cantarell-VF.otf"),
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/TTF/NotoSans-Regular.ttf"),
@@ -505,12 +594,15 @@ impl Renderer {
         let units_per_em = face.units_per_em() as f32;
         let ascender = face.ascender() as f32;
         let descender = face.descender() as f32;
+        let cap_height = face.capital_height().filter(|&h| h > 0).map(|h| h as f32);
         Ok(Self {
             font: data,
             fallbacks: Vec::new(),
             units_per_em,
             ascender,
             descender,
+            cap_height,
+            weight: UI_FONT_WEIGHT,
             glyphs: HashMap::new(),
             glyph_bytes: 0,
         })
@@ -540,12 +632,16 @@ impl Renderer {
     }
 
     fn baseline(&self, center: f32, px: f32) -> f32 {
-        let (ascent, descent) = self.line_metrics(px);
-        center + (ascent + descent) * 0.5
+        if let Some(cap) = self.cap_height {
+            center + (cap * (px / self.units_per_em)) * 0.5
+        } else {
+            let (ascent, descent) = self.line_metrics(px);
+            center + (ascent + descent) * 0.5
+        }
     }
 
     fn ensure_glyph(&mut self, c: char, px: f32) {
-        let key = (c, px.to_bits());
+        let key = (c, px.to_bits(), self.weight);
         if self.glyphs.contains_key(&key) {
             return;
         }
@@ -568,13 +664,13 @@ impl Renderer {
     /// metrics and glyph shapes stay unchanged. Only missing characters search
     /// the read-only system fallback chain.
     fn rasterize_char(&self, c: char, px: f32) -> (Metrics, Vec<u8>) {
-        if let Ok(face) = Face::parse(&self.font, 0)
+        if let Some(face) = parse_face(&self.font, self.weight)
             && face.glyph_index(c).is_some()
         {
             return rasterize_glyph(&face, c, px);
         }
         for fallback in &self.fallbacks {
-            let Ok(face) = Face::parse(fallback, 0) else {
+            let Some(face) = parse_face(fallback, self.weight) else {
                 continue;
             };
             if face.glyph_index(c).is_none() {
@@ -585,15 +681,17 @@ impl Renderer {
                 return (metrics, bitmap);
             }
         }
-        Face::parse(&self.font, 0).map_or_else(
-            |_| (Metrics::zero(0.0), Vec::new()),
+        parse_face(&self.font, self.weight).map_or_else(
+            || (Metrics::zero(0.0), Vec::new()),
             |face| rasterize_glyph(&face, c, px),
         )
     }
 
     fn glyph_width(&mut self, c: char, px: f32) -> f32 {
         self.ensure_glyph(c, px);
-        self.glyphs[&(c, px.to_bits())].metrics.advance_width
+        self.glyphs[&(c, px.to_bits(), self.weight)]
+            .metrics
+            .advance_width
     }
 
     fn fit_text<'a>(&mut self, text: &'a str, px: f32, max_width: f32) -> (Cow<'a, str>, f32) {
@@ -636,7 +734,7 @@ impl Renderer {
         let data = pixmap.data_mut();
         for c in text.chars() {
             self.ensure_glyph(c, px);
-            let glyph = &self.glyphs[&(c, px.to_bits())];
+            let glyph = &self.glyphs[&(c, px.to_bits(), self.weight)];
             let metrics = &glyph.metrics;
             let glyph_x = (cursor + metrics.xmin as f32).round() as i32;
             let glyph_y = (baseline + metrics.top as f32).round() as i32;
@@ -680,24 +778,47 @@ impl Renderer {
         #[cfg(feature = "probe")]
         let render_start = std::time::Instant::now();
         let s = frame.scale;
-        let palette = Palette::for_theme(frame.light);
-        let pixel_width = (frame.width as f32 * s).round() as u32;
-        let pixel_height = (frame.height as f32 * s).round() as u32;
-        debug_assert_eq!(pixmap.width(), pixel_width);
-        debug_assert_eq!(pixmap.height(), pixel_height);
+        let palette = Palette::for_theme(frame.light, frame.blur);
+        let ox = (frame.shadow.left as f32 * s).round() as u32;
+        let oy = (frame.shadow.top as f32 * s).round() as u32;
+        let ox_f = ox as f32;
+        let oy_f = oy as f32;
+        let panel_w = (frame.width as f32 * s).round() as u32;
+        let panel_h = (frame.height as f32 * s).round() as u32;
+        let total_w =
+            ((frame.width + frame.shadow.left + frame.shadow.right) as f32 * s).round() as u32;
+        let total_h =
+            ((frame.height + frame.shadow.top + frame.shadow.bottom) as f32 * s).round() as u32;
+        debug_assert_eq!(pixmap.width(), total_w);
+        debug_assert_eq!(pixmap.height(), total_h);
         let header_px = (HEADER as f32 * s).round() as u32;
         let hairline_px = s.round().max(1.0) as u32;
-        paint_panel(pixmap, header_px, hairline_px, CORNER_RADIUS * s, palette);
+        paint_panel(
+            pixmap,
+            ox,
+            oy,
+            panel_w,
+            panel_h,
+            header_px,
+            hairline_px,
+            CORNER_RADIUS * s,
+            s,
+            palette,
+        );
+
+        if !frame.light {
+            paint_reflection(pixmap, ox, oy, panel_w, panel_h, s, frame.blur);
+        }
 
         // Delicate inset horizontal divider separating the integrated search
         // bar from the result rows, paired with a 1px contact shadow below.
-        let divider_pad = (10.0 * s).round() as u32;
-        let divider_end = pixel_width.saturating_sub(divider_pad);
+        let divider_pad = ox + (10.0 * s).round() as u32;
+        let divider_end = ox + panel_w.saturating_sub((10.0 * s).round() as u32);
         blend_horizontal_band(
             pixmap,
             divider_pad,
             divider_end,
-            header_px,
+            oy + header_px,
             hairline_px,
             palette.divider,
         );
@@ -705,21 +826,21 @@ impl Renderer {
             pixmap,
             divider_pad,
             divider_end,
-            header_px.saturating_add(hairline_px),
+            oy + header_px.saturating_add(hairline_px),
             hairline_px,
             palette.divider_shadow,
         );
 
-        let header_mid = header_px as f32 * 0.5;
+        let header_mid = oy_f + header_px as f32 * 0.5 + s;
         let stroke_w = (0.8 * s).max(1.0);
 
         // Borderless search bar magnifier icon, visually centered over the row
         // chevron column below.
-        let cx = 21.2 * s;
-        let cy = header_mid - 0.5 * s;
-        if let Some(circle) = PathBuilder::from_circle(cx, cy, 4.7 * s) {
+        let cx = ox_f + 26.6 * s;
+        let cy = header_mid - 1.4 * s;
+        if let Some(circle) = PathBuilder::from_circle(cx, cy, 4.9 * s) {
             let stroke = Stroke {
-                width: 1.55 * s,
+                width: 1.4 * s,
                 ..Stroke::default()
             };
             pixmap.stroke_path(
@@ -731,11 +852,11 @@ impl Renderer {
             );
         }
         let mut handle = PathBuilder::new();
-        handle.move_to(cx + 3.4 * s, cy + 3.4 * s);
-        handle.line_to(cx + 6.9 * s, cy + 6.9 * s);
+        handle.move_to(cx + 3.6 * s, cy + 3.6 * s);
+        handle.line_to(cx + 7.1 * s, cy + 7.1 * s);
         if let Some(path) = handle.finish() {
             let stroke = Stroke {
-                width: 1.55 * s,
+                width: 1.4 * s,
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
@@ -749,11 +870,11 @@ impl Renderer {
         }
 
         // Subtle outlined Esc keycap on the right of the header.
-        let esc_w = (32.0 * s).round();
-        let esc_h = (20.0 * s).round();
-        let esc_x = pixel_width as f32 - (12.0 * s).round() - esc_w;
-        let esc_y = ((header_px as f32 - esc_h) * 0.5).round();
-        let esc_r = 5.0 * s;
+        let esc_w = (27.0 * s).round();
+        let esc_h = (17.0 * s).round();
+        let esc_x = ox_f + panel_w as f32 - (15.0 * s).round() - esc_w;
+        let esc_y = (header_mid - esc_h * 0.5).round();
+        let esc_r = 3.2 * s;
         paint_glass_pill(
             pixmap,
             esc_x as u32,
@@ -765,7 +886,7 @@ impl Renderer {
             palette.esc_bg,
             palette.esc_border,
         );
-        let esc_px = 10.5 * s;
+        let esc_px = 10.0 * s;
         let esc_baseline = self.baseline(esc_y + esc_h * 0.5, esc_px);
         let esc_text_w = self.fit_text("Esc", esc_px, esc_w - 4.0 * s).1;
         let esc_text_x = esc_x + (esc_w - esc_text_w) * 0.5;
@@ -779,9 +900,9 @@ impl Renderer {
             esc_w,
         );
 
-        let query_px = 15.0 * s;
-        // Align search text flush with the left edge of the 30px app icons.
-        let text_x = 38.0 * s;
+        let query_px = 13.5 * s;
+        // The prompt starts over the icon column, leaving room for the caret.
+        let text_x = ox_f + 54.0 * s;
         let text_right = esc_x - 10.0 * s;
         let baseline = self.baseline(header_mid.round(), query_px);
         let entry = if frame.query.is_empty() {
@@ -824,24 +945,30 @@ impl Renderer {
                 text_right - text_x,
             )
         };
-        // Blinking caret while the search field owns keyboard focus.
-        if !frame.query.is_empty() && !frame.query_selected && frame.caret_visible {
-            let caret_x = text_x + entry;
-            if caret_x + 2.0 * s < text_right {
+        // The empty prompt gets a steady insertion mark without a blink timer.
+        if !frame.query_selected && frame.caret_visible {
+            let empty = frame.query.is_empty();
+            let caret_x = if empty {
+                text_x - 6.5 * s
+            } else {
+                text_x + entry + 1.5 * s
+            };
+            let caret_w = (1.3 * s).round().max(1.0);
+            if caret_x + caret_w <= text_right {
                 fill_rect(
                     pixmap,
-                    caret_x + 1.5 * s,
-                    (header_mid - 9.0 * s).round(),
-                    1.5 * s,
-                    18.0 * s,
-                    palette.text,
+                    caret_x.round(),
+                    (header_mid - 8.5 * s).round(),
+                    caret_w,
+                    (17.0 * s).round(),
+                    if empty { palette.accent } else { palette.text },
                 );
             }
         }
 
         if frame.hits[0].is_none() {
             let message_px = 14.0 * s;
-            let center = (HEADER as f32 + 1.0 + MESSAGE_HEIGHT as f32 * 0.5) * s;
+            let center = oy_f + (HEADER as f32 + 1.0 + MESSAGE_HEIGHT as f32 * 0.5) * s;
             let message_baseline = self.baseline(center, message_px);
             let message = if frame.message.is_empty() {
                 "No matching applications"
@@ -851,11 +978,11 @@ impl Renderer {
             self.draw_text(
                 pixmap,
                 message,
-                22.0 * s,
+                ox_f + 22.0 * s,
                 message_baseline,
                 message_px,
                 palette.dim,
-                pixel_width as f32 - 44.0 * s,
+                panel_w as f32 - 44.0 * s,
             );
             return;
         }
@@ -867,23 +994,25 @@ impl Renderer {
                 render_start.elapsed().as_micros()
             );
         }
-        let row_px = 14.0 * s;
-        let icon_size = (30.0 * s).round().max(1.0) as u32;
-        let icon_x = (38.0 * s).round() as i32;
-        let label_x = 76.0 * s;
-        let label_width = pixel_width as f32 - label_x - 46.0 * s;
+        let row_px = 13.5 * s;
+        let icon_size = (27.0 * s).round().max(1.0) as u32;
+        let icon_x = (ox_f + 54.5 * s - icon_size as f32 * 0.5).round() as i32;
+        let label_x = ox_f + 75.0 * s;
+        let label_width = ox_f + panel_w as f32 - label_x - 46.0 * s;
         for (position, app_index) in frame.hits.iter().flatten().enumerate() {
             let app = frame.index.app(*app_index);
-            let y = (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
+            let y =
+                oy_f + (HEADER as f32 + 1.0 + LIST_PAD as f32 + position as f32 * ROW as f32) * s;
             let center_y = y + ROW as f32 * 0.5 * s;
-            let icon_y = (y + (ROW as f32 - 30.0) * 0.5 * s).round() as i32;
+            let icon_y = (center_y - icon_size as f32 * 0.5).round() as i32;
             let selected = position == frame.selected;
             if selected {
-                let pill_x = (7.0 * s).round() as u32;
+                let pill_pad = (ROW_INSET * s).round() as u32;
+                let pill_x = ox + pill_pad;
                 let pill_y = (y + 1.0 * s).round() as u32;
-                let pill_w = pixel_width.saturating_sub(pill_x * 2);
+                let pill_w = panel_w.saturating_sub(pill_pad * 2);
                 let pill_h = ((ROW as f32 - 2.0) * s).round() as u32;
-                let pill_r = 8.0 * s;
+                let pill_r = 5.8 * s;
                 paint_glass_pill(
                     pixmap,
                     pill_x,
@@ -908,6 +1037,11 @@ impl Renderer {
                 eprintln!("timing icon_us={}", icon_start.elapsed().as_micros());
             }
             let label_baseline = self.baseline(center_y, row_px);
+            self.weight = if selected {
+                SELECTED_WEIGHT
+            } else {
+                UI_FONT_WEIGHT
+            };
             self.draw_text(
                 pixmap,
                 &app.name,
@@ -921,16 +1055,17 @@ impl Renderer {
                 },
                 label_width,
             );
+            self.weight = UI_FONT_WEIGHT;
             if selected {
                 // Crisp stroked left `>` chevron aligned under the magnifier.
-                let chevron_x = 22.5 * s;
+                let chevron_x = ox_f + 23.7 * s;
                 let mut chevron = PathBuilder::new();
-                chevron.move_to(chevron_x - 2.2 * s, center_y - 3.8 * s);
+                chevron.move_to(chevron_x - 2.2 * s, center_y - 4.4 * s);
                 chevron.line_to(chevron_x + 1.9 * s, center_y);
-                chevron.line_to(chevron_x - 2.2 * s, center_y + 3.8 * s);
+                chevron.line_to(chevron_x - 2.2 * s, center_y + 4.4 * s);
                 if let Some(path) = chevron.finish() {
                     let stroke = Stroke {
-                        width: 1.6 * s,
+                        width: 1.4 * s,
                         line_cap: LineCap::Round,
                         line_join: LineJoin::Round,
                         ..Stroke::default()
@@ -945,19 +1080,19 @@ impl Renderer {
                 }
 
                 // Crisp stroked right `↵` return arrow aligned under Esc.
-                let arrow_right = (WIDTH as f32 - 20.0) * s;
-                let arrow_tip = (WIDTH as f32 - 31.0) * s;
-                let arrow_bottom = center_y + 2.2 * s;
+                let arrow_right = esc_x + esc_w * 0.5 + 5.5 * s;
+                let arrow_tip = arrow_right - 11.0 * s;
+                let arrow_bottom = center_y + 3.0 * s;
                 let mut arrow = PathBuilder::new();
-                arrow.move_to(arrow_right, center_y - 4.2 * s);
+                arrow.move_to(arrow_right, center_y - 5.6 * s);
                 arrow.line_to(arrow_right, arrow_bottom);
                 arrow.line_to(arrow_tip, arrow_bottom);
-                arrow.move_to(arrow_tip + 3.4 * s, arrow_bottom - 3.2 * s);
+                arrow.move_to(arrow_tip + 3.1 * s, arrow_bottom - 2.7 * s);
                 arrow.line_to(arrow_tip, arrow_bottom);
-                arrow.line_to(arrow_tip + 3.4 * s, arrow_bottom + 3.2 * s);
+                arrow.line_to(arrow_tip + 3.1 * s, arrow_bottom + 2.7 * s);
                 if let Some(path) = arrow.finish() {
                     let stroke = Stroke {
-                        width: 1.5 * s,
+                        width: 1.55 * s,
                         line_cap: LineCap::Round,
                         line_join: LineJoin::Round,
                         ..Stroke::default()
@@ -1072,9 +1207,75 @@ fn scale_alpha(color: Rgba, factor: f32) -> Rgba {
     (color.0, color.1, color.2, a)
 }
 
-/// Analytical rounded-glass pill with translucent fill and hairline rim
-/// border. Uses bulk row fills for the interior and SDF anti-aliasing only on
-/// the four corner squares, avoiding path allocation and stroker overhead.
+/// Soft reflected light on the dark material. Use panel coordinates so the
+/// highlights stay in place as typing changes the number of visible rows.
+/// Native blur supplies most of the colour on capable compositors.
+fn paint_reflection(
+    pixmap: &mut PixmapMut<'_>,
+    ox: u32,
+    oy: u32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    blur: bool,
+) {
+    let stride = pixmap.width() as usize;
+    let pixels = pixmap.data_mut().as_chunks_mut::<4>().0;
+    let inset = (8.0 * scale).ceil() as u32;
+    let spans = width.saturating_sub(2 * inset) / 16;
+    if spans == 0 {
+        return;
+    }
+    let left_edge = (width - spans * 16) / 2;
+    let right_edge = left_edge + spans * 16;
+    let strength = if blur { 0.32 } else { 1.0 };
+    let inv = 1.0 / scale;
+    for y in inset..height.saturating_sub(inset) {
+        // The inset excludes both the curved rim and the inner shadow, so
+        // the header or body beneath this scanline is a single solid colour.
+        let start = (oy + y) as usize * stride + (ox + left_edge) as usize;
+        let line = &mut pixels[start..start + spans as usize * 16];
+        let [r, g, b, a] = line[0];
+        let base = [r, g, b].map(u16::from);
+        let py = y as f32 * inv;
+        let edge = ((y.min(height - y) - inset) as f32 * inv / 30.0).min(1.0);
+        let sample = |x: u32| {
+            let px = x as f32 * inv;
+            let fade = ((x - left_edge).min(right_edge - x) as f32 * inv / 40.0).min(1.0);
+            let glow = |dx: f32, dy: f32| {
+                let d = (1.0 - dx * dx - dy * dy).max(0.0);
+                d * d * d * edge * fade * strength
+            };
+            let lilac = glow((px + 1.85 * py - 448.0) / 196.0, (py - 124.0) / 155.0);
+            let blue = glow((px - 316.0) / 280.0, (py - 136.0) / 225.0)
+                + glow((px - 94.0) / 136.0, (py - 235.0) / 135.0);
+            let add =
+                |channel: u8, light: f32| channel.saturating_add(light.round() as u8).min(a) as u16;
+            [
+                add(r, 64.0 * lilac + 2.0 * blue),
+                add(g, 64.0 * lilac + 5.0 * blue),
+                add(b, 92.0 * lilac + 49.0 * blue),
+            ]
+        };
+        // Interpolate 16 pixels at a time with the original alpha. No
+        // wallpaper read, second surface or retained full-frame cache.
+        let mut left = base;
+        for (i, span) in line.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let right = sample(left_edge + 16 * (i as u32 + 1));
+            if left != base || right != base {
+                for (j, pixel) in span.iter_mut().enumerate() {
+                    let t = j as u16;
+                    let mix = |c: usize| ((left[c] * (16 - t) + right[c] * t + 8) >> 4) as u8;
+                    *pixel = [mix(0), mix(1), mix(2), a];
+                }
+            }
+            left = right;
+        }
+    }
+}
+
+/// Composite the fill and rim over the local colour at each pixel, including
+/// the curved tips. Sampling the middle would flatten the reflection beneath it.
 #[allow(clippy::too_many_arguments)]
 fn paint_glass_pill(
     pixmap: &mut PixmapMut<'_>,
@@ -1087,120 +1288,31 @@ fn paint_glass_pill(
     fill: Rgba,
     border: Rgba,
 ) {
-    let pw = pixmap.width();
-    let ph = pixmap.height();
-    if w == 0 || h == 0 || x >= pw || y >= ph {
-        return;
+    let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+    if let Some(path) = rounded_rect(x, y, w, h, radius) {
+        pixmap.fill_path(
+            &path,
+            &solid_rgba(fill, true),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
-    let w = w.min(pw - x);
-    let h = h.min(ph - y);
-    let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
-    let bw = border_w.max(1.0);
-    let bw_px = (bw.floor() as u32).max(1).min(h / 2).min(w / 2);
-    let side = (r.ceil() as u32 + bw_px + 1).min(w / 2).min(h / 2);
-    let stride = pw as usize;
-    let pixels = pixmap.pixels_mut();
-
-    // Precompute straight-edge blends against the uniform pixel behind the pill.
-    let bg = pixels[(y as usize + (h / 2) as usize) * stride + (x as usize + (w / 2) as usize)];
-    let fill_px = blend_over(bg, fill);
-    let border_px = if border.3 > 0 {
-        blend_over(fill_px, border)
-    } else {
-        fill_px
-    };
-    let partial_cov = if border.3 > 0 {
-        (bw - bw_px as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let partial_px = if partial_cov > 0.0 {
-        blend_over(fill_px, scale_alpha(border, partial_cov))
-    } else {
-        fill_px
-    };
-
-    // Straight interior and horizontal top/bottom rim spans.
-    let mid_x0 = (x + side) as usize;
-    let mid_x1 = (x + w - side) as usize;
-    if mid_x0 < mid_x1 {
-        for dy in 0..bw_px {
-            let ty = (y + dy) as usize * stride;
-            let by = (y + h - 1 - dy) as usize * stride;
-            fill_band(&mut pixels[ty + mid_x0..ty + mid_x1], border_px);
-            fill_band(&mut pixels[by + mid_x0..by + mid_x1], border_px);
-        }
-        let mut inner_y0 = bw_px;
-        let mut inner_y1 = h.saturating_sub(bw_px);
-        if partial_cov > 0.0 && inner_y0 < inner_y1 {
-            let ty = (y + inner_y0) as usize * stride;
-            let by = (y + inner_y1 - 1) as usize * stride;
-            fill_band(&mut pixels[ty + mid_x0..ty + mid_x1], partial_px);
-            if inner_y1 - 1 > inner_y0 {
-                fill_band(&mut pixels[by + mid_x0..by + mid_x1], partial_px);
-            }
-            inner_y0 += 1;
-            inner_y1 = inner_y1.saturating_sub(1);
-        }
-        for dy in inner_y0..inner_y1 {
-            let row = (y + dy) as usize * stride;
-            fill_band(&mut pixels[row + mid_x0..row + mid_x1], fill_px);
-        }
-    }
-
-    // Straight middle rows (left/right rims + bulk interior fill).
-    let left_x0 = x as usize;
-    let right_x1 = (x + w) as usize;
-    for dy in side..h.saturating_sub(side) {
-        let row = (y + dy) as usize * stride;
-        let mut fill_start = left_x0 + bw_px as usize;
-        let mut fill_end = right_x1 - bw_px as usize;
-        for dx in 0..bw_px as usize {
-            pixels[row + left_x0 + dx] = border_px;
-            pixels[row + right_x1 - 1 - dx] = border_px;
-        }
-        if partial_cov > 0.0 && fill_start < fill_end {
-            pixels[row + fill_start] = partial_px;
-            if fill_end - 1 > fill_start {
-                pixels[row + fill_end - 1] = partial_px;
-            }
-            fill_start += 1;
-            fill_end -= 1;
-        }
-        if fill_start < fill_end {
-            fill_band(&mut pixels[row + fill_start..row + fill_end], fill_px);
-        }
-    }
-
-    // Smooth 256-level SDF anti-aliased corner squares.
-    let corner_px = |cx: u32, cy: u32| -> PremultipliedColorU8 {
-        let dx = (r - (cx as f32 + 0.5)).max(0.0);
-        let dy = (r - (cy as f32 + 0.5)).max(0.0);
-        let edge = r - (dx * dx + dy * dy).sqrt();
-        let cov = (edge + 0.5).clamp(0.0, 1.0);
-        if cov <= 0.0 {
-            return bg;
-        }
-        let mut out = if cov >= 1.0 {
-            fill_px
-        } else {
-            blend_over(bg, scale_alpha(fill, cov))
-        };
-        let border_cov = ((edge + 0.5).min(bw) - (edge - 0.5).max(0.0)).clamp(0.0, 1.0);
-        if border_cov > 0.0 {
-            out = blend_over(out, scale_alpha(border, border_cov));
-        }
-        out
-    };
-    for cy in 0..side {
-        let top_row = (y + cy) as usize * stride;
-        let bot_row = (y + h - 1 - cy) as usize * stride;
-        for cx in 0..side {
-            let color = corner_px(cx, cy);
-            pixels[top_row + left_x0 + cx as usize] = color;
-            pixels[top_row + right_x1 - 1 - cx as usize] = color;
-            pixels[bot_row + left_x0 + cx as usize] = color;
-            pixels[bot_row + right_x1 - 1 - cx as usize] = color;
+    if border.3 > 0 {
+        let bw = border_w.max(1.0);
+        let inset = bw * 0.5;
+        if let Some(path) = rounded_rect(x + inset, y + inset, w - bw, h - bw, radius - inset) {
+            let stroke = Stroke {
+                width: bw,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &path,
+                &solid_rgba(border, true),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
     }
 }
@@ -1225,92 +1337,220 @@ fn blend_horizontal_band(
     for row in y..y.saturating_add(rows).min(height) {
         let start = (row * width + x0) as usize;
         let end = (row * width + x1) as usize;
-        let sample = blend_over(pixels[start], color);
-        fill_band(&mut pixels[start..end], sample);
+        for px in &mut pixels[start..end] {
+            *px = blend_over(*px, color);
+        }
     }
 }
 
-/// Analytical rounded-glass panel fill with crisp outer rim border, delicate
-/// top inner highlight, subtle side/bottom bevel and smooth 256-level SDF
-/// anti-aliased corners — all without allocating any paths.
+/// Analytical rounded-glass panel fill with:
+/// - optional soft Gaussian-like ambient outer shadow inside transparent margins
+/// - directional white rim lighting (brightest along the top edge and upper arcs)
+/// - 1 px crisp inner specular highlight + smooth quadratic inner shadow for depth
+/// - 256-level SDF anti-aliased corners — all without allocating any paths.
+#[allow(clippy::too_many_arguments)]
 fn paint_panel(
     pixmap: &mut PixmapMut<'_>,
+    ox: u32,
+    oy: u32,
+    panel_w: u32,
+    panel_h: u32,
     header_px: u32,
     border_px: u32,
     radius: f32,
+    scale: f32,
     palette: Palette,
 ) {
-    let width = pixmap.width();
-    let height = pixmap.height();
-    if width == 0 || height == 0 {
+    let total_w = pixmap.width();
+    let total_h = pixmap.height();
+    if panel_w == 0 || panel_h == 0 || ox >= total_w || oy >= total_h {
         return;
     }
+    let panel_w = panel_w.min(total_w - ox);
+    let panel_h = panel_h.min(total_h - oy);
+    let has_shadow = ox > 0 || oy > 0 || ox + panel_w < total_w || oy + panel_h < total_h;
     let bw = border_px.max(1);
     let bw_f = bw as f32;
     let iw = 1u32;
     let iw_f = iw as f32;
+    let is_f = (4.5 * scale).round().max(3.0);
+    let is_px = is_f as u32;
+    let radius = radius.min(panel_w as f32 * 0.5).min(panel_h as f32 * 0.5);
+    let side = (radius.ceil() as u32 + bw + iw + is_px + 1)
+        .min(panel_w / 2)
+        .min(panel_h / 2);
+
     let pixels = pixmap.pixels_mut();
-    let stride = width as usize;
-    let header_end = header_px.min(height) as usize;
+    let stride = total_w as usize;
     let header_base = premultiplied_rgba(palette.header_bg);
     let body_base = premultiplied_rgba(palette.bg);
-    fill_band(&mut pixels[..header_end * stride], header_base);
-    fill_band(&mut pixels[header_end * stride..], body_base);
+    let ox_u = ox as usize;
+    let pw_u = panel_w as usize;
 
-    let radius = radius.min(width as f32 * 0.5).min(height as f32 * 0.5);
-    let side = (radius.ceil() as u32 + bw + iw + 1)
-        .min(width / 2)
-        .min(height / 2);
-
-    // Precomputed premultiplied border & bevel colors over header and body.
-    let top_outer = blend_over(header_base, palette.border);
-    let top_inner = blend_over(header_base, palette.inner_highlight);
-    let bot_outer = blend_over(body_base, palette.border);
-    let bot_inner = blend_over(body_base, palette.inner_edge);
-    let side_hdr_outer = blend_over(header_base, palette.border);
-    let side_hdr_inner = blend_over(header_base, palette.inner_edge);
-    let side_body_outer = blend_over(body_base, palette.border);
-    let side_body_inner = blend_over(body_base, palette.inner_edge);
-
-    // Straight top & bottom edges between the rounded corners.
-    if side < width.saturating_sub(side) {
-        let x0 = side as usize;
-        let x1 = (width - side) as usize;
-        for dy in 0..bw.min(height) as usize {
-            fill_band(&mut pixels[dy * stride + x0..dy * stride + x1], top_outer);
-            let by = (height - 1) as usize - dy;
-            fill_band(&mut pixels[by * stride + x0..by * stride + x1], bot_outer);
-        }
-        for dy in bw..(bw + iw).min(height) {
-            let y = dy as usize;
-            fill_band(&mut pixels[y * stride + x0..y * stride + x1], top_inner);
-            let by = (height - 1 - dy) as usize;
-            fill_band(&mut pixels[by * stride + x0..by * stride + x1], bot_inner);
-        }
-    }
-
-    // Straight left & right edges between the rounded corners.
-    for y in side..height.saturating_sub(side) {
-        let row = y as usize * stride;
-        let (outer, inner) = if y < header_px {
-            (side_hdr_outer, side_hdr_inner)
+    let shadow_y_off = 3.5 * scale;
+    let sigma = 6.2 * scale;
+    let inv_2sig2 = 0.5 / (sigma * sigma);
+    let fade_w = (5.0 * scale).max(2.0);
+    let panel_l = ox as f32;
+    let panel_t = oy as f32;
+    let panel_r = (ox + panel_w) as f32;
+    let panel_b = (oy + panel_h) as f32;
+    let shadow_cx = (panel_l + panel_r) * 0.5;
+    let shadow_cy = (panel_t + panel_b) * 0.5 + shadow_y_off;
+    let half_w = (panel_w as f32) * 0.5 - radius;
+    let half_h = (panel_h as f32) * 0.5 - radius;
+    let shadow_at = |x: u32, y: u32| -> PremultipliedColorU8 {
+        let px = x as f32 + 0.5;
+        let py = y as f32 + 0.5;
+        let qx = (px - shadow_cx).abs() - half_w;
+        let qy = (py - shadow_cy).abs() - half_h;
+        let dx = qx.max(0.0);
+        let dy = qy.max(0.0);
+        let sd = (dx * dx + dy * dy).sqrt() + qx.max(qy).min(0.0) - radius;
+        let d = sd.max(0.0);
+        let g = (-d * d * inv_2sig2).exp();
+        let margin_dist = px.min(total_w as f32 - px).min(py).min(total_h as f32 - py);
+        let t = (margin_dist / fade_w).clamp(0.0, 1.0);
+        let a = g * t * t * (3.0 - 2.0 * t);
+        if a <= 0.002 {
+            PremultipliedColorU8::TRANSPARENT
         } else {
-            (side_body_outer, side_body_inner)
-        };
-        for dx in 0..bw.min(width) as usize {
-            pixels[row + dx] = outer;
-            pixels[row + stride - 1 - dx] = outer;
+            premultiplied_rgba(scale_alpha(palette.outer_shadow, a))
         }
-        for dx in bw as usize..(bw + iw).min(width) as usize {
-            pixels[row + dx] = inner;
-            pixels[row + stride - 1 - dx] = inner;
+    };
+
+    // 1. Optional soft ambient outer shadow rendered only around the panel
+    // margins (guaranteed alpha == 0 along the buffer perimeter).
+    if has_shadow {
+        // Distance to a straight edge is constant along that edge. Only
+        // evaluate the exponential at the corners and on one side scanline.
+        let flat_x = ox + radius.ceil() as u32;
+        let end_x = ox + panel_w - radius.ceil() as u32;
+        let flat_y = oy + (radius + shadow_y_off).ceil() as u32;
+        let end_y = oy + panel_h - radius.ceil() as u32;
+        let right = (ox + panel_w) as usize;
+        for y in 0..total_h {
+            let row = y as usize * stride;
+            if y > flat_y && y < end_y {
+                let src = flat_y as usize * stride;
+                pixels.copy_within(src..src + ox_u, row);
+                pixels.copy_within(src + right..src + stride, row + right);
+                continue;
+            }
+            let outside = y < oy || y >= oy + panel_h;
+            if outside {
+                fill_band(
+                    &mut pixels[row + flat_x as usize..row + end_x as usize],
+                    shadow_at(flat_x, y),
+                );
+            }
+            for x in 0..if outside { flat_x } else { ox } {
+                pixels[row + x as usize] = shadow_at(x, y);
+            }
+            for x in (if outside { end_x } else { ox + panel_w })..total_w {
+                pixels[row + x as usize] = shadow_at(x, y);
+            }
         }
     }
 
-    // Smooth anti-aliased corner squares: signed distance yields continuous
-    // coverage for the panel silhouette, outer rim and inner glass highlight.
+    // 2. Bulk interior fills for header and body bands.
+    let header_end = header_px.min(panel_h);
+    for y in 0..header_end {
+        let start = (oy + y) as usize * stride + ox_u;
+        fill_band(&mut pixels[start..start + pw_u], header_base);
+    }
+    for y in header_end..panel_h {
+        let start = (oy + y) as usize * stride + ox_u;
+        fill_band(&mut pixels[start..start + pw_u], body_base);
+    }
+
+    // Helper for directional white rim lighting and quadratic inner shadow.
+    let side_border_color = |y: u32| -> Rgba {
+        let t = (y as f32 / panel_h.max(1) as f32).clamp(0.0, 1.0);
+        lerp_rgba(palette.border_side_top, palette.border_side_bot, t)
+    };
+    let inner_shadow_factor = |edge: f32| -> f32 {
+        let start = bw_f + iw_f;
+        let t = ((edge - start) / is_f).clamp(0.0, 1.0);
+        let s = 1.0 - t;
+        s * s
+    };
+
+    // 3. Straight top & bottom edges (outer rim + 1px highlight/bevel + soft inner shadow).
+    if side < panel_w.saturating_sub(side) {
+        let x0 = ox_u + side as usize;
+        let x1 = ox_u + (panel_w - side) as usize;
+        let top_outer = blend_over(header_base, palette.border_top);
+        let top_inner = blend_over(header_base, palette.inner_highlight);
+        let bot_outer = blend_over(body_base, palette.border_bottom);
+        let bot_inner = blend_over(body_base, palette.inner_edge);
+        for dy in 0..bw.min(panel_h) {
+            let ty = (oy + dy) as usize * stride;
+            let by = (oy + panel_h - 1 - dy) as usize * stride;
+            fill_band(&mut pixels[ty + x0..ty + x1], top_outer);
+            fill_band(&mut pixels[by + x0..by + x1], bot_outer);
+        }
+        for dy in bw..(bw + iw).min(panel_h) {
+            let ty = (oy + dy) as usize * stride;
+            let by = (oy + panel_h - 1 - dy) as usize * stride;
+            fill_band(&mut pixels[ty + x0..ty + x1], top_inner);
+            fill_band(&mut pixels[by + x0..by + x1], bot_inner);
+        }
+        for dy in (bw + iw)..(bw + iw + is_px).min(panel_h / 2) {
+            let factor = inner_shadow_factor(dy as f32 + 0.5);
+            if factor <= 0.01 {
+                continue;
+            }
+            let shadow_c = scale_alpha(palette.inner_shadow, factor);
+            let ty = (oy + dy) as usize * stride;
+            let by = (oy + panel_h - 1 - dy) as usize * stride;
+            fill_band(
+                &mut pixels[ty + x0..ty + x1],
+                blend_over(header_base, shadow_c),
+            );
+            fill_band(
+                &mut pixels[by + x0..by + x1],
+                blend_over(body_base, scale_alpha(shadow_c, 0.75)),
+            );
+        }
+    }
+
+    // 4. Straight left & right edges with gentle vertical rim taper + inner shadow.
+    for y in side..panel_h.saturating_sub(side) {
+        let row = (oy + y) as usize * stride + ox_u;
+        let base_pm = if y < header_px {
+            header_base
+        } else {
+            body_base
+        };
+        let outer = blend_over(base_pm, side_border_color(y));
+        let inner = blend_over(base_pm, palette.inner_edge);
+        for dx in 0..bw.min(panel_w) as usize {
+            pixels[row + dx] = outer;
+            pixels[row + pw_u - 1 - dx] = outer;
+        }
+        for dx in bw as usize..(bw + iw).min(panel_w) as usize {
+            pixels[row + dx] = inner;
+            pixels[row + pw_u - 1 - dx] = inner;
+        }
+        for dx in (bw + iw)..(bw + iw + is_px).min(panel_w / 2) {
+            let factor = inner_shadow_factor(dx as f32 + 0.5) * 0.70;
+            if factor <= 0.01 {
+                continue;
+            }
+            let px = blend_over(base_pm, scale_alpha(palette.inner_shadow, factor));
+            pixels[row + dx as usize] = px;
+            pixels[row + pw_u - 1 - dx as usize] = px;
+        }
+    }
+
+    // 5. Smooth 256-level SDF anti-aliased corners: directional white rim,
+    // top catchlight tapering to side bevel, quadratic inner shadow and smooth
+    // blending directly over the ambient outer shadow behind each corner.
     let corner_pixel = |x: u32,
                         y: u32,
+                        abs_x: u32,
+                        abs_y: u32,
                         base: Rgba,
                         base_pm: PremultipliedColorU8,
                         is_top: bool|
@@ -1318,36 +1558,59 @@ fn paint_panel(
         let dx = (radius - (x as f32 + 0.5)).max(0.0);
         let dy = (radius - (y as f32 + 0.5)).max(0.0);
         let edge = radius - (dx * dx + dy * dy).sqrt();
-        if edge >= bw_f + iw_f + 0.5 {
+        let bg_behind = if has_shadow && edge < 0.5 {
+            shadow_at(abs_x, abs_y)
+        } else {
+            PremultipliedColorU8::TRANSPARENT
+        };
+        if edge >= bw_f + iw_f + is_f + 0.5 {
             return base_pm;
         }
         let cov = (edge + 0.5).clamp(0.0, 1.0);
         if cov <= 0.0 {
-            return PremultipliedColorU8::TRANSPARENT;
+            return bg_behind;
         }
         let mut out = if cov >= 1.0 {
             base_pm
+        } else if has_shadow {
+            blend_over(bg_behind, scale_alpha(base, cov))
         } else {
             premultiplied_rgba(scale_alpha(base, cov))
         };
+        let top_weight = if dx + dy > 0.0 {
+            let t = (dy / (dx + dy)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
         let border_cov = ((edge + 0.5).min(bw_f) - (edge - 0.5).max(0.0)).clamp(0.0, 1.0);
         if border_cov > 0.0 {
-            out = blend_over(out, scale_alpha(palette.border, border_cov));
+            let rim = if is_top {
+                lerp_rgba(palette.border_side_top, palette.border_top, top_weight)
+            } else {
+                lerp_rgba(palette.border_side_bot, palette.border_bottom, top_weight)
+            };
+            out = blend_over(out, scale_alpha(rim, border_cov));
         }
         let inner_cov = ((edge + 0.5).min(bw_f + iw_f) - (edge - 0.5).max(bw_f)).clamp(0.0, 1.0);
         if inner_cov > 0.0 {
             let inner_color = if is_top {
-                // Blend smoothly from top specular catchlight into side bevel.
-                let weight = if dx + dy > 0.0 {
-                    (dy / (dx + dy)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                lerp_rgba(palette.inner_edge, palette.inner_highlight, weight * weight)
+                lerp_rgba(palette.inner_edge, palette.inner_highlight, top_weight)
             } else {
                 palette.inner_edge
             };
             out = blend_over(out, scale_alpha(inner_color, inner_cov));
+        }
+        if edge > bw_f + iw_f {
+            let shadow_scale = if is_top {
+                0.70 + 0.30 * top_weight
+            } else {
+                0.70 + 0.05 * top_weight
+            };
+            let sf = inner_shadow_factor(edge) * shadow_scale;
+            if sf > 0.01 {
+                out = blend_over(out, scale_alpha(palette.inner_shadow, sf));
+            }
         }
         out
     };
@@ -1358,21 +1621,41 @@ fn paint_panel(
         } else {
             (palette.bg, body_base)
         };
-        let bot_y = height - 1 - y;
-        let (bot_base, bot_pm) = if bot_y < header_px {
+        let bot_local_y = panel_h - 1 - y;
+        let (bot_base, bot_pm) = if bot_local_y < header_px {
             (palette.header_bg, header_base)
         } else {
             (palette.bg, body_base)
         };
-        let top_row = y as usize * stride;
-        let bot_row = bot_y as usize * stride;
+        let top_abs_y = oy + y;
+        let bot_abs_y = oy + bot_local_y;
+        let top_row = top_abs_y as usize * stride + ox_u;
+        let bot_row = bot_abs_y as usize * stride + ox_u;
         for x in 0..side {
-            let top_px = corner_pixel(x, y, top_base, top_pm, true);
-            let bot_px = corner_pixel(x, y, bot_base, bot_pm, false);
-            pixels[top_row + x as usize] = top_px;
-            pixels[top_row + stride - 1 - x as usize] = top_px;
-            pixels[bot_row + x as usize] = bot_px;
-            pixels[bot_row + stride - 1 - x as usize] = bot_px;
+            let tl = corner_pixel(x, y, ox + x, top_abs_y, top_base, top_pm, true);
+            let tr = corner_pixel(
+                x,
+                y,
+                ox + panel_w - 1 - x,
+                top_abs_y,
+                top_base,
+                top_pm,
+                true,
+            );
+            let bl = corner_pixel(x, y, ox + x, bot_abs_y, bot_base, bot_pm, false);
+            let br = corner_pixel(
+                x,
+                y,
+                ox + panel_w - 1 - x,
+                bot_abs_y,
+                bot_base,
+                bot_pm,
+                false,
+            );
+            pixels[top_row + x as usize] = tl;
+            pixels[top_row + pw_u - 1 - x as usize] = tr;
+            pixels[bot_row + x as usize] = bl;
+            pixels[bot_row + pw_u - 1 - x as usize] = br;
         }
     }
 }
@@ -1477,8 +1760,8 @@ mod tests {
 
     #[test]
     fn band_fill_covers_partial_blocks() {
-        let header = premultiplied_rgba(DARK.header_bg);
-        let bg = premultiplied_rgba(DARK.bg);
+        let header = premultiplied_rgba(DARK_OPAQUE.header_bg);
+        let bg = premultiplied_rgba(DARK_OPAQUE.bg);
         for count in [0, 1, 63, 64, 65, 127, 128, 129, 12345] {
             let mut pixels = vec![bg; count];
             fill_band(&mut pixels, header);
@@ -1551,6 +1834,7 @@ mod tests {
             width: WIDTH,
             height,
             scale,
+            shadow: ShadowMargins::ZERO,
             hits: &hits,
             index: &index,
             query,
@@ -1559,21 +1843,19 @@ mod tests {
             selected,
             message,
             light,
+            blur: false,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         pixmap
     }
 
-    fn changed_in(
-        pixmap: &Pixmap,
-        region: (u32, u32, u32, u32),
-        expected: PremultipliedColorU8,
-    ) -> usize {
+    fn color_in(pixmap: &Pixmap, region: (u32, u32, u32, u32), color: Rgb) -> usize {
+        let expected = premultiplied_rgba((color.0, color.1, color.2, 255));
         let (x0, y0, x1, y1) = region;
         let mut count = 0;
         for y in y0..y1.min(pixmap.height()) {
             for x in x0..x1.min(pixmap.width()) {
-                if pixmap.pixel(x, y).unwrap() != expected {
+                if pixmap.pixel(x, y).unwrap() == expected {
                     count += 1;
                 }
             }
@@ -1597,10 +1879,9 @@ mod tests {
 
     #[test]
     fn placeholder_query_escape_and_app_names_render_visible_text() {
-        let header_bg = premultiplied_rgba(DARK.header_bg);
         let placeholder = render_case(1.0, "", 7, 0, false);
         assert!(
-            changed_in(&placeholder, (38, 10, 220, 30), header_bg) > 30,
+            color_in(&placeholder, (54, 10, 220, 32), DARK_OPAQUE.dim) > 30,
             "placeholder glyphs were blank"
         );
         assert_eq!(
@@ -1609,7 +1890,7 @@ mod tests {
             "placeholder should use the dim text color"
         );
         assert!(
-            changed_in(&placeholder, (416, 12, 448, 32), header_bg) > 20,
+            color_in(&placeholder, (416, 12, 448, 32), DARK_OPAQUE.esc) > 5,
             "Esc keycap and glyphs were blank"
         );
 
@@ -1619,16 +1900,18 @@ mod tests {
             "query glyphs were blank"
         );
 
-        let body_bg = premultiplied_rgba(DARK.bg);
-        let selected_bg = blend_over(body_bg, DARK.selected_row);
         for rows in 6..=8 {
             let frame = render_case(1.0, "", rows, 2, false);
             let mut checked = 0;
             for row in 0..rows {
                 let y = HEADER + 1 + LIST_PAD + row as u32 * ROW;
-                let background = if row == 2 { selected_bg } else { body_bg };
-                let changed = changed_in(&frame, (72, y + 8, 420, y + 26), background);
-                assert!(changed > 12, "application name in row {row} was blank");
+                let text = if row == 2 {
+                    DARK_OPAQUE.text
+                } else {
+                    DARK_OPAQUE.row_text
+                };
+                let ink = color_in(&frame, (72, y + 8, 420, y + 26), text);
+                assert!(ink > 12, "application name in row {row} was blank");
                 checked += 1;
             }
             assert_eq!(checked, rows);
@@ -1640,7 +1923,7 @@ mod tests {
         let index = fixture_index();
         let hits = index.top("Editor", 7);
         let height = super::super::layout_height(&hits);
-        let render = |caret_visible: bool| {
+        let render = |query: &str, caret_visible: bool, query_selected: bool| {
             let mut pixmap = Pixmap::new(WIDTH, height).unwrap();
             let mut renderer = fixture_renderer();
             let (sender, _receiver) = calloop::channel::channel();
@@ -1649,20 +1932,30 @@ mod tests {
                 width: WIDTH,
                 height,
                 scale: 1.0,
+                shadow: ShadowMargins::ZERO,
                 hits: &hits,
                 index: &index,
-                query: "Editor",
-                query_selected: false,
+                query,
+                query_selected,
                 caret_visible,
                 selected: 0,
                 message: "",
                 light: false,
+                blur: false,
             };
             renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
             pixmap
         };
-        let visible = render(true);
-        let hidden = render(false);
+        let mark = |frame: &Pixmap| color_in(frame, (44, 10, 53, 34), DARK_OPAQUE.accent);
+        assert_eq!(mark(&render("", true, false)), 17);
+        assert_eq!(mark(&render("", false, false)), 0);
+        let visible = render("Editor", true, false);
+        let hidden = render("Editor", false, false);
+        assert_eq!(mark(&visible), 0);
+        assert_eq!(
+            render("Editor", true, true).data(),
+            render("Editor", false, true).data()
+        );
         assert!(
             bright_in(&visible, (90, 10, 140, 30)) > bright_in(&hidden, (90, 10, 140, 30)),
             "caret produced no extra text pixels"
@@ -1717,26 +2010,31 @@ mod tests {
             (light.width(), light.height()),
             "light theme changed panel geometry"
         );
-        let dark_bg = premultiplied_rgba(DARK.bg);
-        let light_bg = premultiplied_rgba(LIGHT.bg);
-        assert_eq!(dark.pixel(230, 286), Some(dark_bg));
-        assert_eq!(light.pixel(230, 286), Some(light_bg));
+        let dark_bg = premultiplied_rgba(DARK_OPAQUE.bg);
+        let light_bg = premultiplied_rgba(LIGHT_OPAQUE.bg);
+        assert_eq!(dark.pixel(230, 285), Some(dark_bg));
+        assert_eq!(light.pixel(230, 285), Some(light_bg));
         assert_eq!(
-            dark.pixel(230, 41),
-            Some(premultiplied_rgba(DARK.header_bg))
+            dark.pixel(96, 41),
+            Some(premultiplied_rgba(DARK_OPAQUE.header_bg))
         );
         assert_eq!(
-            light.pixel(230, 41),
-            Some(premultiplied_rgba(LIGHT.header_bg))
+            light.pixel(96, 41),
+            Some(premultiplied_rgba(LIGHT_OPAQUE.header_bg))
         );
         let row_y = HEADER + 1 + LIST_PAD + 2 * ROW;
         assert!(pixel_close(
             dark.pixel(200, row_y + 4).unwrap(),
-            blend_over(dark_bg, DARK.selected_row),
+            blend_over(
+                render_case(1.0, "", 7, 0, false)
+                    .pixel(200, row_y + 4)
+                    .unwrap(),
+                DARK_OPAQUE.selected_row
+            ),
         ));
         assert!(pixel_close(
             light.pixel(200, row_y + 4).unwrap(),
-            blend_over(light_bg, LIGHT.selected_row),
+            blend_over(light_bg, LIGHT_OPAQUE.selected_row),
         ));
         let count_color = |pixmap: &Pixmap, color: Rgb| {
             let target = premultiplied_rgba((color.0, color.1, color.2, 255));
@@ -1746,14 +2044,33 @@ mod tests {
                 .filter(|&&pixel| pixel == target)
                 .count()
         };
-        assert!(count_color(&dark, DARK.indicator) > 0);
-        assert!(count_color(&light, LIGHT.indicator) > 0);
-        assert!(count_color(&light, LIGHT.row_text) > 0);
+        assert!(count_color(&dark, DARK_OPAQUE.indicator) > 0);
+        assert!(count_color(&light, LIGHT_OPAQUE.indicator) > 0);
+        assert!(count_color(&light, LIGHT_OPAQUE.row_text) > 0);
         let light_bg_count = light.pixels().iter().filter(|&&p| p == light_bg).count();
         assert!(
             light_bg_count > 10_000,
             "light body background was not filled"
         );
+    }
+
+    #[test]
+    fn reflection_survives_selection_without_changing_surface_opacity() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let selected = render_case(scale, "", 7, 2, false);
+            let plain = render_case(scale, "", 7, 0, false);
+            let y = (130.0 * scale) as u32;
+            let sample = |p: &Pixmap, x: f32| p.pixel((x * scale) as u32, y).unwrap();
+            let highlight = sample(&plain, 215.0);
+            let shade = sample(&plain, 390.0);
+            assert_eq!(highlight.alpha(), DARK_OPAQUE.bg.3);
+            assert_eq!(shade.alpha(), DARK_OPAQUE.bg.3);
+            assert!(highlight.blue() > shade.blue() + 40);
+            for x in [215.0, 390.0] {
+                let expected = blend_over(sample(&plain, x), DARK_OPAQUE.selected_row);
+                assert!(pixel_close(sample(&selected, x), expected));
+            }
+        }
     }
 
     #[test]
@@ -1764,17 +2081,27 @@ mod tests {
             frame.pixel(WIDTH - 1, frame.height() - 1),
             Some(PremultipliedColorU8::TRANSPARENT)
         );
-        let body = premultiplied_rgba(DARK.bg);
-        let interior = frame.pixel(230, 286).unwrap();
+        let body = premultiplied_rgba(DARK_OPAQUE.bg);
+        let interior = frame.pixel(230, 285).unwrap();
         assert_eq!(interior, body);
-        assert!(interior.alpha() > 180 && interior.alpha() < 255);
+        assert!(
+            interior.alpha() >= 240 && interior.alpha() < 255,
+            "opaque fallback alpha should be nearly opaque, got {}",
+            interior.alpha()
+        );
 
         let top_border = frame.pixel(230, 0).unwrap();
+        let bottom_border = frame.pixel(230, frame.height() - 1).unwrap();
         let top_inner = frame.pixel(230, 1).unwrap();
         let side_inner = frame.pixel(1, 140).unwrap();
+        let inner_shadow_px = frame.pixel(230, 2).unwrap();
+        let header_base = premultiplied_rgba(DARK_OPAQUE.header_bg);
+        // Directional rim lighting is brightest on top, softer on bottom.
+        assert!(top_border.blue() > bottom_border.blue());
         assert!(top_border.blue() > top_inner.blue());
         assert!(top_inner.blue() > side_inner.blue());
-        assert!(side_inner.blue() > body.blue());
+        // Delicate inner shadow subtly darkens pixels right beneath top rim.
+        assert!(inner_shadow_px.blue() < header_base.blue());
 
         // Check corner anti-aliasing produces smooth intermediate alpha levels.
         let mut alphas = std::collections::HashSet::new();
@@ -1791,6 +2118,75 @@ mod tests {
     }
 
     #[test]
+    fn blur_mode_is_translucent_and_ambient_shadow_fades_cleanly() {
+        let index = fixture_index();
+        let hits = index.top("", 7);
+        let height = super::super::layout_height(&hits);
+        let shadow = ShadowMargins::AMBIENT;
+        let total_w = WIDTH + shadow.left + shadow.right;
+        let total_h = height + shadow.top + shadow.bottom;
+        let render = |blur: bool| {
+            let mut pixmap = Pixmap::new(total_w, total_h).unwrap();
+            let mut renderer = fixture_renderer();
+            let (sender, _receiver) = calloop::channel::channel();
+            let mut icons = icons::Cache::new(sender);
+            let frame = Frame {
+                width: WIDTH,
+                height,
+                scale: 1.0,
+                shadow,
+                hits: &hits,
+                index: &index,
+                query: "",
+                query_selected: false,
+                caret_visible: true,
+                selected: 2,
+                message: "",
+                light: false,
+                blur,
+            };
+            renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
+            pixmap
+        };
+        let blurred = render(true);
+        let opaque = render(false);
+        let blur_body = blurred.pixel(shadow.left + 230, shadow.top + 280).unwrap();
+        let opaque_body = opaque.pixel(shadow.left + 230, shadow.top + 280).unwrap();
+        assert_eq!(blur_body.alpha(), DARK_BLUR.bg.3);
+        assert_eq!(opaque_body.alpha(), DARK_OPAQUE.bg.3);
+        assert!(opaque_body.alpha() > blur_body.alpha() + 30);
+
+        // Even black-to-white terminal glyphs can change a fallback colour
+        // by at most two levels per channel after compositor blending.
+        for palette in [DARK_OPAQUE, LIGHT_OPAQUE] {
+            assert!(255 - palette.bg.3 <= 2);
+            assert!(255 - palette.header_bg.3 <= 2);
+        }
+
+        // Buffer perimeter must be completely transparent so shadows never clip.
+        for x in 0..total_w {
+            assert_eq!(blurred.pixel(x, 0).unwrap().alpha(), 0);
+            assert_eq!(blurred.pixel(x, total_h - 1).unwrap().alpha(), 0);
+        }
+        for y in 0..total_h {
+            assert_eq!(blurred.pixel(0, y).unwrap().alpha(), 0);
+            assert_eq!(blurred.pixel(total_w - 1, y).unwrap().alpha(), 0);
+        }
+        // Soft ambient shadow is visible right below the panel and stronger
+        // below than symmetrically above.
+        let under = blurred
+            .pixel(shadow.left + WIDTH / 2, shadow.top + height + 3)
+            .unwrap()
+            .alpha();
+        let above = blurred
+            .pixel(shadow.left + WIDTH / 2, shadow.top - 4)
+            .unwrap()
+            .alpha();
+        assert!(under > 20, "ambient shadow under panel too faint: {under}");
+        assert!(under > above, "shadow should favor bottom gravity");
+    }
+
+    #[test]
     fn fitting_does_not_rasterize_the_hidden_suffix() {
         let mut renderer = fixture_renderer();
         let (short, _) = renderer.fit_text("Editor", 15.0, 320.0);
@@ -1798,7 +2194,11 @@ mod tests {
         let label = "é".repeat(1000) + "W";
         let (clipped, width) = renderer.fit_text(&label, 15.0, 80.0);
         assert!(clipped.ends_with('…') && width <= 80.0);
-        assert!(!renderer.glyphs.contains_key(&('W', 15.0f32.to_bits())));
+        assert!(
+            !renderer
+                .glyphs
+                .contains_key(&('W', 15.0f32.to_bits(), UI_FONT_WEIGHT))
+        );
     }
 
     fn render_frames(scale: f32, rows: usize, repeats: usize) {
@@ -1817,6 +2217,7 @@ mod tests {
             width: WIDTH,
             height,
             scale,
+            shadow: ShadowMargins::ZERO,
             hits: &hits,
             index: &index,
             query: "",
@@ -1825,7 +2226,9 @@ mod tests {
             selected: 0,
             message: "",
             light: false,
+            blur: false,
         };
+        let unselected = render_case(scale, "", rows, usize::MAX, false);
         let mut times = Vec::with_capacity(repeats);
         for i in 0..=repeats {
             frame.selected = i % rows;
@@ -1834,18 +2237,21 @@ mod tests {
             if i > 0 {
                 times.push(start.elapsed().as_nanos());
             }
-            let left = (10.0 * scale) as u32;
-            let body_bg = premultiplied_rgba(DARK.bg);
-            let selected_bg = blend_over(body_bg, DARK.selected_row);
+            let left = (14.0 * scale) as u32;
             let mut selected_indicators = 0;
             for j in 0..rows {
                 let y = ((HEADER + 1 + LIST_PAD + j as u32 * ROW + ROW / 2) as f32 * scale) as u32;
+                let base = unselected.pixel(left, y).unwrap();
                 let expected = if j == frame.selected {
-                    selected_bg
+                    blend_over(base, DARK_OPAQUE.selected_row)
                 } else {
-                    body_bg
+                    base
                 };
-                assert!(pixel_close(pixmap.pixel(left, y).unwrap(), expected));
+                let actual = pixmap.pixel(left, y).unwrap();
+                assert!(
+                    pixel_close(actual, expected),
+                    "row {j} at scale {scale}: {actual:?} vs {expected:?}"
+                );
                 let row_pixels = pixmap
                     .pixels()
                     .chunks_exact(pixmap.width() as usize)
@@ -2022,6 +2428,7 @@ mod tests {
             width: WIDTH,
             height,
             scale: 1.0,
+            shadow: ShadowMargins::ZERO,
             hits: &hits,
             index: &index,
             query: "",
@@ -2030,13 +2437,14 @@ mod tests {
             selected: 0,
             message: "",
             light: false,
+            blur: false,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
-        let row_bg = blend_over(premultiplied_rgba(DARK.bg), DARK.selected_row);
-        let fallback = blend_over(row_bg, DARK.icon_fallback);
+        let row_bg = pixmap.pixel(36, HEADER + 1 + LIST_PAD + ROW / 2).unwrap();
+        let fallback = blend_over(row_bg, DARK_OPAQUE.icon_fallback);
         let mut painted = 0;
         for y in HEADER + 1 + LIST_PAD..HEADER + 1 + LIST_PAD + ROW {
-            for x in 38..68 {
+            for x in 41..68 {
                 if pixel_close(pixmap.pixel(x, y).unwrap(), fallback) {
                     painted += 1;
                 }
@@ -2103,7 +2511,7 @@ mod tests {
             };
             let (expected_metrics, expected_bitmap) = rasterize_glyph(face, character, 15.0);
             renderer.ensure_glyph(character, 15.0);
-            let key = (character, 15.0f32.to_bits());
+            let key = (character, 15.0f32.to_bits(), UI_FONT_WEIGHT);
             let glyph = renderer.glyphs.get(&key).expect("cached glyph");
             assert_eq!(glyph.metrics, expected_metrics, "{character}");
             assert_eq!(glyph.bitmap, expected_bitmap, "{character}");
@@ -2134,7 +2542,7 @@ mod tests {
         );
         lone.ensure_glyph(missing, 15.0);
         with_fallback.ensure_glyph(missing, 15.0);
-        let key = (missing, 15.0f32.to_bits());
+        let key = (missing, 15.0f32.to_bits(), UI_FONT_WEIGHT);
         assert_eq!(
             with_fallback.glyphs[&key].metrics,
             lone.glyphs[&key].metrics
@@ -2160,6 +2568,7 @@ mod tests {
             width: WIDTH,
             height,
             scale: 1.0,
+            shadow: ShadowMargins::ZERO,
             hits: &hits,
             index: &index,
             query: "",
@@ -2168,6 +2577,7 @@ mod tests {
             selected: 0,
             message: "",
             light: false,
+            blur: false,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         let y = HEADER + 1 + LIST_PAD;
@@ -2182,7 +2592,7 @@ mod tests {
                     .glyph_index(character)
                     .is_none()
             );
-            let key = (character, 14.0f32.to_bits());
+            let key = (character, 13.5f32.to_bits(), SELECTED_WEIGHT);
             let glyph = renderer.glyphs.get(&key).expect("fallback glyph cached");
             assert!(
                 glyph.metrics.width > 0 && glyph.bitmap.iter().any(|&coverage| coverage != 0),
@@ -2236,7 +2646,7 @@ mod tests {
             return;
         }
         renderer.ensure_glyph('中', 15.0);
-        let glyph = &renderer.glyphs[&('中', 15.0f32.to_bits())];
+        let glyph = &renderer.glyphs[&('中', 15.0f32.to_bits(), UI_FONT_WEIGHT)];
         assert!(
             glyph.metrics.width > 0 && glyph.bitmap.iter().any(|&coverage| coverage != 0),
             "host fallback did not draw CJK"

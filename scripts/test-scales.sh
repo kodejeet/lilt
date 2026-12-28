@@ -102,6 +102,8 @@ done
     exit 1
 }
 
+# Buffer width includes the 16px left + 16px right ambient shadow margin on
+# xdg_toplevel (logical panel width / window geometry remains 460px).
 while read -r scale expected width; do
     python3 "$root/apply-scale.py" "$scale"
     output=$(env \
@@ -127,11 +129,11 @@ while read -r scale expected width; do
     }
     echo "scale $scale: $expected/120, ${width}px wide, frame presented"
 done <<'SCALES'
-1.0 120 460
-1.25 150 575
-1.5 180 690
-1.75 210 805
-2.0 240 920
+1.0 120 492
+1.25 150 615
+1.5 180 738
+1.75 210 861
+2.0 240 984
 SCALES
 SH
 

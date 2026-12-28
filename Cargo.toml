@@ -19,7 +19,7 @@ memmap2 = { version = "0.9", optional = true }
 png = { version = "0.18", default-features = false, optional = true }
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "xkbcommon"], optional = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["png-format", "simd", "std"], optional = true }
-ttf-parser = { version = "0.25", default-features = false, features = ["std"], optional = true }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts"], optional = true }
 x11rb = { version = "0.14.0", default-features = false, features = ["randr", "shape", "xkb"], optional = true }
 # Pure-Rust key translation/compose shared by Wayland and X11; SCTK already
 # links the same libxkbcommon on Wayland.

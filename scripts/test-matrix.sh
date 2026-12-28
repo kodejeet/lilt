@@ -348,7 +348,7 @@ HISTORY = os.environ['LILT_HISTORY']
 WIDTH = 460
 H_BASE = 293
 H_EMPTY = 115
-H_ONE = 89
+H_ONE = 101
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 cmd_seq = 0

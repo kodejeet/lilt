@@ -250,6 +250,8 @@ struct Presented {
     viewport: Option<WpViewport>,
     blur: Option<ExtBackgroundEffectSurfaceV1>,
     blur_height: Option<u32>,
+    input_height: Option<u32>,
+    shadow: draw::ShadowMargins,
     configured: bool,
     _owner: std::os::unix::net::UnixDatagram,
     mapped: bool,
@@ -355,6 +357,7 @@ impl State {
             Panel::Layer { .. } => None,
         };
         window.commit();
+        let shadow = window.shadow_margins();
         self.presented = Some(Presented {
             window,
             activation_token,
@@ -362,6 +365,8 @@ impl State {
             viewport,
             blur: None,
             blur_height: None,
+            input_height: None,
+            shadow,
             configured: false,
             _owner: owner,
             mapped: false,
@@ -369,7 +374,6 @@ impl State {
             pool: None,
             buffer: None,
         });
-        self.sync_blur_region(panel_height(self.rows), false);
         #[cfg(feature = "probe")]
         tick("surface_created");
         // Let the compositor configure the window while we scan XDG files.
@@ -656,11 +660,14 @@ impl State {
         }
     }
 
-    fn sync_blur_region(&mut self, height: u32, force_commit: bool) {
+    fn sync_blur_region(&mut self, height: u32) {
         let supported = self
             .background_effect
             .capabilities()
             .is_some_and(|caps| caps.contains(BgCapability::Blur));
+        // Use the translucent palette only once this surface has a blur
+        // region at its current size. Region creation can fail independently.
+        self.app.blur_active = false;
         let Some(presented) = self.presented.as_mut() else {
             return;
         };
@@ -679,6 +686,7 @@ impl State {
             presented.blur_height = None;
         }
         if presented.blur_height == Some(height) {
+            self.app.blur_active = true;
             return;
         }
         let Some(blur) = presented.blur.as_ref() else {
@@ -687,33 +695,28 @@ impl State {
         let Ok(region) = Region::new(&self.compositor) else {
             return;
         };
+        let sl = presented.shadow.left as i32;
+        let st = presented.shadow.top as i32;
         for (x, y, w, h) in rounded_region_spans(WIDTH, height, draw::CORNER_RADIUS, true) {
-            region.add(x, y, w as i32, h as i32);
+            region.add(sl + x, st + y, w as i32, h as i32);
         }
         blur.set_blur_region(Some(region.wl_region()));
         presented.blur_height = Some(height);
-        if force_commit {
-            presented.window.wl_surface().commit();
-            let _ = self.conn.flush();
-        }
+        self.app.blur_active = true;
     }
 
     fn draw_surface(&mut self) -> Result<(), String> {
-        if !self
+        let Some((scale, shadow)) = self
             .presented
             .as_ref()
-            .is_some_and(|presented| presented.configured)
-        {
+            .filter(|presented| presented.configured)
+            .map(|presented| (presented.scale_120 as f32 / 120.0, presented.shadow))
+        else {
             return Ok(());
-        }
-        let scale = self
-            .presented
-            .as_ref()
-            .expect("configured presented surface")
-            .scale_120 as f32
-            / 120.0;
-        let (height, pixel_width, pixel_height, pool_len) = self.app.frame_geometry(scale)?;
-        self.sync_blur_region(height, false);
+        };
+        let (height, pixel_width, pixel_height, pool_len) =
+            self.app.frame_geometry(scale, shadow)?;
+        self.sync_blur_region(height);
         let width = pixel_width as i32;
         let pixel_height_i = pixel_height as i32;
         let stride = pixel_width
@@ -722,6 +725,7 @@ impl State {
             .ok_or_else(|| "window is too wide".to_owned())?;
 
         let State {
+            compositor,
             shm,
             conn,
             qh,
@@ -768,7 +772,7 @@ impl State {
 
         #[cfg(feature = "probe")]
         tick("pool_ready");
-        app.render_canvas(canvas, pixel_width, pixel_height, scale)?;
+        app.render_canvas(canvas, pixel_width, pixel_height, scale, shadow)?;
         if !direct {
             // ARGB-only compositors need BGRA bytes on this little-endian target.
             for pixel in canvas.as_chunks_mut::<4>().0 {
@@ -777,9 +781,25 @@ impl State {
         }
 
         let surface = presented.window.wl_surface().clone();
-        presented.window.resize(height);
+        presented.window.resize(height, shadow);
+        if !shadow.is_zero()
+            && presented.input_height != Some(height)
+            && let Ok(input_region) = Region::new(compositor)
+        {
+            input_region.add(
+                shadow.left as i32,
+                shadow.top as i32,
+                WIDTH as i32,
+                height as i32,
+            );
+            surface.set_input_region(Some(input_region.wl_region()));
+            presented.input_height = Some(height);
+        }
         if let Some(viewport) = presented.viewport.as_ref() {
-            viewport.set_destination(WIDTH as i32, height as i32);
+            viewport.set_destination(
+                (WIDTH + shadow.left + shadow.right) as i32,
+                (height + shadow.top + shadow.bottom) as i32,
+            );
         } else {
             let buffer_scale = (presented.scale_120 / 120).max(1) as i32;
             surface.set_buffer_scale(buffer_scale);
@@ -1239,11 +1259,11 @@ impl PointerHandler for State {
         pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let Some(surface) = self
+        let Some((surface, shadow)) = self
             .presented
             .as_ref()
             .filter(|presented| presented.configured)
-            .map(|presented| presented.window.wl_surface().clone())
+            .map(|presented| (presented.window.wl_surface().clone(), presented.shadow))
         else {
             return;
         };
@@ -1254,8 +1274,8 @@ impl PointerHandler for State {
             let action = pointer_action(
                 &mut self.pointer_pressed,
                 &self.app.hits,
-                event.position.0 as f32,
-                event.position.1 as f32,
+                event.position.0 as f32 - shadow.left as f32,
+                event.position.1 as f32 - shadow.top as f32,
                 pointer_kind(&event.kind),
             );
             match action {
@@ -1296,21 +1316,10 @@ impl BackgroundEffectHandler for State {
             .background_effect
             .capabilities()
             .is_some_and(|caps| caps.contains(BgCapability::Blur));
-        if !supported {
-            if let Some(presented) = self.presented.as_mut()
-                && let Some(blur) = presented.blur.take()
-            {
-                blur.destroy();
-                presented.blur_height = None;
-            }
-            return;
-        }
-        if let Some(height) = self.presented.as_ref().map(|p| {
-            p.blur_height
-                .unwrap_or_else(|| app::layout_height(&self.app.hits))
-        }) {
-            let mapped = self.presented.as_ref().is_some_and(|p| p.mapped);
-            self.sync_blur_region(height, mapped);
+        // The draw path applies the region and matching palette in one
+        // commit, including the first frame after a capability change.
+        if supported != self.app.blur_active && self.presented.as_ref().is_some_and(|p| p.mapped) {
+            self.redraw();
         }
     }
 }
@@ -1625,12 +1634,16 @@ mod tests {
             !ui.pointers.is_empty(),
             "no pointer on the first mapped frame"
         );
+        let shadow = ui.presented.as_ref().unwrap().shadow;
         let pointer_surface = ui.presented.as_ref().unwrap().window.wl_surface().clone();
         let other_surface = ui.compositor.create_surface(&ui.qh);
         let pointer = ui.pointers[0].1.clone();
         let conn = ui.conn.clone();
         let qh = ui.qh.clone();
-        let row_y = |slot: usize| (HEADER + 1 + LIST_PAD) as f64 + (slot as f64 + 0.5) * ROW as f64;
+        let row_y = |slot: usize| {
+            shadow.top as f64 + (HEADER + 1 + LIST_PAD) as f64 + (slot as f64 + 0.5) * ROW as f64
+        };
+        let x = shadow.left as f64 + WIDTH as f64 * 0.5;
         PointerHandler::pointer_frame(
             &mut ui,
             &conn,
@@ -1638,7 +1651,7 @@ mod tests {
             &pointer,
             &[PointerEvent {
                 surface: other_surface.clone(),
-                position: (WIDTH as f64 * 0.5, row_y(1)),
+                position: (x, row_y(1)),
                 kind: PointerEventKind::Motion { time: 1 },
             }],
         );
@@ -1962,12 +1975,15 @@ mod tests {
             s.presented.as_ref().is_some_and(|p| p.mapped)
         });
         assert_eq!(ui.hits.iter().flatten().count(), 2);
+        let shadow = ui.presented.as_ref().unwrap().shadow;
         let pointer_surface = ui.presented.as_ref().unwrap().window.wl_surface().clone();
         let pointer = ui.pointers.first().expect("seat pointer").1.clone();
         let conn = ui.conn.clone();
         let qh = ui.qh.clone();
-        let x = WIDTH as f64 * 0.5;
-        let row_y = |slot: usize| (HEADER + 1 + LIST_PAD) as f64 + (slot as f64 + 0.5) * ROW as f64;
+        let x = shadow.left as f64 + WIDTH as f64 * 0.5;
+        let row_y = |slot: usize| {
+            shadow.top as f64 + (HEADER + 1 + LIST_PAD) as f64 + (slot as f64 + 0.5) * ROW as f64
+        };
         let click = |slot: usize, time: u32| {
             [
                 PointerEvent {
@@ -2340,13 +2356,16 @@ mod tests {
         let mut hits = [None; MAX_RESULTS];
         assert_eq!(layout_height(&hits), HEADER + 1 + MESSAGE_HEIGHT);
         hits[0] = Some(0);
-        assert_eq!(layout_height(&hits), HEADER + 1 + LIST_PAD * 2 + ROW);
+        assert_eq!(
+            layout_height(&hits),
+            HEADER + 1 + LIST_PAD + draw::LIST_BOTTOM + ROW
+        );
         for slot in &mut hits[1..] {
             *slot = Some(0);
         }
         assert_eq!(
             layout_height(&hits),
-            HEADER + 1 + LIST_PAD * 2 + MAX_RESULTS as u32 * ROW
+            HEADER + 1 + LIST_PAD + draw::LIST_BOTTOM + MAX_RESULTS as u32 * ROW
         );
     }
 
@@ -2816,11 +2835,11 @@ mod tests {
             assert_eq!(row_at_point(&hits, 100.0, y + 0.5), None);
             assert_eq!(row_at_point(&hits, 100.0, y + 1.0), Some(slot));
             assert_eq!(row_at_point(&hits, 100.0, y + ROW as f32 * 0.5), Some(slot));
-            assert_eq!(row_at_point(&hits, 7.0, y + 2.0), Some(slot));
+            assert_eq!(row_at_point(&hits, draw::ROW_INSET, y + 2.0), Some(slot));
             assert_eq!(
                 row_at_point(
                     &hits,
-                    WIDTH as f32 - 7.0 - 0.01,
+                    WIDTH as f32 - draw::ROW_INSET - 0.01,
                     y + ROW as f32 - 1.0 - 0.01
                 ),
                 Some(slot)
@@ -2849,8 +2868,11 @@ mod tests {
             row_at_point(&hits, 100.0, top + 7.0 * ROW as f32 + 5.0),
             None
         );
-        assert_eq!(row_at_point(&hits, 6.99, top + 5.0), None);
-        assert_eq!(row_at_point(&hits, WIDTH as f32 - 7.0, top + 5.0), None);
+        assert_eq!(row_at_point(&hits, draw::ROW_INSET - 0.01, top + 5.0), None);
+        assert_eq!(
+            row_at_point(&hits, WIDTH as f32 - draw::ROW_INSET, top + 5.0),
+            None
+        );
         assert_eq!(row_at_point(&hits, f32::NAN, top + 5.0), None);
         assert_eq!(row_at_point(&hits, 100.0, f32::INFINITY), None);
         assert_eq!(row_at_point(&pointer_hits(0), 100.0, top + 5.0), None);

@@ -52,6 +52,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_STICKY,
         _NET_WM_NAME,
         _NET_ACTIVE_WINDOW,
+        _NET_SUPPORTED,
         _NET_WORKAREA,
         _NET_WM_PID,
         _MOTIF_WM_HINTS,
@@ -407,6 +408,7 @@ struct Presented {
     gc: Gcontext,
     colormap: Option<Colormap>,
     format: VisualFormat,
+    shadow: draw::ShadowMargins,
     scale: f32,
     anchor_x: i32,
     anchor_y: i32,
@@ -890,6 +892,30 @@ impl State {
             .is_some_and(|reply| reply.owner != 0)
     }
 
+    /// Detect compositor-advertised blur support via EWMH `_NET_SUPPORTED`
+    /// without relying on WM names or desktop-specific user configuration.
+    fn detect_blur_support(&self, composited: bool) -> bool {
+        if !composited {
+            return false;
+        }
+        let Ok(cookie) = self.conn.get_property(
+            false,
+            self.root,
+            self.atoms._NET_SUPPORTED,
+            self.atoms.ATOM,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        reply.value32().is_some_and(|mut atoms| {
+            atoms.any(|atom| atom == self.atoms._KDE_NET_WM_BLUR_BEHIND_REGION)
+        })
+    }
+
     fn show_window(&mut self, owner: std::os::unix::net::UnixDatagram) -> Result<(), String> {
         #[cfg(feature = "probe")]
         tick("present");
@@ -897,15 +923,24 @@ impl State {
         let composited = self.compositor_active();
         let screen = &self.conn.setup().roots[self.screen_num];
         let format = choose_visual_format(screen, composited);
+        let shadow = if format.composited {
+            draw::ShadowMargins::AMBIENT
+        } else {
+            draw::ShadowMargins::ZERO
+        };
+        self.app.blur_active = self.detect_blur_support(format.composited);
 
         self.reload_catalog();
         self.reload_history();
         self.reset_for_presentation();
 
-        let (height, pixel_width, pixel_height, _) = self.app.frame_geometry(scale)?;
+        let (height, pixel_width, pixel_height, _) = self.app.frame_geometry(scale, shadow)?;
+        let panel_px_w = ((draw::WIDTH as f32) * scale).round().max(1.0) as u32;
         let max_pixel_height = ((panel_height(self.rows) as f32) * scale).round().max(1.0) as u32;
         let monitor = self.active_monitor();
-        let (x, y) = panel_origin(monitor, pixel_width, max_pixel_height);
+        let (panel_x, panel_y) = panel_origin(monitor, panel_px_w, max_pixel_height);
+        let x = panel_x - (shadow.left as f32 * scale).round() as i32;
+        let y = panel_y - (shadow.top as f32 * scale).round() as i32;
 
         let window = self
             .conn
@@ -965,9 +1000,9 @@ impl State {
             .map_err(|error| format!("could not create X11 graphics context: {error}"))?;
 
         self.set_window_properties(window, pixel_width, pixel_height)?;
-        if format.composited {
-            self.apply_blur_region(window, pixel_width, pixel_height, scale);
-        } else if self.shape_ext {
+        if self.app.blur_active {
+            self.apply_blur_region(window, height, shadow, scale);
+        } else if !format.composited && self.shape_ext {
             self.apply_shape_mask(window, pixel_width, pixel_height, scale);
         }
 
@@ -976,6 +1011,7 @@ impl State {
             gc,
             colormap,
             format,
+            shadow,
             scale,
             anchor_x: x,
             anchor_y: y,
@@ -1104,12 +1140,22 @@ impl State {
         );
     }
 
-    fn apply_blur_region(&self, window: Window, width: u32, height: u32, scale: f32) {
-        let spans = rounded_region_spans(width, height, draw::CORNER_RADIUS * scale, true);
+    fn apply_blur_region(
+        &self,
+        window: Window,
+        panel_h: u32,
+        shadow: draw::ShadowMargins,
+        scale: f32,
+    ) {
+        let ox = (shadow.left as f32 * scale).round() as i32;
+        let oy = (shadow.top as f32 * scale).round() as i32;
+        let pw = (draw::WIDTH as f32 * scale).round().max(1.0) as u32;
+        let ph = (panel_h as f32 * scale).round().max(1.0) as u32;
+        let spans = rounded_region_spans(pw, ph, draw::CORNER_RADIUS * scale, true);
         let mut data = Vec::with_capacity(spans.len() * 4);
         for (x, y, w, h) in spans {
-            data.push(x.max(0) as u32);
-            data.push(y.max(0) as u32);
+            data.push((ox + x).max(0) as u32);
+            data.push((oy + y).max(0) as u32);
             data.push(w);
             data.push(h);
         }
@@ -1212,10 +1258,11 @@ impl State {
     }
 
     fn draw_window(&mut self) -> Result<(), String> {
-        let Some(scale) = self.presented.as_ref().map(|p| p.scale) else {
+        let Some((scale, shadow)) = self.presented.as_ref().map(|p| (p.scale, p.shadow)) else {
             return Ok(());
         };
-        let (_height, pixel_width, pixel_height, bytes_len) = self.app.frame_geometry(scale)?;
+        let (height, pixel_width, pixel_height, bytes_len) =
+            self.app.frame_geometry(scale, shadow)?;
         let Some(mut rgba) = self
             .presented
             .as_mut()
@@ -1224,9 +1271,9 @@ impl State {
             return Ok(());
         };
         rgba.resize(bytes_len, 0);
-        let render_result = self
-            .app
-            .render_canvas(&mut rgba, pixel_width, pixel_height, scale);
+        let render_result =
+            self.app
+                .render_canvas(&mut rgba, pixel_width, pixel_height, scale, shadow);
         let byte_order = self.conn.setup().image_byte_order;
         let Some(presented) = self.presented.as_mut() else {
             return render_result;
@@ -1263,11 +1310,12 @@ impl State {
                     .width(pixel_width)
                     .height(pixel_height),
             );
-            if presented.format.composited {
+            if self.app.blur_active {
                 let win = presented.window;
                 let format_scale = presented.scale;
-                self.apply_blur_region(win, pixel_width, pixel_height, format_scale);
-            } else if self.shape_ext {
+                let shadow = presented.shadow;
+                self.apply_blur_region(win, height, shadow, format_scale);
+            } else if !presented.format.composited && self.shape_ext {
                 let win = presented.window;
                 let format_scale = presented.scale;
                 self.apply_shape_mask(win, pixel_width, pixel_height, format_scale);
@@ -1678,19 +1726,19 @@ impl State {
     }
 
     fn handle_pointer(&mut self, window: Window, x: i16, y: i16, kind: PointerKind) {
-        let Some(scale) = self
+        let Some((scale, shadow)) = self
             .presented
             .as_ref()
             .filter(|presented| presented.window == window)
-            .map(|presented| presented.scale)
+            .map(|presented| (presented.scale, presented.shadow))
         else {
             return;
         };
         let action = pointer_action(
             &mut self.pointer_pressed,
             &self.app.hits,
-            f32::from(x) / scale,
-            f32::from(y) / scale,
+            f32::from(x) / scale - shadow.left as f32,
+            f32::from(y) / scale - shadow.top as f32,
             kind,
         );
         match action {
@@ -1751,16 +1799,16 @@ impl State {
     }
 
     fn refresh_layout_for_env_change(&mut self) {
-        let Some(window) = self.presented.as_ref().map(|p| p.window) else {
+        let Some((window, shadow)) = self.presented.as_ref().map(|p| (p.window, p.shadow)) else {
             return;
         };
         let scale = detect_scale(&self.conn, self.root, self.atoms.RESOURCE_MANAGER);
+        let panel_px_w = ((draw::WIDTH as f32) * scale).round().max(1.0) as u32;
         let max_pixel_height = ((panel_height(self.rows) as f32) * scale).round().max(1.0) as u32;
-        let Ok((_, pixel_width, _, _)) = self.app.frame_geometry(scale) else {
-            return;
-        };
         let monitor = self.active_monitor();
-        let (x, y) = panel_origin(monitor, pixel_width, max_pixel_height);
+        let (panel_x, panel_y) = panel_origin(monitor, panel_px_w, max_pixel_height);
+        let x = panel_x - (shadow.left as f32 * scale).round() as i32;
+        let y = panel_y - (shadow.top as f32 * scale).round() as i32;
         if let Some(presented) = self.presented.as_mut() {
             presented.scale = scale;
             presented.anchor_x = x;
@@ -1947,6 +1995,26 @@ impl State {
                             .reload(&self.conn, self.root, self.atoms._XKB_RULES_NAMES);
                     } else if ev.atom == self.atoms.RESOURCE_MANAGER {
                         self.refresh_layout_for_env_change();
+                    } else if ev.atom == self.atoms._NET_SUPPORTED
+                        && let Some((win, composited, scale, shadow)) = self
+                            .presented
+                            .as_ref()
+                            .map(|p| (p.window, p.format.composited, p.scale, p.shadow))
+                    {
+                        let supported = self.detect_blur_support(composited);
+                        if supported != self.app.blur_active {
+                            self.app.blur_active = supported;
+                            if supported {
+                                let h = super::app::layout_height(&self.app.hits);
+                                self.apply_blur_region(win, h, shadow, scale);
+                            } else {
+                                let _ = self.conn.delete_property(
+                                    win,
+                                    self.atoms._KDE_NET_WM_BLUR_BEHIND_REGION,
+                                );
+                            }
+                            self.redraw();
+                        }
                     }
                 } else {
                     self.handle_incr_property(ev.window, ev.atom, ev.state);

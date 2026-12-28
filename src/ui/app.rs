@@ -74,10 +74,16 @@ pub(super) fn claim_panel_scoped(
     }
 }
 
-pub(super) fn frame_dimensions(hits: &Hits, scale: f32) -> Result<(u32, u32, u32, usize), String> {
+pub(super) fn frame_dimensions_with_shadow(
+    hits: &Hits,
+    scale: f32,
+    shadow: draw::ShadowMargins,
+) -> Result<(u32, u32, u32, usize), String> {
     let height = layout_height(hits);
-    let pixel_width = ((draw::WIDTH as f32) * scale).round().max(1.0) as u32;
-    let pixel_height = ((height as f32) * scale).round().max(1.0) as u32;
+    let total_w = draw::WIDTH + shadow.left + shadow.right;
+    let total_h = height + shadow.top + shadow.bottom;
+    let pixel_width = ((total_w as f32) * scale).round().max(1.0) as u32;
+    let pixel_height = ((total_h as f32) * scale).round().max(1.0) as u32;
     let bytes = (pixel_width as usize)
         .checked_mul(pixel_height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -180,7 +186,7 @@ pub(super) fn layout_height(hits: &Hits) -> u32 {
 
 pub(super) fn panel_height(count: usize) -> u32 {
     if count > 0 {
-        draw::HEADER + 1 + draw::LIST_PAD * 2 + count as u32 * draw::ROW
+        draw::HEADER + 1 + draw::LIST_PAD + draw::LIST_BOTTOM + count as u32 * draw::ROW
     } else {
         draw::HEADER + 1 + draw::MESSAGE_HEIGHT
     }
@@ -430,7 +436,7 @@ pub(super) fn row_at_point(hits: &Hits, x: f32, y: f32) -> Option<usize> {
     if !(1.0..(draw::ROW as f32 - 1.0)).contains(&within_row) {
         return None;
     }
-    if !(7.0..(draw::WIDTH as f32 - 7.0)).contains(&x) {
+    if !(draw::ROW_INSET..(draw::WIDTH as f32 - draw::ROW_INSET)).contains(&x) {
         return None;
     }
     Some(slot)
@@ -520,6 +526,7 @@ pub(super) struct App {
     pub(super) selected: usize,
     pub(super) failed: bool,
     pub(super) light: bool,
+    pub(super) blur_active: bool,
     pub(super) caret_visible: bool,
     pub(super) resident: bool,
     pub(super) rows: usize,
@@ -542,6 +549,7 @@ impl App {
             selected: 0,
             failed: false,
             light: false,
+            blur_active: false,
             caret_visible: true,
             resident,
             rows,
@@ -617,8 +625,12 @@ impl App {
         tick("history_loaded");
     }
 
-    pub(super) fn frame_geometry(&self, scale: f32) -> Result<(u32, u32, u32, usize), String> {
-        frame_dimensions(&self.hits, scale)
+    pub(super) fn frame_geometry(
+        &self,
+        scale: f32,
+        shadow: draw::ShadowMargins,
+    ) -> Result<(u32, u32, u32, usize), String> {
+        frame_dimensions_with_shadow(&self.hits, scale, shadow)
     }
 
     pub(super) fn interpret_key(
@@ -705,8 +717,10 @@ impl App {
         pixel_width: u32,
         pixel_height: u32,
         scale: f32,
+        shadow: draw::ShadowMargins,
     ) -> Result<(), String> {
-        let (height, expected_width, expected_height, expected) = self.frame_geometry(scale)?;
+        let (height, expected_width, expected_height, expected) =
+            self.frame_geometry(scale, shadow)?;
         if pixel_width != expected_width || pixel_height != expected_height {
             return Err("frame dimensions do not match panel scale".into());
         }
@@ -732,6 +746,7 @@ impl App {
             width: draw::WIDTH,
             height,
             scale,
+            shadow,
             query: &self.query,
             query_selected: self.query_selected,
             caret_visible: self.caret_visible,
@@ -740,6 +755,7 @@ impl App {
             selected: self.selected,
             message,
             light: self.light,
+            blur: self.blur_active,
         };
         #[cfg(feature = "probe")]
         let draw_start = Instant::now();
