@@ -129,8 +129,8 @@ struct Palette {
 
 /// Midnight Glass palette for compositors with native backdrop blur enabled.
 const DARK_BLUR: Palette = Palette {
-    bg: (20, 22, 48, 177),
-    header_bg: (20, 22, 48, 177),
+    bg: (16, 17, 31, 132),
+    header_bg: (16, 17, 31, 132),
     border_top: (250, 249, 255, 184),
     border_side_top: (239, 235, 255, 156),
     border_side_bot: (236, 232, 255, 138),

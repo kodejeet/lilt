@@ -266,6 +266,7 @@ struct State {
     seat_state: SeatState,
     compositor: CompositorState,
     background_effect: BackgroundEffectState,
+    external_blur: bool,
     shell: Shell,
     activation: Option<XdgActivationV1>,
     #[cfg(not(feature = "probe"))]
@@ -665,9 +666,9 @@ impl State {
             .background_effect
             .capabilities()
             .is_some_and(|caps| caps.contains(BgCapability::Blur));
-        // Use the translucent palette only once this surface has a blur
-        // region at its current size. Region creation can fail independently.
-        self.app.blur_active = false;
+        // A compositor rule or Shell extension can blur the window without
+        // advertising the Wayland protocol. Keep this explicitly opt-in.
+        self.app.blur_active = self.external_blur;
         let Some(presented) = self.presented.as_mut() else {
             return;
         };
@@ -1318,7 +1319,11 @@ impl BackgroundEffectHandler for State {
             .is_some_and(|caps| caps.contains(BgCapability::Blur));
         // The draw path applies the region and matching palette in one
         // commit, including the first frame after a capability change.
-        if supported != self.app.blur_active && self.presented.as_ref().is_some_and(|p| p.mapped) {
+        if self
+            .presented
+            .as_ref()
+            .is_some_and(|p| p.mapped && p.blur.is_some() != supported)
+        {
             self.redraw();
         }
     }
@@ -1399,6 +1404,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         seat_state,
         compositor,
         background_effect,
+        external_blur: std::env::var_os("LILT_EXTERNAL_BLUR").is_some_and(|v| v == "1"),
         shell,
         activation: globals.bind(&qh, 1..=1, NoEvents).ok(),
         #[cfg(not(feature = "probe"))]
