@@ -85,6 +85,63 @@ pub(super) fn frame_dimensions(hits: &Hits, scale: f32) -> Result<(u32, u32, u32
     Ok((height, pixel_width, pixel_height, bytes))
 }
 
+/// Partition a rounded rectangle into horizontal `(x, y, width, height)` spans.
+/// With `strict_inset = false` the rows round to match the panel silhouette
+/// (used for X11's 1-bit SHAPE mask); with `strict_inset = true` every span
+/// stays strictly inside the rounded arc so compositor blur regions never leak
+/// outside anti-aliased corners.
+pub(super) fn rounded_region_spans(
+    width: u32,
+    height: u32,
+    radius: f32,
+    strict_inset: bool,
+) -> Vec<(i32, i32, u32, u32)> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let radius = radius.min(width as f32 * 0.5).min(height as f32 * 0.5);
+    let side = (radius.ceil() as u32).min(height / 2).min(width / 2);
+    if side == 0 {
+        return vec![(0, 0, width, height)];
+    }
+    let inset = |y: u32| -> u32 {
+        let edge_offset = if strict_inset { 0.0 } else { 0.5 };
+        let dy = radius - (y as f32 + edge_offset);
+        if dy <= 0.0 {
+            return 0;
+        }
+        let dx = (radius * radius - dy * dy).max(0.0).sqrt();
+        let pad = radius - dx;
+        let pad = if strict_inset {
+            pad.ceil()
+        } else {
+            pad.round()
+        };
+        pad.max(0.0).min((width / 2) as f32) as u32
+    };
+    let mut spans = Vec::with_capacity(side as usize * 2 + 1);
+    for y in 0..side {
+        let pad = inset(y);
+        let span_w = width.saturating_sub(pad * 2);
+        if span_w > 0 {
+            spans.push((pad as i32, y as i32, span_w, 1));
+        }
+    }
+    let mid_h = height.saturating_sub(side * 2);
+    if mid_h > 0 {
+        spans.push((0, side as i32, width, mid_h));
+    }
+    for i in 0..side {
+        let y = height - side + i;
+        let pad = inset(side - 1 - i);
+        let span_w = width.saturating_sub(pad * 2);
+        if span_w > 0 {
+            spans.push((pad as i32, y as i32, span_w, 1));
+        }
+    }
+    spans
+}
+
 #[cfg(feature = "probe")]
 pub(super) fn now_micros() -> i64 {
     SystemTime::now()

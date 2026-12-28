@@ -6,7 +6,7 @@
 use app::{
     App, CARET_BLINK_INTERVAL, KeyOutcome, MAX_PASTE_BYTES, Modifiers, PointerAction,
     application_id, claim_panel_scoped, panel_height, pick_paste_mime, pointer_action,
-    visible_index,
+    rounded_region_spans, visible_index,
 };
 #[cfg(test)]
 use app::{
@@ -25,7 +25,8 @@ use lilt::catalog;
 use lilt::search::{Hits, Index, MAX_RESULTS};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
+    compositor::{CompositorHandler, CompositorState, Region},
     data_device_manager::{
         DataDeviceManagerState,
         data_device::{DataDevice, DataDeviceHandler},
@@ -43,6 +44,10 @@ use smithay_client_toolkit::{
                 wl_data_device, wl_data_device_manager::DndAction, wl_keyboard, wl_output,
                 wl_pointer, wl_seat, wl_shm, wl_surface,
             },
+        },
+        protocols::ext::background_effect::v1::client::{
+            ext_background_effect_manager_v1::Capability as BgCapability,
+            ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
         },
         protocols::wp::{
             fractional_scale::v1::client::{
@@ -243,6 +248,8 @@ struct Presented {
     activation_token: Option<String>,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
+    blur: Option<ExtBackgroundEffectSurfaceV1>,
+    blur_height: Option<u32>,
     configured: bool,
     _owner: std::os::unix::net::UnixDatagram,
     mapped: bool,
@@ -256,6 +263,7 @@ struct State {
     output_state: OutputState,
     seat_state: SeatState,
     compositor: CompositorState,
+    background_effect: BackgroundEffectState,
     shell: Shell,
     activation: Option<XdgActivationV1>,
     #[cfg(not(feature = "probe"))]
@@ -352,6 +360,8 @@ impl State {
             activation_token,
             fractional_scale,
             viewport,
+            blur: None,
+            blur_height: None,
             configured: false,
             _owner: owner,
             mapped: false,
@@ -359,6 +369,7 @@ impl State {
             pool: None,
             buffer: None,
         });
+        self.sync_blur_region(panel_height(self.rows), false);
         #[cfg(feature = "probe")]
         tick("surface_created");
         // Let the compositor configure the window while we scan XDG files.
@@ -385,10 +396,14 @@ impl State {
             window,
             fractional_scale,
             viewport,
+            blur,
             buffer,
             pool,
             ..
         } = presented;
+        if let Some(blur) = blur {
+            blur.destroy();
+        }
         if let Some(viewport) = viewport {
             viewport.destroy();
         }
@@ -641,6 +656,48 @@ impl State {
         }
     }
 
+    fn sync_blur_region(&mut self, height: u32, force_commit: bool) {
+        let supported = self
+            .background_effect
+            .capabilities()
+            .is_some_and(|caps| caps.contains(BgCapability::Blur));
+        let Some(presented) = self.presented.as_mut() else {
+            return;
+        };
+        if !supported {
+            if let Some(blur) = presented.blur.take() {
+                blur.destroy();
+                presented.blur_height = None;
+            }
+            return;
+        }
+        if presented.blur.is_none() {
+            presented.blur = self
+                .background_effect
+                .get_background_effect(presented.window.wl_surface(), &self.qh)
+                .ok();
+            presented.blur_height = None;
+        }
+        if presented.blur_height == Some(height) {
+            return;
+        }
+        let Some(blur) = presented.blur.as_ref() else {
+            return;
+        };
+        let Ok(region) = Region::new(&self.compositor) else {
+            return;
+        };
+        for (x, y, w, h) in rounded_region_spans(WIDTH, height, draw::CORNER_RADIUS, true) {
+            region.add(x, y, w as i32, h as i32);
+        }
+        blur.set_blur_region(Some(region.wl_region()));
+        presented.blur_height = Some(height);
+        if force_commit {
+            presented.window.wl_surface().commit();
+            let _ = self.conn.flush();
+        }
+    }
+
     fn draw_surface(&mut self) -> Result<(), String> {
         if !self
             .presented
@@ -656,6 +713,7 @@ impl State {
             .scale_120 as f32
             / 120.0;
         let (height, pixel_width, pixel_height, pool_len) = self.app.frame_geometry(scale)?;
+        self.sync_blur_region(height, false);
         let width = pixel_width as i32;
         let pixel_height_i = pixel_height as i32;
         let stride = pixel_width
@@ -1228,6 +1286,35 @@ impl ShmHandler for State {
     }
 }
 
+impl BackgroundEffectHandler for State {
+    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
+        &mut self.background_effect
+    }
+
+    fn update_capabilities(&mut self) {
+        let supported = self
+            .background_effect
+            .capabilities()
+            .is_some_and(|caps| caps.contains(BgCapability::Blur));
+        if !supported {
+            if let Some(presented) = self.presented.as_mut()
+                && let Some(blur) = presented.blur.take()
+            {
+                blur.destroy();
+                presented.blur_height = None;
+            }
+            return;
+        }
+        if let Some(height) = self.presented.as_ref().map(|p| {
+            p.blur_height
+                .unwrap_or_else(|| app::layout_height(&self.app.hits))
+        }) {
+            let mapped = self.presented.as_ref().is_some_and(|p| p.mapped);
+            self.sync_blur_region(height, mapped);
+        }
+    }
+}
+
 impl ProvidesRegistryState for State {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
@@ -1265,6 +1352,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
     let loop_handle = event_loop.handle();
     let compositor = CompositorState::bind(&globals, &qh)
         .map_err(|error| format!("Wayland compositor unavailable: {error}"))?;
+    let background_effect = BackgroundEffectState::new(&globals, &qh);
     let shell = Shell::bind(&globals, &qh)?;
     let shm =
         Shm::bind(&globals, &qh).map_err(|error| format!("shared memory unavailable: {error}"))?;
@@ -1301,6 +1389,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         output_state,
         seat_state,
         compositor,
+        background_effect,
         shell,
         activation: globals.bind(&qh, 1..=1, NoEvents).ok(),
         #[cfg(not(feature = "probe"))]
