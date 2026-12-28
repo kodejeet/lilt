@@ -26,6 +26,7 @@ Source4:        config
 Source5:        README.md
 Source6:        LICENSE
 Source7:        THIRD_PARTY_NOTICES.md
+Source8:        lilt-icons.tar
 %else
 Source0:        lilt-%{version}.tar.gz
 BuildRequires:  cargo
@@ -80,6 +81,8 @@ install -d -m 0755 \
 install -m 0755 %{SOURCE0} %{buildroot}%{_bindir}/lilt
 install -m 0755 %{SOURCE1} %{buildroot}%{_bindir}/lilt-ui
 install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/applications/local.lilt.Launcher.desktop
+install -d %{buildroot}%{_datadir}/icons
+tar -C %{buildroot}%{_datadir}/icons -xf %{SOURCE8}
 sed 's|^ExecStart=.*|ExecStart=%{_bindir}/lilt-ui --resident|' %{SOURCE3} \
     > %{buildroot}%{_userunitdir}/lilt.service
 chmod 0644 %{buildroot}%{_userunitdir}/lilt.service
@@ -91,6 +94,7 @@ install -m 0644 %{SOURCE7} %{buildroot}%{_licensedir}/%{name}/THIRD_PARTY_NOTICE
 install -m 0755 target/release/lilt %{buildroot}%{_bindir}/lilt
 install -m 0755 target/release/lilt-ui %{buildroot}%{_bindir}/lilt-ui
 install -m 0644 packaging/local.lilt.Launcher.desktop %{buildroot}%{_datadir}/applications/local.lilt.Launcher.desktop
+cp -R packaging/icons %{buildroot}%{_datadir}/
 sed 's|^ExecStart=.*|ExecStart=%{_bindir}/lilt-ui --resident|' packaging/lilt.service \
     > %{buildroot}%{_userunitdir}/lilt.service
 chmod 0644 %{buildroot}%{_userunitdir}/lilt.service
@@ -108,6 +112,7 @@ install -m 0644 THIRD_PARTY_NOTICES.md %{buildroot}%{_licensedir}/%{name}/THIRD_
 %{_bindir}/lilt
 %{_bindir}/lilt-ui
 %{_datadir}/applications/local.lilt.Launcher.desktop
+%{_datadir}/icons/hicolor/*/apps/local.lilt.Launcher.png
 %{_userunitdir}/lilt.service
 
 %changelog

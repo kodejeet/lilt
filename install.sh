@@ -1,121 +1,750 @@
 #!/usr/bin/env bash
+# Run from a checkout, a portable bundle, or a standalone download.
+# The standalone path verifies a source archive and builds with Cargo.
+# All changes to the installation are made in this file.
 set -euo pipefail
-cd -- "$(dirname -- "$0")"
-
-with_service=0
-with_autostart=0
-check_only=0
-dry_run=0
-do_rollback=0
-src_override=""
-LILT_PREFIX_EXPLICIT=0
-LILT_PREFIX=""
-LILT_BIN_DIR=""
-LILT_DATA_DIR=""
-LILT_CONFIG_DIR=""
-LILT_SYSTEMD_DIR=""
 
 usage() {
     cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
-  --with-service     Install the optional systemd user unit (never auto-enabled)
-  --with-autostart   Install an optional XDG autostart resident entry (for non-systemd sessions)
-  --prefix DIR       Install under custom prefix (default: $HOME/.local)
-  --bin-dir DIR      Override binary install directory
-  --data-dir DIR     Override desktop-entry data directory
-  --config-dir DIR   Override user config directory
-  --systemd-dir DIR  Override systemd user unit directory
-  --source DIR       Install prebuilt lilt and lilt-ui from DIR
-  --check            Inspect architecture, libc, distro hints, and runtime deps without writing
-  --dry-run          Show planned actions without modifying any files
-  --rollback         Restore the previous installation snapshot (preserves config and history)
+       ./uninstall.sh [--purge] [--dry-run] [destination options]
+       bash install.sh --uninstall [--purge] [destination options]
+
+  --with-service     Install the systemd user unit without enabling it
+  --with-autostart   Install an XDG autostart entry
+  --source DIR       Require a specific prebuilt lilt and lilt-ui pair
+  --check            Check the host and any explicit --source without installing
+  --dry-run          Preview the operation without writing files
+  --rollback         Restore the last upgrade, keeping settings and history
+  --uninstall        Remove Lilt, its icons and managed startup files
+  --purge            Also delete settings, launch history and upgrade backup
+                     (only with uninstall)
+  --prefix DIR       Use a custom prefix (default: $HOME/.local)
+  --bin-dir DIR      Override the executable directory
+  --data-dir DIR     Override the data directory for desktop entries and icons
+  --config-dir DIR   Override the user configuration directory
+  --systemd-dir DIR  Override the systemd user unit directory
   -h, --help         Show this help
 EOF
 }
 
-while (( $# > 0 )); do
-    case "$1" in
-        --with-service) with_service=1 ;;
-        --with-autostart) with_autostart=1 ;;
-        --prefix) LILT_PREFIX=$2; LILT_PREFIX_EXPLICIT=1; shift ;;
-        --bin-dir) LILT_BIN_DIR=$2; shift ;;
-        --data-dir) LILT_DATA_DIR=$2; shift ;;
-        --config-dir) LILT_CONFIG_DIR=$2; shift ;;
-        --systemd-dir) LILT_SYSTEMD_DIR=$2; shift ;;
-        --source) src_override=$2; shift ;;
-        --check) check_only=1 ;;
-        --dry-run) dry_run=1 ;;
-        --rollback) do_rollback=1 ;;
-        -h|--help) usage; exit 0 ;;
-        *) echo "Usage: ./install.sh [--with-service] [--prefix DIR] [--source DIR] [--check] [--dry-run] [--rollback]" >&2; exit 2 ;;
-    esac
-    shift
-done
-
-if (( EUID == 0 && ! LILT_PREFIX_EXPLICIT )); then
-    echo "Run as your desktop user (or pass --prefix DIR for an explicit system prefix)." >&2
-    exit 1
-fi
-
-export LILT_PREFIX_EXPLICIT LILT_PREFIX LILT_BIN_DIR LILT_DATA_DIR LILT_CONFIG_DIR LILT_SYSTEMD_DIR
-source scripts/paths.sh
-validate_paths
-
-if (( do_rollback && (check_only || with_service || with_autostart) )) || { (( do_rollback )) && [[ -n $src_override ]]; }; then
-    echo "--rollback accepts only destination overrides and --dry-run" >&2
-    exit 2
-fi
-if (( check_only )); then
-    report_environment
-    [[ -n $src_override ]] || exit 0
-fi
-
-host_arch=$(detect_host_arch)
-libc_info=$(detect_libc)
-libc_impl=${libc_info%% *}
-libc_ver=${libc_info#* }
-
-select_source_dir() {
-    if [[ -n $src_override ]]; then
-        [[ -x "$src_override/lilt" && -x "$src_override/lilt-ui" ]] || {
-            echo "Missing executable lilt/lilt-ui in $src_override" >&2
-            exit 1
-        }
-        printf '%s\n' "$src_override"
-        return
-    fi
-    local candidate
-    for candidate in "$PWD/bin" "$PWD/target/release" "$PWD/target/portable"; do
-        if [[ -x "$candidate/lilt" && -x "$candidate/lilt-ui" ]]; then
-            if binary_compatible "$candidate/lilt" "$host_arch" "$libc_impl" "$libc_ver" &&
-               binary_compatible "$candidate/lilt-ui" "$host_arch" "$libc_impl" "$libc_ver"; then
-                printf '%s\n' "$candidate"
-                return
-            fi
-        fi
-    done
-    # Emit a specific error if a build exists but is incompatible.
-    for candidate in "$PWD/bin" "$PWD/target/release" "$PWD/target/portable"; do
-        if [[ -x "$candidate/lilt" || -x "$candidate/lilt-ui" ]]; then
-            echo "Found binaries in $candidate, but they are incompatible with $host_arch ($libc_impl $libc_ver)." >&2
-            exit 1
-        fi
-    done
-    echo "Missing target/release/lilt" >&2
+die() {
+    printf 'Error: %s\n' "$*" >&2
     exit 1
 }
 
-# Quoted Exec supports spaces. Reject special field codes, escapes and
-# control characters instead of generating an ambiguous desktop entry.
-if [[ $binary =~ [[:cntrl:]] || $binary == *['"\$%`=']* ]]; then
-    echo "Cannot safely encode this binary path in a desktop entry." >&2
-    exit 1
-fi
+report() {
+    printf '  %-22s %s\n' "$1" "$2"
+}
 
-# All paths come from validated command-line options, never from a manifest.
-declare -A paths=([binary]="$binary" [ui_binary]="$ui_binary" [desktop]="$desktop"
-    [unit]="$unit" [autostart]="$autostart_file" [settings]="$settings")
-keys=(binary ui_binary desktop)
+parse_options() {
+    with_service=0
+    with_autostart=0
+    check_only=0
+    dry_run=0
+    do_rollback=0
+    uninstall=0
+    purge=0
+    src_override=""
+    LILT_PREFIX_EXPLICIT=0
+    LILT_PREFIX=""
+    LILT_BIN_DIR=""
+    LILT_DATA_DIR=""
+    LILT_CONFIG_DIR=""
+    LILT_SYSTEMD_DIR=""
+
+    while (( $# )); do
+        case $1 in
+            --prefix|--bin-dir|--data-dir|--config-dir|--systemd-dir|--source)
+                [[ -n ${2:-} && $2 != --* ]] || die "$1 requires a directory."
+                ;;
+        esac
+        case $1 in
+            --uninstall) uninstall=1 ;;
+            --purge) purge=1 ;;
+            --with-service) with_service=1 ;;
+            --with-autostart) with_autostart=1 ;;
+            --prefix) LILT_PREFIX=$2; LILT_PREFIX_EXPLICIT=1; shift ;;
+            --bin-dir) LILT_BIN_DIR=$2; shift ;;
+            --data-dir) LILT_DATA_DIR=$2; shift ;;
+            --config-dir) LILT_CONFIG_DIR=$2; shift ;;
+            --systemd-dir) LILT_SYSTEMD_DIR=$2; shift ;;
+            --source) src_override=$2; shift ;;
+            --check) check_only=1 ;;
+            --dry-run) dry_run=1 ;;
+            --rollback) do_rollback=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; die "Unknown option: $1" ;;
+        esac
+        shift
+    done
+    if (( purge && ! uninstall )); then
+        die "Use ./uninstall.sh --purge to remove Lilt and its user data."
+    fi
+    if (( uninstall && do_rollback )) ||
+       { (( uninstall || do_rollback )) &&
+         { (( check_only || with_service || with_autostart )) || [[ -n $src_override ]]; }; }; then
+        die "Do not combine an uninstall or rollback with installation options."
+    fi
+    if (( EUID == 0 && ! LILT_PREFIX_EXPLICIT )); then
+        die "Run as your desktop user (or pass --prefix DIR for a system prefix)."
+    fi
+}
+
+resolve_paths() {
+    : "${HOME:?HOME is required}"
+
+    prefix=${LILT_PREFIX:-}
+    opt_bin_dir=${LILT_BIN_DIR:-}
+    opt_data_dir=${LILT_DATA_DIR:-}
+    opt_config_dir=${LILT_CONFIG_DIR:-}
+    opt_systemd_dir=${LILT_SYSTEMD_DIR:-}
+
+    data=${opt_data_dir:-${XDG_DATA_HOME:-$HOME/.local/share}}
+    config=${opt_config_dir:-${XDG_CONFIG_HOME:-$HOME/.config}}
+    state=${XDG_STATE_HOME:-$HOME/.local/state}
+
+    if [[ -n $prefix ]]; then
+        bin_dir=${opt_bin_dir:-$prefix/bin}
+        data=${opt_data_dir:-$prefix/share}
+        unit_dir=${opt_systemd_dir:-$prefix/lib/systemd/user}
+    else
+        bin_dir=${opt_bin_dir:-$HOME/.local/bin}
+        unit_dir=${opt_systemd_dir:-$config/systemd/user}
+    fi
+
+    binary=$bin_dir/lilt
+    ui_binary=$bin_dir/lilt-ui
+    desktop=$data/applications/local.lilt.Launcher.desktop
+    icon_root=$data/icons/hicolor
+    icon_keys=()
+    declare -gA paths=() icon_digests=()
+    local size key
+    for size in 16 22 24 32 36 48 64 72 96 128 192 256 512; do
+        key=icon$size
+        icon_keys+=("$key")
+        paths[$key]=$icon_root/${size}x${size}/apps/local.lilt.Launcher.png
+    done
+    settings=$config/lilt/config
+    history_db=$state/lilt/history.sqlite3
+    unit=$unit_dir/lilt.service
+    autostart_file=$config/autostart/local.lilt.Launcher.desktop
+    backup_dir=$state/lilt/install-backup
+    paths[binary]=$binary
+    paths[ui_binary]=$ui_binary
+    paths[desktop]=$desktop
+    paths[settings]=$settings
+    paths[unit]=$unit
+    paths[autostart]=$autostart_file
+}
+
+validate_paths() {
+    local path
+    if [[ $backup_dir != /* || $backup_dir =~ [[:cntrl:]] || -L $backup_dir || ( -e $backup_dir && ! -d $backup_dir ) ]]; then
+        printf 'Refusing unsafe backup directory: %s\n' "$backup_dir" >&2
+        exit 1
+    fi
+    local key parent
+    for key in "${icon_keys[@]}"; do
+        parent=${paths[$key]%/*}
+        if [[ -L $icon_root || -L ${parent%/*} || -L $parent ]]; then
+            die "Refusing to manage icons through a symlink: $parent"
+        fi
+    done
+    for path in "${paths[@]}"; do
+        if [[ $path != /* || $path =~ [[:cntrl:]] || -L $path || ( -e $path && ! -f $path ) ]]; then
+            printf 'Refusing unsafe path: %s\n' "$path" >&2
+            exit 1
+        fi
+    done
+}
+
+# Refuse to overwrite or remove files owned by a system package manager.
+check_package_owner() {
+    local key path owners
+    local -a existing=()
+    for key in binary ui_binary desktop unit autostart "${icon_keys[@]}"; do
+        path=${paths[$key]}
+        if [[ -e $path ]]; then existing+=("$path"); fi
+    done
+    (( ${#existing[@]} )) || return 0
+    # Scan the dpkg database once. Mixed owned/unowned arguments return
+    # non-zero even when dpkg has printed a matching package.
+    if command -v dpkg >/dev/null 2>&1; then
+        owners=$(dpkg -S -- "${existing[@]}" 2>/dev/null || true)
+        [[ -z $owners ]] || die "Refusing to modify files owned by a dpkg package: $owners"
+    fi
+    for path in "${existing[@]}"; do
+        if command -v rpm >/dev/null 2>&1 && rpm -qf -- "$path" >/dev/null 2>&1; then
+            printf 'Refusing to modify %s: owned by an RPM package. Use dnf/zypper/rpm to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v pacman >/dev/null 2>&1 && pacman -Qo -- "$path" >/dev/null 2>&1; then
+            printf 'Refusing to modify %s: owned by a pacman package. Use pacman to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v apk >/dev/null 2>&1 && apk info --who-owns "$path" >/dev/null 2>&1; then
+            printf 'Refusing to modify %s: owned by an apk package. Use apk to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v xbps-query >/dev/null 2>&1 && [[ -n $(xbps-query -o "$path" 2>/dev/null || true) ]]; then
+            printf 'Refusing to modify %s: owned by an XBPS package. Use xbps to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+        if command -v qfile >/dev/null 2>&1 && qfile -q "$path" >/dev/null 2>&1; then
+            printf 'Refusing to modify %s: owned by a Portage package. Use emerge to upgrade or remove it.\n' "$path" >&2
+            exit 1
+        fi
+    done
+}
+
+# The generated desktop entry records the binaries and each installed icon.
+# Only replace or remove files that still belong to this installation.
+check_ownership() {
+    check_package_owner
+    local dispatcher_hash='' ui_hash='' digest key name value legacy=0
+    if [[ -f $desktop ]]; then
+        dispatcher_hash=$(sed -n 's/^X-Lilt-SHA256=//p' "$desktop")
+        ui_hash=$(sed -n 's/^X-Lilt-UI-SHA256=//p' "$desktop")
+        # Only accept the exact pre-Breakout template as a legacy install.
+        if grep -Fxq 'Icon=system-search-symbolic' "$desktop"; then legacy=1; fi
+        while IFS='=' read -r name value; do
+            if [[ $value =~ ^[0-9a-f]{64}$ && $name =~ ^X-Lilt-Icon-([0-9]+)-SHA256$ ]]; then
+                icon_digests[icon${BASH_REMATCH[1]}]=$value
+            fi
+        done < "$desktop"
+        if [[ ! $dispatcher_hash =~ ^[0-9a-f]{64}$ || ! $ui_hash =~ ^[0-9a-f]{64}$ ]] ||
+           ! matches_rendered "$desktop" render_desktop "$dispatcher_hash" "$ui_hash" "$legacy"; then
+            echo "Unmanaged or modified desktop entry: $desktop" >&2
+            exit 1
+        fi
+    fi
+    for key in "${icon_keys[@]}"; do
+        [[ -f ${paths[$key]} ]] || continue
+        digest=$(sha256sum < "${paths[$key]}")
+        [[ ${digest%% *} == "${icon_digests[$key]:-}" ]] ||
+            die "Unmanaged or modified icon: ${paths[$key]}"
+    done
+    if [[ -f $binary ]]; then
+        digest=$(sha256sum < "$binary")
+        if [[ ${digest%% *} != "$dispatcher_hash" ]]; then
+            echo "Unmanaged or modified binary: $binary" >&2
+            exit 1
+        fi
+    fi
+    if [[ -f $ui_binary ]]; then
+        digest=$(sha256sum < "$ui_binary")
+        if [[ ${digest%% *} != "$ui_hash" ]]; then
+            echo "Unmanaged or modified UI binary: $ui_binary" >&2
+            exit 1
+        fi
+    fi
+}
+
+detect_host_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        *) uname -m ;;
+    esac
+}
+
+detect_distro_family() {
+    if [[ ! -r /etc/os-release ]]; then
+        echo "unknown"
+        return
+    fi
+    local id="" id_like="" line val
+    while IFS= read -r line || [[ -n $line ]]; do
+        case "$line" in
+            ID=*)
+                val=${line#ID=}
+                val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+                id=${val,,}
+                ;;
+            ID_LIKE=*)
+                val=${line#ID_LIKE=}
+                val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
+                id_like=${val,,}
+                ;;
+        esac
+    done < /etc/os-release
+    local combined=" $id $id_like "
+    case "$combined" in
+        *" nixos "*) echo "nixos" ;;
+        *" alpine "*) echo "alpine" ;;
+        *" void "*) echo "void" ;;
+        *" gentoo "*) echo "gentoo" ;;
+        *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*) echo "debian" ;;
+        *" fedora "*|*" rhel "*|*" centos "*|*" almalinux "*|*" rocky "*) echo "fedora" ;;
+        *" suse "*|*" opensuse "*|*" sles "*) echo "opensuse" ;;
+        *" arch "*|*" manjaro "*|*" endeavouros "*) echo "arch" ;;
+        *) echo "unknown" ;;
+    esac
+}
+
+# Prints "<impl> <version>" (e.g. "glibc 2.39", "musl unknown", "unknown unknown").
+detect_libc() {
+    local out="" first=""
+    if command -v ldd >/dev/null 2>&1; then
+        out=$(ldd --version 2>&1 || true)
+        if [[ ${out,,} == *musl* ]]; then
+            local mver="unknown"
+            if [[ $out =~ [Vv]ersion[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+                mver=${BASH_REMATCH[1]}
+            fi
+            echo "musl $mver"
+            return
+        fi
+        IFS= read -r first <<< "$out" || true
+        if [[ $first =~ ([0-9]+\.[0-9]+) ]]; then
+            echo "glibc ${BASH_REMATCH[1]}"
+            return
+        fi
+    fi
+    if [[ -e /lib/ld-musl-x86_64.so.1 || -e /lib/ld-musl-aarch64.so.1 ]]; then
+        echo "musl unknown"
+    else
+        echo "unknown unknown"
+    fi
+}
+
+version_le() {
+    local re='^([0-9]{1,6})\.([0-9]{1,6})(\.([0-9]{1,6}))?$'
+    [[ $1 =~ $re ]] || return 1
+    local a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) c=$((10#${BASH_REMATCH[4]:-0}))
+    [[ $2 =~ $re ]] || return 1
+    local x=$((10#${BASH_REMATCH[1]})) y=$((10#${BASH_REMATCH[2]})) z=$((10#${BASH_REMATCH[4]:-0}))
+    (( a < x || (a == x && (b < y || (b == y && c <= z))) ))
+}
+
+# Inspect without executing the candidate. GNU readelf output is locale-sensitive.
+binary_compatible() {
+    local file=$1 host_arch=$2 libc_impl=$3 libc_ver=$4 info line v seen=0
+    command -v readelf >/dev/null 2>&1 || {
+        echo "Cannot verify $file: install binutils (readelf required)." >&2
+        return 1
+    }
+    if ! info=$(LC_ALL=C readelf -W -h -l -d -V -- "$file") ||
+       [[ ! $info =~ Class:[[:space:]]+ELF64 || $info != *"little endian"* ||
+          ! $info =~ Type:[[:space:]]+(DYN|EXEC) || $info != *"(NEEDED)"* ]]; then
+        echo "Cannot read a supported ELF executable from $file." >&2
+        return 1
+    fi
+    if [[ $info == *"(RELR)"* || $info == *GLIBC_ABI_DT_RELR* ]]; then
+        echo "$file: packed relocations (DT_RELR) are unsupported by the portable installer." >&2
+        return 1
+    fi
+    case "$host_arch" in
+        x86_64) [[ $info =~ Machine:[[:space:]]+Advanced[[:space:]]Micro[[:space:]]Devices[[:space:]]X86-64 ]] ;;
+        aarch64) [[ $info =~ Machine:[[:space:]]+AArch64 ]] ;;
+        *) false ;;
+    esac || { echo "$file: missing or incompatible ELF machine for $host_arch." >&2; return 1; }
+
+    if [[ $libc_impl == musl && $info == *"Requesting program interpreter: /"*ld-musl-*.so.1\]* &&
+          $info == *"Shared library: [libc.musl-"* && $info != *GLIBC_* ]]; then
+        return 0
+    fi
+    if [[ $libc_impl != glibc || $info != *"Requesting program interpreter: /"*ld-linux-*.so.*\]* ||
+          $info != *"Shared library: [libc.so.6]"* ]]; then
+        echo "$file: unknown or incompatible ELF interpreter for $libc_impl." >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        [[ $line == *"Name: GLIBC_"* ]] || continue
+        v=${line#*Name: GLIBC_}
+        v=${v%%[[:space:]]*}
+        if ! version_le "$v" "$libc_ver"; then
+            echo "$file: unsupported GLIBC_$v (host glibc $libc_ver)." >&2
+            return 1
+        fi
+        seen=1
+    done <<< "$info"
+    (( seen )) || { echo "$file: missing glibc version information." >&2; return 1; }
+}
+
+has_libxkbcommon() {
+    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libxkbcommon\.so\.0'; then
+        return 0
+    fi
+    local p
+    for p in /usr/lib/libxkbcommon.so.0 /usr/lib64/libxkbcommon.so.0 \
+             /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 \
+             /usr/lib/aarch64-linux-gnu/libxkbcommon.so.0 \
+             /lib/x86_64-linux-gnu/libxkbcommon.so.0; do
+        [[ -e $p ]] && return 0
+    done
+    return 1
+}
+
+detect_service_manager() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl --user show-environment >/dev/null 2>&1; then
+            echo "systemd-user"
+        else
+            echo "systemd-inactive"
+        fi
+    elif command -v rc-service >/dev/null 2>&1 || command -v openrc >/dev/null 2>&1; then
+        echo "openrc"
+    elif command -v sv >/dev/null 2>&1 && [[ -d /etc/sv || -d /var/service ]]; then
+        echo "runit"
+    elif command -v s6-svscan >/dev/null 2>&1; then
+        echo "s6"
+    else
+        echo "none"
+    fi
+}
+
+hint_for_family() {
+    local family=$1
+    case "$family" in
+        debian) echo "sudo apt install libxkbcommon0 libglib2.0-bin fontconfig fonts-dejavu-core librsvg2-bin dbus" ;;
+        fedora) echo "sudo dnf install libxkbcommon glib2 fontconfig dejavu-sans-fonts librsvg2-tools dbus" ;;
+        opensuse) echo "sudo zypper install libxkbcommon0 glib2-tools fontconfig dejavu-fonts rsvg-convert dbus-1" ;;
+        arch) echo "sudo pacman -S libxkbcommon glib2 fontconfig ttf-dejavu librsvg dbus" ;;
+        alpine) echo "sudo apk add libxkbcommon fontconfig ttf-dejavu dbus (optional: glib librsvg)" ;;
+        void) echo "sudo xbps-install libxkbcommon fontconfig dejavu-fonts-ttf dbus (optional: glib librsvg)" ;;
+        gentoo) echo "emerge x11-libs/libxkbcommon media-libs/fontconfig media-fonts/dejavu sys-apps/dbus" ;;
+        nixos) echo "Use flake.nix / nix develop or add libxkbcommon, glib, fontconfig, librsvg, and dbus" ;;
+        *) echo "Install libxkbcommon.so.0, fontconfig, a sans-serif font, dbus, and optionally gio/gdbus/rsvg-convert" ;;
+    esac
+}
+
+report_environment() {
+    local host_arch libc_info libc_impl libc_ver family svc
+    local missing_req=() missing_opt=()
+    host_arch=$(detect_host_arch)
+    libc_info=$(detect_libc)
+    libc_impl=${libc_info%% *}
+    libc_ver=${libc_info#* }
+    family=$(detect_distro_family)
+    svc=$(detect_service_manager)
+
+    printf 'Architecture:    %s\n' "$host_arch"
+    printf 'Libc:            %s %s\n' "$libc_impl" "$libc_ver"
+    printf 'Distro family:   %s\n' "$family"
+    if [[ -e /run/ostree-booted ]]; then
+        printf 'Immutable root:  ostree (recommend per-user ~/.local install)\n'
+    fi
+    printf 'Service manager: %s\n' "$svc"
+    printf 'Target prefix:   %s\n' "${prefix:-$HOME/.local}"
+    printf 'Bin directory:   %s\n' "$bin_dir"
+    printf 'Desktop entry:   %s\n' "$desktop"
+    printf 'App icons:       %s (%s sizes)\n' "$icon_root" "${#icon_keys[@]}"
+    printf 'Systemd unit:    %s\n' "$unit"
+    printf 'Autostart entry: %s\n' "$autostart_file"
+    printf 'User config:     %s\n' "$settings"
+    printf 'Launch history:  %s\n' "$history_db"
+
+    has_libxkbcommon || missing_req+=("libxkbcommon.so.0")
+    command -v gio >/dev/null 2>&1 || missing_opt+=("gio")
+    command -v gdbus >/dev/null 2>&1 || missing_opt+=("gdbus")
+    command -v fc-match >/dev/null 2>&1 || missing_opt+=("fc-match")
+    command -v rsvg-convert >/dev/null 2>&1 || missing_opt+=("rsvg-convert")
+    if (( ${#missing_req[@]} > 0 )); then
+        printf 'Missing required runtime libraries: %s\n' "${missing_req[*]}" >&2
+        printf 'Hint: %s\n' "$(hint_for_family "$family")" >&2
+    fi
+    if (( ${#missing_opt[@]} > 0 )); then
+        printf 'Missing optional helpers: %s\n' "${missing_opt[*]}" >&2
+    fi
+}
+
+render_desktop() {
+    local line key legacy=${3:-0}
+    while IFS= read -r line; do
+        if [[ $line == Exec=* ]]; then printf 'Exec="%s"\n' "$binary"
+        elif (( legacy )) && [[ $line == Icon=* ]]; then echo 'Icon=system-search-symbolic'
+        elif (( legacy )) && [[ $line == StartupWMClass=* ]]; then continue
+        else printf '%s\n' "$line"; fi
+    done < packaging/local.lilt.Launcher.desktop
+    printf 'X-Lilt-SHA256=%s\nX-Lilt-UI-SHA256=%s\n' "$1" "$2"
+    if (( ! legacy )); then
+        for key in "${icon_keys[@]}"; do
+            [[ -n ${icon_digests[$key]:-} ]] || return 1
+            printf 'X-Lilt-Icon-%s-SHA256=%s\n' "${key#icon}" "${icon_digests[$key]}"
+        done
+    fi
+}
+
+# A directory timestamp invalidates theme lookups. Rebuild a pre-existing
+# index when possible, without creating or deleting a shared user cache.
+refresh_icons() {
+    local helper
+    [[ -d $icon_root ]] || return 0
+    touch -c -- "$icon_root" || echo "Warning: could not refresh $icon_root" >&2
+    [[ -f $icon_root/icon-theme.cache && ! -L $icon_root/icon-theme.cache ]] || return 0
+    for helper in gtk-update-icon-cache gtk4-update-icon-cache; do
+        if command -v "$helper" >/dev/null; then
+            if "$helper" -q -f -t "$icon_root"; then
+                report 'Refreshed icon cache' "$icon_root"
+            else
+                echo "Warning: could not refresh the icon cache at $icon_root" >&2
+            fi
+            return 0
+        fi
+    done
+}
+
+render_unit() {
+    local line
+    while IFS= read -r line; do
+        if [[ $line != ExecStart=* || $ui_binary == "$HOME/.local/bin/lilt-ui" ]]; then
+            printf '%s\n' "$line"
+        elif [[ $ui_binary == *" "* || $ui_binary == *"'"* ]]; then
+            printf 'ExecStart="%s" --resident\n' "$ui_binary"
+        else
+            printf 'ExecStart=%s --resident\n' "$ui_binary"
+        fi
+    done < packaging/lilt.service
+}
+
+render_autostart() {
+    local line legacy=${1:-0}
+    while IFS= read -r line; do
+        if (( legacy )) && [[ $line == Icon=* ]]; then continue; fi
+        if [[ $line == Exec=* ]]; then printf 'Exec="%s" --resident\n' "$ui_binary"
+        else printf '%s\n' "$line"; fi
+    done < packaging/autostart/local.lilt.Launcher.desktop
+}
+
+matches_rendered() {
+    local path=$1 actual expected
+    shift
+    actual=$(sha256sum < "$path") || return 1
+    expected=$("$@" | sha256sum) || return 1
+    [[ $actual == "$expected" ]]
+}
+
+check_startup_files() {
+    if (( $1 )) && [[ -f $unit ]] && ! matches_rendered "$unit" render_unit; then
+        echo "Modified unit: $unit. Back up and move the edited file before continuing." >&2
+        exit 1
+    fi
+    if (( $2 )) && [[ -f $autostart_file ]] &&
+       ! matches_rendered "$autostart_file" render_autostart &&
+       ! matches_rendered "$autostart_file" render_autostart 1; then
+        echo "Modified autostart entry: $autostart_file. Back up and move the edited file before continuing." >&2
+        exit 1
+    fi
+}
+
+# Download only the pinned application source and packaging data. No second
+# installer is run. Keep the temporary build separate from any local checkout.
+download_source() {
+    local commit=d67070e2a14765c5859cb71bbb0c96974727dc08
+    local digest=6a0434eee272183d1a057584ad24710207bc5ef146f0e5ca398a432119c07b21
+    local url="https://github.com/kodejeet/lilt/archive/$commit.tar.gz"
+    local tool
+    for tool in tar gzip sha256sum; do
+        command -v "$tool" >/dev/null || die "Missing required command: $tool"
+    done
+    work=$(mktemp -d)
+    if [[ $work != /* ]]; then work=$PWD/$work; fi
+    trap 'rm -rf -- "$work"' EXIT
+    cd -- "$work"
+    printf 'Downloading Lilt source %s\n' "$commit"
+    if command -v curl >/dev/null; then
+        curl -fsSL --proto '=https' --tlsv1.2 -o source.tar.gz "$url"
+    elif command -v wget >/dev/null; then
+        wget --https-only -nv -O source.tar.gz "$url"
+    else
+        die "Install curl or wget to download Lilt."
+    fi
+    printf '%s  source.tar.gz\n' "$digest" | sha256sum -c -
+    tar -xzf source.tar.gz
+    cd -- "lilt-$commit"
+}
+
+build_source() {
+    local tool
+    for tool in cargo rustc cc pkg-config readelf; do
+        command -v "$tool" >/dev/null || die "Missing required command: $tool"
+    done
+    pkg-config --exists xkbcommon ||
+        die "Install libxkbcommon development files (libxkbcommon-dev on Debian/Ubuntu)."
+    printf 'Building lilt and lilt-ui with Cargo (locked dependencies)\n'
+    cargo build --quiet --locked --release --bins --target-dir target
+}
+
+check_pair() {
+    local dir=$1
+    if [[ ! -x $dir/lilt || ! -x $dir/lilt-ui ]]; then
+        printf 'Expected executable lilt and lilt-ui in %s.\n' "$dir" >&2
+        return 1
+    fi
+    binary_compatible "$dir/lilt" "$host_arch" "$libc_impl" "$libc_ver" &&
+        binary_compatible "$dir/lilt-ui" "$host_arch" "$libc_impl" "$libc_ver"
+}
+
+select_source() {
+    local candidate reason newer
+    if [[ -n $src_override ]]; then
+        src_dir=$src_override
+        check_pair "$src_dir" || die "Cannot use the requested --source. Rebuild the pair or choose a different directory."
+        return
+    fi
+    for candidate in "$PWD/bin" "$PWD/target/release" "$PWD/target/portable"; do
+        [[ -e $candidate/lilt || -e $candidate/lilt-ui ]] || continue
+        if ! reason=$(check_pair "$candidate" 2>&1); then
+            report 'Skipping' "$candidate" >&2
+            report 'Reason' "${reason//"$candidate/"/}" >&2
+            continue
+        fi
+        if [[ -f Cargo.toml && -d src ]]; then
+            newer=$(find src Cargo.toml Cargo.lock build.rs -type f \
+                \( -newer "$candidate/lilt" -o -newer "$candidate/lilt-ui" \) -print -quit)
+            if [[ -n $newer ]]; then
+                report 'Skipping' "$candidate (older than $newer)" >&2
+                continue
+            fi
+        fi
+        src_dir=$candidate
+        return
+    done
+    [[ -f Cargo.toml && -d src ]] || die "No compatible pair found. Supply --source DIR or use a complete Lilt checkout."
+    src_dir=$PWD/target/release
+    if (( dry_run )); then
+        report 'Would build' "$src_dir"
+    else
+        build_source
+        check_pair "$src_dir" || die "The new build is incompatible with this host."
+    fi
+}
+
+# Only touch the service that belongs to this installation. A system package
+# or another prefix may have a unit with exactly the same name.
+stop_user_service() {
+    local user_units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    local link="$user_units/graphical-session.target.wants/lilt.service"
+    local fragment='' enabled=0 active=0
+    [[ -f $unit ]] || return 0
+    if [[ -L $link && $link -ef $unit ]]; then
+        enabled=1
+    elif [[ $unit != "$user_units/lilt.service" ]]; then
+        return 0
+    elif [[ -L $link ]]; then
+        die "A different service owns $link. No files removed."
+    fi
+    if ! command -v systemctl >/dev/null; then
+        if (( enabled )); then remove_file "$link"; fi
+        return 0
+    fi
+    systemctl --user is-active --quiet lilt.service 2>/dev/null && active=1
+    systemctl --user is-enabled --quiet lilt.service 2>/dev/null && enabled=1
+    if (( ! active && ! enabled )); then
+        if systemctl --user show-environment >/dev/null 2>&1; then reload=1; fi
+        return 0
+    fi
+    fragment=$(systemctl --user show --property=FragmentPath --value lilt.service 2>/dev/null) ||
+        die "Could not verify which lilt.service is loaded. No files removed."
+    if [[ -n $fragment && ! $fragment -ef $unit ]]; then
+        die "The user manager loaded a different service at $fragment. No files removed."
+    fi
+    if (( dry_run )); then
+        report 'Would stop/disable' 'lilt.service'
+        return
+    fi
+    systemctl --user disable --now lilt.service ||
+        die "Could not disable and stop lilt.service. Kept the installation intact."
+    report 'Stopped and disabled' 'lilt.service'
+    reload=1
+}
+
+reload_user_units() {
+    if (( reload && ! dry_run )); then
+        if systemctl --user daemon-reload; then
+            report 'Reloaded' 'systemd user units'
+        else
+            echo 'Warning: the user manager could not reload unit files.' >&2
+        fi
+    fi
+}
+
+remove_file() {
+    local path=$1
+    [[ -f $path ]] || return 0
+    if (( dry_run )); then
+        report 'Would remove' "$path"
+    else
+        rm -f -- "$path"
+        report 'Removed' "$path"
+    fi
+    removed=1
+}
+
+# A purge is explicit permission to remove Lilt data, never an arbitrary
+# directory tree, user-supplied LILT_HISTORY path or another prefix's backup.
+plan_purge() {
+    local path key
+    purge_files=("$settings" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal")
+    for path in "$config/lilt" "$state/lilt"; do
+        [[ ! -L $path ]] || die "Refusing to purge through a symlink: $path"
+    done
+    if [[ -d $backup_dir ]]; then
+        for key in binary ui_binary desktop unit autostart manifest "${icon_keys[@]}"; do
+            purge_files+=("$backup_dir/$key")
+        done
+    fi
+    for path in "${purge_files[@]}"; do
+        if [[ $path != /* || $path =~ [[:cntrl:]] || -L $path || ( -e $path && ! -f $path ) ]]; then
+            die "Refusing unsafe purge path: $path"
+        fi
+    done
+    if [[ -f $backup_dir/manifest ]]; then
+        local name destination digest found=0
+        while IFS=$'\t' read -r name destination digest; do
+            if [[ $name == binary && $destination == "$binary" && -n $digest ]]; then found=1; fi
+        done < "$backup_dir/manifest"
+        (( found )) || die "The rollback backup belongs to a different installation: $backup_dir"
+    fi
+}
+
+uninstall_lilt() {
+    local key path removed=0 icons_removed=0
+    local -a purge_files=()
+    check_startup_files 1 1
+    if (( purge )); then plan_purge; fi
+    if (( purge )); then echo 'Lilt removal including user data'; else echo 'Lilt removal'; fi
+    if [[ -f $unit ]]; then
+        stop_user_service
+        remove_file "$unit"
+        reload_user_units
+    fi
+    for path in "$autostart_file" "$binary" "$ui_binary" "$desktop"; do
+        remove_file "$path"
+    done
+    for key in "${icon_keys[@]}"; do
+        [[ -f ${paths[$key]} ]] || continue
+        remove_file "${paths[$key]}"
+        icons_removed=1
+    done
+    if (( icons_removed && ! dry_run )); then refresh_icons; fi
+    if (( purge )); then
+        for path in "${purge_files[@]}"; do remove_file "$path"; done
+        if (( ! dry_run )); then
+            for path in "$backup_dir" "$config/lilt" "$state/lilt"; do
+                [[ -d $path ]] || continue
+                if rmdir -- "$path" 2>/dev/null; then
+                    report 'Removed empty folder' "$path"
+                    removed=1
+                else
+                    report 'Kept folder' "$path"
+                fi
+            done
+        fi
+    else
+        if [[ -f $settings ]]; then report 'Kept settings' "$settings"; fi
+        for path in "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal" "$backup_dir"; do
+            if [[ -e $path ]]; then report 'Kept' "$path"; fi
+        done
+    fi
+    if [[ -n ${LILT_HISTORY:-} && $LILT_HISTORY != "$history_db" && -f $LILT_HISTORY ]]; then
+        report 'Kept custom history' "$LILT_HISTORY"
+    fi
+    if (( ! removed )); then echo 'Nothing to remove.'; fi
+    echo 'Manual desktop shortcuts are unchanged.'
+}
 
 # Bind the last upgrade snapshot to this prefix, its optional startup files
 # and their contents. A missing file must not be interpreted as a deletion.
@@ -131,77 +760,6 @@ manifest() {
     done
 }
 
-if (( do_rollback )); then
-    if [[ ! -f $backup_dir/manifest || -L $backup_dir || -L $backup_dir/manifest ]]; then
-        echo "No safe installation backup found at $backup_dir" >&2
-        exit 1
-    fi
-    grep -qx 'unit=1' "$backup_dir/manifest" && with_service=1
-    grep -qx 'autostart=1' "$backup_dir/manifest" && with_autostart=1
-else
-    src_dir=$(select_source_dir)
-    src_lilt="$src_dir/lilt"
-    src_ui="$src_dir/lilt-ui"
-
-    # Automatic selection already verified both files.
-    if [[ -n $src_override ]] && {
-        ! binary_compatible "$src_lilt" "$host_arch" "$libc_impl" "$libc_ver" ||
-        ! binary_compatible "$src_ui" "$host_arch" "$libc_impl" "$libc_ver"
-    }; then
-        echo "Selected binaries in $src_dir are incompatible with $host_arch ($libc_impl $libc_ver)." >&2
-        exit 1
-    fi
-
-    (( check_only )) && exit 0
-fi
-# systemd rejects apostrophes even inside a quoted ExecStart executable.
-# Check after loading rollback options, before staging any files.
-if (( with_service )) && [[ $ui_binary == *"'"* ]]; then
-    echo "systemd cannot run a binary with an apostrophe in its path. Choose a different --bin-dir or omit --with-service." >&2
-    exit 1
-fi
-(( with_service )) && keys+=(unit)
-(( with_autostart )) && keys+=(autostart)
-
-check_ownership
-check_startup_files "$with_service" "$with_autostart"
-if (( do_rollback )); then
-    for key in "${keys[@]}"; do
-        if [[ -L $backup_dir/$key || ( -e $backup_dir/$key && ! -f $backup_dir/$key ) ]]; then
-            echo "Unsafe backup file: $key" >&2
-            exit 1
-        fi
-    done
-    if [[ ! -f $backup_dir/binary || ! -f $backup_dir/ui_binary || ! -f $backup_dir/desktop ]] ||
-       ! matches_rendered "$backup_dir/manifest" manifest "$backup_dir"; then
-        echo "Backup is incomplete, modified, from an older installer or for different paths. Check --prefix and directory overrides." >&2
-        exit 1
-    fi
-    if (( with_service )) && [[ -f $unit && ! -f $backup_dir/unit ]]; then
-        check_unit_inactive
-    fi
-    if (( dry_run )); then
-        echo "Would restore the previous installation from $backup_dir"
-        exit 0
-    fi
-elif (( dry_run )); then
-    report_environment
-    printf 'Source binaries: %s\n' "$src_dir"
-    printf 'Would install:   %s, %s, %s\n' "$binary" "$ui_binary" "$desktop"
-    (( with_service )) && printf 'Would install:   %s\n' "$unit"
-    (( with_autostart )) && printf 'Would install:   %s\n' "$autostart_file"
-    [[ -e $settings ]] && printf 'Would preserve:  %s\n' "$settings" || printf 'Would create:    %s\n' "$settings"
-    printf 'Would preserve:  %s\n' "$history_db"
-    exit 0
-fi
-
-# Stage all writes on the destination filesystems, including new settings.
-# Keep independent local copies so a failed rollback is reversible too.
-declare -A staged=() previous=()
-changed=()
-snapshot=
-old_backup=
-finished=0
 cleanup() {
     local status=$? key file
     trap - EXIT INT TERM HUP
@@ -225,76 +783,235 @@ cleanup() {
     for file in "${staged[@]}" "${previous[@]}"; do rm -f -- "$file"; done
     [[ -z $snapshot ]] || rm -rf -- "$snapshot"
     if (( finished )) && [[ -n $old_backup ]]; then rm -rf -- "$old_backup"; fi
+    if [[ -n $work ]]; then rm -rf -- "$work"; fi
     exit "$status"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 
-if (( ! do_rollback )); then
-    if ! has_libxkbcommon; then
-        printf 'Warning: libxkbcommon.so.0 not found. Hint: %s\n' "$(hint_for_family "$(detect_distro_family)")" >&2
-    fi
-    if [[ -f $binary || -f $ui_binary || -f $desktop || ( $with_service == 1 && -f $unit ) || ( $with_autostart == 1 && -f $autostart_file ) ]]; then
-        mkdir -p -- "${backup_dir%/*}"
-        snapshot=$(mktemp -d -- "$backup_dir.new.XXXXXX")
-        for key in "${keys[@]}"; do
-            if [[ -f ${paths[$key]} ]]; then cp -p -- "${paths[$key]}" "$snapshot/$key"; fi
-        done
-        manifest "$snapshot" > "$snapshot/manifest"
-    fi
-    [[ -e $settings ]] || keys+=(settings)
-fi
+apply_install() {
+    local dest key tmp digest ui_digest
+    # These are also read by the EXIT trap after the function returns.
+    declare -gA staged=() previous=()
+    changed=()
+    snapshot=
+    old_backup=
+    finished=0
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
-for key in "${keys[@]}"; do
-    dest=${paths[$key]}
-    mkdir -p -- "${dest%/*}"
-    if [[ -f $dest ]]; then
-        previous[$key]=$(mktemp -- "$dest.old.XXXXXX")
-        cp -p -- "$dest" "${previous[$key]}"
+    if (( ! do_rollback )); then
+        if ! has_libxkbcommon; then
+            printf 'Warning: libxkbcommon.so.0 not found. Hint: %s\n' "$(hint_for_family "$(detect_distro_family)")" >&2
+        fi
+        if [[ -f $binary || -f $ui_binary || -f $desktop || ( $with_service == 1 && -f $unit ) || ( $with_autostart == 1 && -f $autostart_file ) ]]; then
+            mkdir -p -- "${backup_dir%/*}"
+            snapshot=$(mktemp -d -- "$backup_dir.new.XXXXXX")
+            for key in "${keys[@]}"; do
+                if [[ -f ${paths[$key]} ]]; then cp -p -- "${paths[$key]}" "$snapshot/$key"; fi
+            done
+            manifest "$snapshot" > "$snapshot/manifest"
+        fi
+        [[ -e $settings ]] || keys+=(settings)
     fi
-    if (( do_rollback )) && [[ ! -e $backup_dir/$key ]]; then continue; fi
-    staged[$key]=$(mktemp -- "$dest.new.XXXXXX")
-    tmp=${staged[$key]}
-    if (( do_rollback )); then
-        cp -p -- "$backup_dir/$key" "$tmp"
-        continue
-    fi
-    case "$key" in
-        binary) install -m 0755 -- "$src_lilt" "$tmp" ;;
-        ui_binary) install -m 0755 -- "$src_ui" "$tmp" ;;
-        desktop)
-            digest=$(sha256sum < "${staged[binary]}")
-            ui_digest=$(sha256sum < "${staged[ui_binary]}")
-            render_desktop "${digest%% *}" "${ui_digest%% *}" > "$tmp"
-            chmod 0644 "$tmp" ;;
-        settings) install -m 0644 -- packaging/config "$tmp" ;;
-        unit) render_unit > "$tmp"; chmod 0644 "$tmp" ;;
-        autostart) render_autostart > "$tmp"; chmod 0644 "$tmp" ;;
-    esac
-done
 
-for key in "${keys[@]}"; do
-    changed+=("$key")
-    if [[ -n ${staged[$key]:-} ]]; then
-        mv -fT -- "${staged[$key]}" "${paths[$key]}"
-    else
-        rm -f -- "${paths[$key]}"
+    for key in "${keys[@]}"; do
+        dest=${paths[$key]}
+        mkdir -p -- "${dest%/*}"
+        if [[ -f $dest ]]; then
+            previous[$key]=$(mktemp -- "$dest.old.XXXXXX")
+            cp -p -- "$dest" "${previous[$key]}"
+        fi
+        if (( do_rollback )) && [[ ! -e $backup_dir/$key ]]; then continue; fi
+        staged[$key]=$(mktemp -- "$dest.new.XXXXXX")
+        tmp=${staged[$key]}
+        if (( do_rollback )); then
+            cp -p -- "$backup_dir/$key" "$tmp"
+            continue
+        fi
+        case "$key" in
+            binary) install -m 0755 -- "$src_lilt" "$tmp" ;;
+            ui_binary) install -m 0755 -- "$src_ui" "$tmp" ;;
+            icon*)
+                install -m 0644 -- "packaging/icons/hicolor/${dest#"$icon_root/"}" "$tmp"
+                digest=$(sha256sum < "$tmp")
+                icon_digests[$key]=${digest%% *} ;;
+            desktop)
+                digest=$(sha256sum < "${staged[binary]}")
+                ui_digest=$(sha256sum < "${staged[ui_binary]}")
+                render_desktop "${digest%% *}" "${ui_digest%% *}" > "$tmp"
+                chmod 0644 "$tmp" ;;
+            settings) install -m 0644 -- packaging/config "$tmp" ;;
+            unit) render_unit > "$tmp"; chmod 0644 "$tmp" ;;
+            autostart) render_autostart > "$tmp"; chmod 0644 "$tmp" ;;
+        esac
+    done
+
+    for key in "${keys[@]}"; do
+        changed+=("$key")
+        if [[ -n ${staged[$key]:-} ]]; then
+            mv -fT -- "${staged[$key]}" "${paths[$key]}"
+        else
+            rm -f -- "${paths[$key]}"
+        fi
+    done
+    if [[ -n $snapshot ]]; then
+        if [[ -e $backup_dir ]]; then
+            old_backup=$(mktemp -d -- "$backup_dir.old.XXXXXX")
+            mv -T -- "$backup_dir" "$old_backup"
+        fi
+        mv -T -- "$snapshot" "$backup_dir"
     fi
-done
-if [[ -n $snapshot ]]; then
-    if [[ -e $backup_dir ]]; then
-        old_backup=$(mktemp -d -- "$backup_dir.old.XXXXXX")
-        mv -T -- "$backup_dir" "$old_backup"
-    fi
-    mv -T -- "$snapshot" "$backup_dir"
-fi
-finished=1
-if (( do_rollback )); then
-    printf 'Rolled back installation. Retained user config (%s) and history (%s).\n' "$settings" "$history_db"
-else
-    if (( with_service )); then echo "Installed the optional unit without enabling it."; fi
-    if (( with_autostart )); then echo "Installed optional XDG autostart entry at $autostart_file."; fi
+    finished=1
+    refresh_icons
+
+    # Only report changes once all replacements and the snapshot succeeded.
+    for key in "${changed[@]}"; do
+        if [[ -z ${staged[$key]:-} ]]; then
+            [[ -n ${previous[$key]:-} ]] || continue
+            report 'Removed' "${paths[$key]}"
+        elif (( do_rollback )); then
+            report 'Restored' "${paths[$key]}"
+        elif [[ -n ${previous[$key]:-} ]]; then
+            report 'Replaced' "${paths[$key]}"
+        else
+            report 'Installed' "${paths[$key]}"
+        fi
+    done
+    if [[ -n $snapshot ]]; then report 'Saved rollback backup' "$backup_dir"; fi
+    if [[ -z ${staged[settings]:-} && -f $settings ]]; then report 'Kept settings' "$settings"; fi
+    if [[ -f $history_db ]]; then report 'Kept history' "$history_db"; fi
+    if (( ! with_service )) && [[ -f $unit ]]; then report 'Kept' "$unit"; fi
+    if (( ! with_autostart )) && [[ -f $autostart_file ]]; then report 'Kept' "$autostart_file"; fi
+    if (( with_service && ! do_rollback )); then echo 'Service enablement is unchanged.'; fi
+    reload_user_units
     printf 'Shortcut command: %s\n' "$binary"
+}
+
+main() {
+    parse_options "$@"
+    resolve_paths
+    validate_paths
+    work=""
+    reload=0
+    local here key src
+    here=$(dirname -- "${BASH_SOURCE[0]:-bash}")
+    if [[ ${BASH_SOURCE[0]:-} == */install.sh || ${BASH_SOURCE[0]:-} == install.sh ]] &&
+       [[ -f $here/uninstall.sh ]]; then
+        cd -- "$here"
+        [[ -f packaging/local.lilt.Launcher.desktop ]] || die 'Missing Lilt packaging files. Use a complete checkout or portable bundle.'
+    else
+        (( EUID != 0 )) || die 'Run the downloaded installer as your regular Linux desktop user.'
+        [[ $(uname -s) == Linux ]] || die 'Lilt requires Linux.'
+        if (( check_only )) && [[ -z $src_override ]]; then report_environment; return; fi
+        if [[ -n $src_override ]]; then src_override=$(realpath -- "$src_override"); fi
+        download_source
+    fi
+    if (( uninstall )); then
+        check_ownership
+        uninstall_lilt
+        return
+    fi
+
+    if (( check_only )); then
+        report_environment
+        [[ -n $src_override ]] || exit 0
+    else
+        check_ownership
+    fi
+
+    host_arch=$(detect_host_arch)
+    libc_info=$(detect_libc)
+    libc_impl=${libc_info%% *}
+    libc_ver=${libc_info#* }
+
+    # Quoted Exec supports spaces. Reject special field codes, escapes and
+    # control characters instead of generating an ambiguous desktop entry.
+    if [[ $binary =~ [[:cntrl:]] || $binary == *['"\$%`=']* ]]; then
+        echo "Cannot safely encode this binary path in a desktop entry." >&2
+        exit 1
+    fi
+
+    # All paths come from validated command-line options, never from a manifest.
+    # Stage icons before rendering the desktop entry that records their digests.
+    keys=(binary ui_binary "${icon_keys[@]}" desktop)
+
+    if (( do_rollback )); then
+        if [[ ! -f $backup_dir/manifest || -L $backup_dir || -L $backup_dir/manifest ]]; then
+            echo "No safe installation backup found at $backup_dir" >&2
+            exit 1
+        fi
+        # Snapshots made before this installer have no icon records.
+        if ! grep -q '^icon[0-9]' "$backup_dir/manifest" &&
+           [[ -f $backup_dir/desktop && ! -L $backup_dir/desktop ]] &&
+           grep -Fxq 'Icon=system-search-symbolic' "$backup_dir/desktop"; then
+            keys=(binary ui_binary desktop)
+        fi
+        grep -qx 'unit=1' "$backup_dir/manifest" && with_service=1
+        grep -qx 'autostart=1' "$backup_dir/manifest" && with_autostart=1
+    fi
+    # systemd rejects apostrophes even inside a quoted ExecStart executable.
+    # Check after loading rollback options, before staging any files.
+    if (( with_service )) && [[ $ui_binary == *"'"* ]]; then
+        echo "systemd cannot run a binary with an apostrophe in its path. Choose a different --bin-dir or omit --with-service." >&2
+        exit 1
+    fi
+    (( with_service )) && keys+=(unit)
+    (( with_autostart )) && keys+=(autostart)
+
+    if (( ! check_only )); then check_startup_files "$with_service" "$with_autostart"; fi
+    if (( do_rollback )); then
+        for key in "${keys[@]}"; do
+            if [[ -L $backup_dir/$key || ( -e $backup_dir/$key && ! -f $backup_dir/$key ) ]]; then
+                echo "Unsafe backup file: $key" >&2
+                exit 1
+            fi
+        done
+        if [[ ! -f $backup_dir/binary || ! -f $backup_dir/ui_binary || ! -f $backup_dir/desktop ]] ||
+           ! matches_rendered "$backup_dir/manifest" manifest "$backup_dir"; then
+            echo "Backup is incomplete, modified, from an older installer or for different paths. Check --prefix and directory overrides." >&2
+            exit 1
+        fi
+        if (( with_service )) && [[ -f $unit && ! -f $backup_dir/unit ]]; then
+            stop_user_service
+        fi
+        if (( dry_run )); then
+            echo "Would restore the previous installation from $backup_dir"
+            exit 0
+        fi
+    else
+        if (( ! check_only )); then
+            echo 'Lilt installation'
+            for key in "${icon_keys[@]}"; do
+                src=packaging/icons/hicolor/${paths[$key]#"$icon_root/"}
+                [[ -s $src ]] || die "Missing app icon: $src"
+            done
+        fi
+        select_source
+        src_lilt="$src_dir/lilt"
+        src_ui="$src_dir/lilt-ui"
+        report 'Binary source' "$src_dir"
+        if (( check_only )); then return; fi
+    fi
+    if (( dry_run )); then
+        report_environment
+        for key in "${keys[@]}"; do
+            if [[ -e ${paths[$key]} ]]; then
+                report 'Would replace' "${paths[$key]}"
+            else
+                report 'Would install' "${paths[$key]}"
+            fi
+        done
+        if [[ -e $settings ]]; then report 'Would keep' "$settings"; else report 'Would create' "$settings"; fi
+        if [[ -e $history_db ]]; then report 'Would keep' "$history_db"; fi
+        exit 0
+    fi
+
+    apply_install
+}
+
+# The final call keeps a partial pipe from starting an installation. Local
+# tooling can source the shared validation functions without running main.
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
 fi

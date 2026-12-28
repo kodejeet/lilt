@@ -1,18 +1,64 @@
-# Lilt
+<p align="center">
+  <img src="./packaging/icons/hicolor/256x256/apps/local.lilt.Launcher.png" width="116" height="116" alt="">
+</p>
 
-A keyboard-driven Rust launcher for Linux on Wayland and X11. One build supports Layer Shell overlays, xdg-shell windows, and native X11 windows.
+<h1 align="center">Lilt</h1>
 
-![Animated demo of Lilt filtering applications, moving the selection and selecting the query](./docs/demo.gif)
+<p align="center">
+  <strong>One shortcut. A few letters. Enter.</strong><br>
+  A keyboard-driven app launcher for Linux, from GNOME on Ubuntu to Hyprland on Arch.
+</p>
+
+<p align="center">
+  <a href="#quick-start">Install</a> ·
+  <a href="#controls">Controls</a> ·
+  <a href="#compatibility">Wayland &amp; X11</a> ·
+  <a href="./docs/benchmarks.md">Benchmarks</a>
+</p>
+
+<p align="center">
+  <img src="./docs/demo.gif" width="460" alt="Lilt filtering apps as you type and moving the selection with the keyboard">
+</p>
 
 ## Quick start
 
 On Linux, install [stable Rust](https://rustup.rs/) and the [build dependencies](#linux-distribution-packages) for your distribution. On Ubuntu or Debian, run `sudo apt install build-essential pkg-config binutils libxkbcommon-dev xkb-data`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/scripts/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash
 ```
 
-Run as your regular user. The [installer](scripts/bootstrap.sh) checks the SHA-256 of a pinned source snapshot, builds both binaries and installs them in `~/.local/bin`. The first build takes a few minutes.
+<details>
+<summary><h3><strong>VERIFY BEFORE INSTALLING</strong></h3></summary>
+
+Review the installer with Bashka and follow its prompts.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bashka
+```
+
+For a review without installation, use `bashka --check`. In a checkout, run `bashka --check < ./install.sh`. Running `./install.sh | bashka` installs Lilt first and sends the printed status messages to Bashka.
+
+**OR**
+
+Download the script and inspect it yourself. Run both blocks in the same shell.
+
+```sh
+script="$(mktemp)" &&
+  curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh -o "$script" &&
+  less "$script"
+```
+
+If you approve what you read, run that same copy and remove it afterward.
+
+```sh
+bash "$script"
+rm -f -- "$script"
+```
+
+</details>
+
+Run as your regular user. The [installer](install.sh) checks the SHA-256 of a pinned source archive before unpacking it, builds both binaries with Cargo and lists each file it installs. The first build takes a few minutes.
 
 <details>
 <summary><h3>Alternative methods to install</h3></summary>
@@ -34,7 +80,7 @@ Run `lilt` to open the launcher. Use `command -v lilt` to get the path for your 
 Use the same prerequisites as the curl installer. This works without curl.
 
 ```sh
-wget -nv -O- https://raw.githubusercontent.com/kodejeet/lilt/main/scripts/bootstrap.sh | bash
+wget -nv -O- https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash
 ```
 
 #### Build from a checkout
@@ -44,8 +90,7 @@ To build the current `main` with stable Rust, run the following commands.
 ```sh
 git clone https://github.com/kodejeet/lilt.git
 cd lilt
-cargo build --locked --release --bins
-./install.sh --source target/release
+./install.sh
 ```
 
 For the smaller nightly build, see [Build and test](#build-and-test). For Nix and native package recipes, see [Packaging](#packaging-and-per-user-installation).
@@ -197,7 +242,7 @@ LILT_MATRIX_DISPATCH="$PWD/target/portable/lilt" \
 LILT_MATRIX_REQUIRE_TOKEN=1 ./scripts/test-matrix.sh
 ```
 
-Keep `lilt` and `lilt-ui` together. The build writes only to `target/portable`. The regular installer continues using `target/release`. To test the portable pair, stop any resident first so the dispatcher starts its sibling UI.
+Keep `lilt` and `lilt-ui` together. The build writes only to `target/portable`. Use `./install.sh --source target/portable` to select that pair explicitly. To test the portable pair, stop any resident first so the dispatcher starts its sibling UI.
 
 On an existing glibc 2.34 build system with the release dependencies and binutils, `./scripts/release.sh --portable` runs the inner build directly. It disables packed relocations and rejects either binary if it needs newer glibc symbols. Running this command on a newer host can fail the check. Use the container build in that case.
 
@@ -224,7 +269,7 @@ None of the packages automatically modify desktop shortcuts, enable user service
 
 ## Per-user installation and Alt+Space
 
-If you installed with curl or wget, run the same command again to upgrade when the pinned snapshot changes. To roll back or remove that installation, append `-s -- --rollback` or `-s -- --uninstall` after `bash`. Homebrew installs use `brew upgrade` and `brew uninstall`.
+If you installed with curl or wget, repeat the command to upgrade when the pinned snapshot changes. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
 
 From a checkout or unpacked portable tarball, use the local installer.
 
@@ -237,7 +282,11 @@ From a checkout or unpacked portable tarball, use the local installer.
 ./install.sh --rollback    # restore the previous upgrade snapshot (keeps config and history)
 ```
 
-Before installing, Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It rejects packed relocations and unreadable ELF files. It stages files, including a missing config, before replacing destinations. A failed install restores previous files and removes new ones. Settings (`results=6`, `7` or `8`) and SQLite history survive upgrades, rollback and removal.
+Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It explains why it skips an incompatible or outdated build and shows which binaries it uses. A checkout builds from source if no suitable pair is available. Use `--source DIR` to require a particular pair. If that pair fails validation, installation stops.
+
+The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings and SQLite history survive upgrades, rollback and ordinary removal.
+
+The Breakout icon ships in 13 PNG sizes from 16 to 512 pixels. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
 
 The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected. Spaces in binary paths are supported. For `--with-service`, choose a binary directory without apostrophes because systemd rejects them in executable paths.
 
@@ -295,14 +344,27 @@ On xdg-shell, Lilt uses a shortcut’s activation token to request focus when av
 
 The dispatcher keeps the warm path small: it authenticates to the session bus and sends the `org.freedesktop.Application.Activate` call directly without loading GIO, GTK or the UI, then exits when the resident accepts it. If no resident is listening, it `exec`s the sibling `lilt-ui` as a one-shot process. The resident does not read application desktop files until its first presentation; hiding destroys its Wayland surface, viewport and shared-memory buffer while keeping the sorted application index, mapped fonts and bounded icon/glyph caches, with no SQLite connection held.
 
-To return to on-demand use, run `systemctl --user disable --now lilt.service`. Stop any resident before removing Lilt. From a checkout or portable tarball, run the following.
+To keep Lilt installed and return to on-demand use, run `systemctl --user disable --now lilt.service`.
+
+## Uninstall
+
+From a checkout or unpacked portable tarball, choose **one** command.
 
 ```sh
-./uninstall.sh
-systemctl --user daemon-reload
+./uninstall.sh                   # Keep settings, launch history and rollback backup
+./uninstall.sh --purge           # Also delete those three, including SQLite sidecar files
+./uninstall.sh --purge --dry-run # Preview a purge without changing anything
 ```
 
-Remove the shortcut in your desktop settings if desired. Uninstall stops before removing binaries if a unit or autostart entry has been edited. Review and move the changed entry aside or restore its generated contents before retrying. The installer never enables the service. Real logout/login and desktop shortcuts require a separate session check.
+For a curl installation, run the command below. Append `--purge` to also delete user data. With wget, use the same `bash -s -- --uninstall` arguments.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash -s -- --uninstall
+```
+
+Lilt stops and disables its managed user service when needed, removes its binaries, desktop entry, icons and optional startup files, then reports what it removed and kept. Use the same destination options you used for installation, such as `--prefix DIR`. You can also purge after a regular uninstall.
+
+Edited startup entries, modified executables or icons and package-owned files block removal. Manual shortcuts, unrelated files and external `LILT_HISTORY` paths stay untouched.
 
 ## Troubleshooting
 

@@ -258,6 +258,7 @@ cp -a /src/{.cargo,Cargo.*,build.rs,flake.*,src,scripts,packaging,tests,examples
 out=$(nix --extra-experimental-features "nix-command flakes" build .#lilt --no-update-lock-file --no-link --print-out-paths)
 test -f "$out/share/doc/lilt/autostart.desktop.example"
 test -f "$out/share/applications/local.lilt.Launcher.desktop"
+test -s "$out/share/icons/hicolor/128x128/apps/local.lilt.Launcher.png"
 grep -Fx "ExecStart=$out/bin/lilt-ui --resident" "$out/lib/systemd/user/lilt.service"
 "$out/bin/lilt" --help
 "$out/bin/lilt-ui" --help

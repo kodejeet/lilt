@@ -30,7 +30,10 @@ case "$1" in
             cd lilt-*-linux-*
             ./install.sh --prefix "/tmp/space prefix" --with-service --with-autostart
             "/tmp/space prefix/bin/lilt-ui" --help
+            icon="/tmp/space prefix/share/icons/hicolor/128x128/apps/local.lilt.Launcher.png"
+            test -s "$icon"
             ./uninstall.sh --prefix "/tmp/space prefix"
+            test ! -e "$icon"
         )
         dpkg -i /artifacts/*.deb
         dpkg-query -S /usr/bin/lilt
@@ -58,7 +61,10 @@ case "$1" in
 esac
 /usr/bin/lilt --help
 /usr/bin/lilt-ui --help
-test -f /usr/share/applications/local.lilt.Launcher.desktop
+grep -Fx 'Icon=local.lilt.Launcher' /usr/share/applications/local.lilt.Launcher.desktop
+for src in /repo/packaging/icons/hicolor/*/apps/local.lilt.Launcher.png; do
+    test -s "/usr/share/${src#/repo/packaging/}"
+done
 grep -Fx 'ExecStart=/usr/bin/lilt-ui --resident' /usr/lib/systemd/user/lilt.service
 if /repo/install.sh --prefix /usr --source /repo/target/portable > /tmp/guard 2>&1; then
     echo 'Installer overwrote a package-owned binary' >&2
@@ -68,6 +74,9 @@ grep -F 'owned by' /tmp/guard
 "${remove[@]}"
 for path in /usr/bin/lilt /usr/bin/lilt-ui /usr/share/applications/local.lilt.Launcher.desktop /usr/lib/systemd/user/lilt.service; do
     test ! -e "$path"
+done
+for src in /repo/packaging/icons/hicolor/*/apps/local.lilt.Launcher.png; do
+    test ! -e "/usr/share/${src#/repo/packaging/}"
 done
 echo "$1 install, ownership refusal, startup and removal passed"
 CONTAINER

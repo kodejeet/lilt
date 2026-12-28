@@ -88,6 +88,7 @@ build_tarball() {
     install -m 0755 -- uninstall.sh "$stage/uninstall.sh"
     install -m 0644 -- scripts/paths.sh "$stage/scripts/paths.sh"
     install -m 0644 -- packaging/metadata.sh "$stage/packaging/metadata.sh"
+    cp -R -- packaging/icons "$stage/packaging/"
     install -m 0644 -- packaging/local.lilt.Launcher.desktop "$stage/packaging/local.lilt.Launcher.desktop"
     install -m 0644 -- packaging/autostart/local.lilt.Launcher.desktop "$stage/packaging/autostart/local.lilt.Launcher.desktop"
     install -m 0644 -- packaging/init/README.md "$stage/packaging/init/README.md"
@@ -131,7 +132,6 @@ build_deb() {
     local stem="${LILT_NAME}_${LILT_VERSION}-${LILT_RELEASE}_${deb_arch}"
     local stage="$work/$stem"
     local installed_kb
-    installed_kb=$(du -sk --apparent-size "$bin_dir/lilt" "$bin_dir/lilt-ui" | awk '{ s += $1 } END { print s + 64 }')
 
     mkdir -p -- \
         "$stage/DEBIAN" \
@@ -144,6 +144,7 @@ build_deb() {
     install -m 0755 -- "$bin_dir/lilt-ui" "$stage/usr/bin/lilt-ui"
     install -m 0644 -- packaging/local.lilt.Launcher.desktop \
         "$stage/usr/share/applications/${LILT_APP_ID}.desktop"
+    cp -R -- packaging/icons "$stage/usr/share/"
     lilt_render_service_unit packaging/lilt.service /usr/bin/lilt-ui \
         > "$stage/usr/lib/systemd/user/lilt.service"
     chmod 0644 "$stage/usr/lib/systemd/user/lilt.service"
@@ -152,6 +153,7 @@ build_deb() {
     install -m 0644 -- LICENSE "$stage/usr/share/doc/${LILT_NAME}/copyright"
     install -m 0644 -- THIRD_PARTY_NOTICES.md "$stage/usr/share/doc/${LILT_NAME}/THIRD_PARTY_NOTICES.md"
 
+    installed_kb=$(du -sk --apparent-size "$stage/usr" | cut -f1)
     cat > "$stage/DEBIAN/control" <<EOF
 Package: ${LILT_NAME}
 Version: ${LILT_VERSION}-${LILT_RELEASE}
@@ -188,6 +190,7 @@ build_rpm() {
     cp -- "$bin_dir/lilt" "$bin_dir/lilt-ui" \
         packaging/local.lilt.Launcher.desktop packaging/lilt.service packaging/config \
         README.md LICENSE THIRD_PARTY_NOTICES.md "$top/SOURCES/"
+    tar -C packaging/icons -cf "$top/SOURCES/lilt-icons.tar" hicolor
     cp -- packaging/rpm/lilt.spec "$top/SPECS/lilt.spec"
     rpmbuild --define "_topdir $top" \
         --define "lilt_prebuilt 1" \

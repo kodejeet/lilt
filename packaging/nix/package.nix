@@ -40,6 +40,11 @@ rustPlatform.buildRustPackage {
     "--skip=ui::draw::tests::host_fallback_renders_cjk_when_a_system_font_is_available"
     "--skip=ui::icons::tests::missing_converter_oversized_output_timeout_and_large_svg_are_bounded"
     "--skip=failed_install_reverts_fresh_and_upgraded_files"
+    "--skip=installer_migrates_legacy_icons_and_protects_user_files"
+    "--skip=installer_service_shutdown_and_explicit_purge"
+    "--skip=installer_purge_preflights_links_and_edited_files_before_service_changes"
+    "--skip=installer_reports_automatic_fallback_and_rejects_an_invalid_explicit_source"
+    "--skip=installer_checks_download_before_extracting_from_pipe_or_reviewed_copy"
     "--skip=clean_install_upgrade_and_uninstall_preserve_modified_files"
     "--skip=custom_prefix_check_dry_run_rollback_and_history_preservation"
     "--skip=optional_xdg_autostart_installs_preserves_modifications_and_removes"
@@ -51,6 +56,7 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     install -Dm644 packaging/local.lilt.Launcher.desktop \
       "$out/share/applications/local.lilt.Launcher.desktop"
+    cp -R packaging/icons "$out/share/"
     install -d "$out/lib/systemd/user"
     substitute packaging/lilt.service "$out/lib/systemd/user/lilt.service" \
       --replace-fail "ExecStart=%h/.local/bin/lilt-ui --resident" "ExecStart=$out/bin/lilt-ui --resident"

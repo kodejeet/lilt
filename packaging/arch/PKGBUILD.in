@@ -52,6 +52,7 @@ package() {
   install -Dm755 "${srcdir}/target/release/lilt-ui" "${pkgdir}/usr/bin/lilt-ui"
   install -Dm644 packaging/local.lilt.Launcher.desktop \
     "${pkgdir}/usr/share/applications/local.lilt.Launcher.desktop"
+  cp -R packaging/icons "${pkgdir}/usr/share/"
   install -d "${pkgdir}/usr/lib/systemd/user"
   sed 's|^ExecStart=.*|ExecStart=/usr/bin/lilt-ui --resident|' packaging/lilt.service \
     > "${pkgdir}/usr/lib/systemd/user/lilt.service"

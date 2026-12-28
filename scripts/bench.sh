@@ -51,6 +51,9 @@ case ${1:-} in
         fi
         check_ownership
         files=("$binary" "$ui_binary" "$desktop")
+        for key in "${icon_keys[@]}"; do
+            if [[ -f ${paths[$key]} ]]; then files+=("${paths[$key]}"); fi
+        done
         if [[ -f $settings ]]; then files+=("$settings"); fi
         if [[ -f $unit ]]; then files+=("$unit"); fi
         echo "Installed bytes (logical then allocated)"

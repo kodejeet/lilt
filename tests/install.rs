@@ -9,6 +9,12 @@ use std::{
 
 const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 
+const SIZES: [u16; 13] = [16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512];
+
+fn icon(size: u16) -> String {
+    format!("icons/hicolor/{size}x{size}/apps/local.lilt.Launcher.png")
+}
+
 fn copy(source: &Path, destination: &Path) {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -72,6 +78,10 @@ impl Fixture {
             &Path::new(SOURCE).join("packaging/autostart/local.lilt.Launcher.desktop"),
             &repo.join("packaging/autostart/local.lilt.Launcher.desktop"),
         );
+        for size in SIZES {
+            let file = Path::new("packaging").join(icon(size));
+            copy(&Path::new(SOURCE).join(&file), &repo.join(file));
+        }
         write_binary(&repo.join("target/release/lilt"), "v1");
         write_binary(&repo.join("target/release/lilt-ui"), "v1-ui");
 
@@ -199,6 +209,24 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
         packaged_config
     );
     assert!(!fixture.unit().exists());
+    assert!(
+        fixture
+            .desktop_text()
+            .contains("Icon=local.lilt.Launcher\nStartupWMClass=Lilt\n")
+    );
+    for size in SIZES {
+        let path = fixture.data.join(icon(size));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        for at in [16, 20] {
+            assert_eq!(bytes[at..at + 4], u32::from(size).to_be_bytes());
+        }
+        assert_eq!(
+            bytes,
+            fs::read(fixture.repo.join("packaging").join(icon(size))).unwrap()
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(path.to_str().unwrap()));
+    }
 
     // Upgrade replaces both binaries and updates desktop digests but keeps the
     // existing config untouched.
@@ -243,13 +271,20 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
     assert!(!fixture.binary().exists());
     assert!(!fixture.ui_binary().exists());
     assert!(!fixture.desktop().exists());
+    for size in SIZES {
+        let path = fixture.data.join(icon(size));
+        assert!(!path.exists());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(path.to_str().unwrap()));
+    }
     assert!(!fixture.unit().exists());
     assert_eq!(
         fs::read_to_string(fixture.settings()).unwrap(),
         "results=8\n"
     );
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("Retained your settings"),
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.contains("Kept settings") && line.ends_with(fixture.settings().to_str().unwrap())
+        }),
         "uninstall output did not mention retained settings"
     );
 
@@ -389,6 +424,9 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
             .ends_with(b"v2")
     );
 
+    assert!(custom_prefix.join("share").join(icon(128)).is_file());
+    assert!(!fixture.data.join(icon(128)).exists());
+
     // A different prefix cannot direct a rollback into the original tree.
     assert!(
         !run_with_state("install.sh", &["--rollback"])
@@ -443,6 +481,7 @@ fn custom_prefix_check_dry_run_rollback_and_history_preservation() {
     );
     assert!(!custom_prefix.join("bin/lilt").exists());
     assert!(!custom_prefix.join("bin/lilt-ui").exists());
+    assert!(!custom_prefix.join("share").join(icon(128)).exists());
     assert!(
         !custom_prefix
             .join("share/applications/local.lilt.Launcher.desktop")
@@ -471,6 +510,7 @@ fn optional_xdg_autostart_installs_preserves_modifications_and_removes() {
         String::from_utf8_lossy(&output.stderr)
     );
     let content = fs::read_to_string(&autostart).unwrap();
+    assert!(content.contains("Icon=local.lilt.Launcher\n"));
     assert!(content.contains(&format!(
         "Exec=\"{}\" --resident",
         fixture.ui_binary().display()
@@ -479,6 +519,20 @@ fn optional_xdg_autostart_installs_preserves_modifications_and_removes() {
     let output = fixture.run("uninstall.sh", &[]);
     assert!(output.status.success());
     assert!(!autostart.exists());
+
+    // An older generated entry did not have an icon.
+    fs::write(
+        &autostart,
+        content.replace("Icon=local.lilt.Launcher\n", ""),
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .run("install.sh", &["--with-autostart"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&autostart).unwrap(), content);
 
     // Modified autostart entries are refused by install and kept by uninstall.
     let output = fixture.run("install.sh", &["--with-autostart"]);
@@ -521,6 +575,7 @@ fn failed_install_reverts_fresh_and_upgraded_files() {
     assert!(!f.run("install.sh", &["--with-service"]).status.success());
     assert!(!f.binary().exists() && !f.ui_binary().exists() && !f.desktop().exists());
     assert!(!f.settings().exists() && !f.unit().exists());
+    assert!(SIZES.iter().all(|&s| !f.data.join(icon(s)).exists()));
     fs::remove_file(&fail).unwrap();
     assert!(f.run("install.sh", &[]).status.success());
     let before = f.desktop_text();
@@ -532,4 +587,296 @@ fn failed_install_reverts_fresh_and_upgraded_files() {
     assert_eq!(f.desktop_text(), before);
     assert_eq!(fs::read_to_string(f.settings()).unwrap(), "results=8\n");
     assert!(!f.unit().exists());
+}
+
+#[test]
+fn installer_service_shutdown_and_explicit_purge() {
+    let f = Fixture::new("purge");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    let manager = f.root.join("fakebin/systemctl");
+    fs::write(
+        &manager,
+        r#"#!/bin/sh
+echo "$*" >>"$HOME/actions"
+case "$*" in
+    "--user is-active --quiet lilt.service"|"--user is-enabled --quiet lilt.service") exit 0 ;;
+    "--user show --property=FragmentPath --value lilt.service")
+        cat "$HOME/fragment" ;;
+    "--user disable --now lilt.service")
+        [ ! -e "$HOME/fail-stop" ] && [ -x "$HOME/.local/bin/lilt" ] &&
+        [ -f "$XDG_CONFIG_HOME/systemd/user/lilt.service" ] ;;
+    "--user daemon-reload") test ! -e "$XDG_CONFIG_HOME/systemd/user/lilt.service" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let state = f.home.join(".local/state/lilt");
+    let backup = state.join("install-backup");
+    let actions = f.home.join("actions");
+    let fragment = f.home.join("fragment");
+    let autostart = f.config.join("autostart/local.lilt.Launcher.desktop");
+    let options = ["--with-service", "--with-autostart"];
+    let output = f.run("install.sh", &options);
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    for file in [
+        f.binary(),
+        f.ui_binary(),
+        f.unit(),
+        f.desktop(),
+        f.settings(),
+        autostart.clone(),
+    ] {
+        assert!(report.contains(file.to_str().unwrap()), "{report}");
+    }
+    let upgrade = f.run("install.sh", &options);
+    assert!(upgrade.status.success());
+    assert!(String::from_utf8_lossy(&upgrade.stdout).contains("Replaced"));
+    assert!(!actions.exists());
+    let history = ["", "-wal", "-shm", "-journal"]
+        .map(|suffix| state.join(format!("history.sqlite3{suffix}")));
+    for file in &history {
+        fs::write(file, "history").unwrap();
+    }
+    fs::write(f.settings(), "results=8\n").unwrap();
+    fs::write(&fragment, "/other/service").unwrap();
+    // A different manager unit, an edited startup file or an unsuccessful
+    // stop must leave the installation and user data intact.
+    assert!(!f.run("uninstall.sh", &["--purge"]).status.success());
+    assert!(
+        !fs::read_to_string(&actions)
+            .unwrap()
+            .contains("disable --now")
+    );
+    fs::write(&fragment, f.unit().to_str().unwrap()).unwrap();
+    fs::write(&actions, "").unwrap();
+    let preview = f.run("uninstall.sh", &["--purge", "--dry-run"]);
+    assert!(preview.status.success());
+    assert!(
+        !fs::read_to_string(&actions)
+            .unwrap()
+            .contains("disable --now")
+    );
+    fs::write(f.home.join("fail-stop"), "").unwrap();
+    assert!(!f.run("uninstall.sh", &["--purge"]).status.success());
+    f.assert_installed("v1", "v1-ui");
+    assert!(f.settings().exists() && f.unit().exists() && autostart.exists());
+    assert!(backup.is_dir() && history.iter().all(|p| p.exists()));
+    fs::remove_file(f.home.join("fail-stop")).unwrap();
+    fs::write(&actions, "").unwrap();
+
+    let output = f.run("uninstall.sh", &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read_to_string(&actions).unwrap();
+    assert_eq!(log.matches("--user disable --now lilt.service").count(), 1);
+    assert!(log.ends_with("--user daemon-reload\n"));
+    let report = String::from_utf8_lossy(&output.stdout);
+    for file in [f.binary(), f.ui_binary(), f.unit(), f.desktop(), autostart] {
+        assert!(
+            !file.exists() && report.contains(file.to_str().unwrap()),
+            "{report}"
+        );
+    }
+    assert!(f.settings().exists() && history.iter().all(|p| p.exists()) && backup.is_dir());
+
+    // Purge must work after a normal removal and never sweep unknown files.
+    let unrelated = state.join("notes.txt");
+    fs::write(&unrelated, "keep").unwrap();
+    let output = f.run("uninstall.sh", &["--purge"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8_lossy(&output.stdout);
+    for file in history.iter().chain([&f.settings(), &backup]) {
+        assert!(
+            !file.exists() && report.contains(file.to_str().unwrap()),
+            "{report}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
+    let again = f.run("uninstall.sh", &["--purge"]);
+    assert!(again.status.success());
+    assert!(String::from_utf8_lossy(&again.stdout).contains("Nothing to remove"));
+    assert_eq!(fs::read_to_string(&actions).unwrap(), log);
+
+    // A single purge command also handles a running, installed service.
+    assert!(f.run("install.sh", &options).status.success());
+    fs::write(&history[0], "history").unwrap();
+    fs::write(&actions, "").unwrap();
+    let output = f.run("uninstall.sh", &["--purge"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!f.binary().exists() && !f.ui_binary().exists() && !f.desktop().exists());
+    assert!(!f.settings().exists() && !f.unit().exists() && !history[0].exists());
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(actions).unwrap(), log);
+}
+
+#[test]
+fn installer_purge_preflights_links_and_edited_files_before_service_changes() {
+    let f = Fixture::new("purge-links");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    assert!(f.run("install.sh", &["--with-service"]).status.success());
+    fs::write(
+        f.root.join("fakebin/systemctl"),
+        "#!/bin/sh\ntouch \"$HOME/touched\"\n",
+    )
+    .unwrap();
+    let state = f.home.join(".local/state/lilt");
+    fs::create_dir_all(&state).unwrap();
+    let link = state.join("history.sqlite3");
+    std::os::unix::fs::symlink(f.settings(), &link).unwrap();
+    assert!(!f.run("uninstall.sh", &["--purge"]).status.success());
+    assert!(link.is_symlink() && f.settings().exists());
+    fs::remove_file(link).unwrap();
+    fs::write(f.unit(), "local changes").unwrap();
+    assert!(!f.run("uninstall.sh", &["--purge"]).status.success());
+    assert!(!f.home.join("touched").exists());
+    f.assert_installed("v1", "v1-ui");
+}
+
+#[test]
+fn installer_reports_automatic_fallback_and_rejects_an_invalid_explicit_source() {
+    let f = Fixture::new("fallback");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    let release = f.repo.join("target/release");
+    let portable = f.repo.join("target/portable");
+    for name in ["lilt", "lilt-ui"] {
+        copy(&release.join(name), &portable.join(name));
+    }
+    fs::write(release.join("lilt"), "malformed").unwrap();
+    let output = f.run("install.sh", &["--source", release.to_str().unwrap()]);
+    assert!(!output.status.success() && !f.binary().exists());
+    let output = f.run("install.sh", &[]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Skipping"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(portable.to_str().unwrap()));
+    assert_eq!(
+        fs::read(f.binary()).unwrap(),
+        fs::read(portable.join("lilt")).unwrap()
+    );
+}
+
+#[test]
+fn installer_checks_download_before_extracting_from_pipe_or_reviewed_copy() {
+    let f = Fixture::new("download");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    let curl = f.root.join("fakebin/curl");
+    fs::write(&curl, "#!/bin/sh\necho corrupt > source.tar.gz\n").unwrap();
+    make_executable(&curl);
+    let tar = f.root.join("fakebin/tar");
+    fs::write(&tar, "#!/bin/sh\ntouch \"$HOME/extracted\"\n").unwrap();
+    make_executable(&tar);
+    let reviewed = f.root.join("reviewed-installer");
+    copy(&f.repo.join("install.sh"), &reviewed);
+    let tmp = f.root.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    for pipe in [true, false] {
+        let mut bash = Command::new("bash");
+        if pipe {
+            bash.stdin(fs::File::open(&reviewed).unwrap());
+        } else {
+            bash.arg(&reviewed);
+        }
+        // A standalone installer must ignore even a valid checkout in $PWD.
+        let output = bash
+            .current_dir(&f.repo)
+            .env_clear()
+            .env("HOME", &f.home)
+            .env("TMPDIR", &tmp)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", f.root.join("fakebin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("source.tar.gz: FAILED"));
+        assert!(!f.home.join("extracted").exists() && !f.binary().exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn installer_migrates_legacy_icons_and_protects_user_files() {
+    let f = Fixture::new("icons");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    // Recreate the exact pre-icon entry including the executable digests.
+    assert!(f.run("install.sh", &[]).status.success());
+    let legacy = f
+        .desktop_text()
+        .split("X-Lilt-Icon-")
+        .next()
+        .unwrap()
+        .replace(
+            "Icon=local.lilt.Launcher\nStartupWMClass=Lilt",
+            "Icon=system-search-symbolic",
+        );
+    fs::write(f.desktop(), &legacy).unwrap();
+    for size in SIZES {
+        fs::remove_file(f.data.join(icon(size))).unwrap();
+    }
+    let installed = f.data.join(icon(48));
+    let other = installed.with_file_name("another-app.png");
+    fs::write(&other, "mine").unwrap();
+    std::os::unix::fs::symlink(&other, &installed).unwrap();
+    assert!(!f.run("install.sh", &[]).status.success());
+    fs::remove_file(&installed).unwrap();
+    fs::write(&installed, "mine").unwrap();
+    assert!(!f.run("install.sh", &[]).status.success());
+    assert!(!f.run("uninstall.sh", &["--purge"]).status.success());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), "mine");
+    fs::remove_file(&installed).unwrap();
+    assert_eq!(f.desktop_text(), legacy);
+
+    let cache = f.data.join("icons/hicolor/icon-theme.cache");
+    fs::write(&cache, "initial").unwrap();
+    let helper = f.root.join("fakebin/gtk-update-icon-cache");
+    fs::write(&helper, "#!/bin/sh\necho refresh >> \"$HOME/refresh\"\n").unwrap();
+    make_executable(&helper);
+    let log = f.home.join("refresh");
+    assert!(f.run("install.sh", &["--dry-run"]).status.success());
+    assert!(!installed.exists() && !log.exists());
+    assert!(f.run("install.sh", &[]).status.success());
+    assert!(installed.exists());
+    assert!(f.run("install.sh", &["--rollback"]).status.success());
+    assert!(!installed.exists());
+    assert_eq!(f.desktop_text(), legacy);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+
+    assert!(f.run("install.sh", &[]).status.success());
+    let original = fs::read(&installed).unwrap();
+    let replacement = f.repo.join("packaging").join(icon(48));
+    fs::write(&replacement, "new icon").unwrap();
+    assert!(f.run("install.sh", &[]).status.success());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), "new icon");
+    assert!(f.run("install.sh", &["--rollback"]).status.success());
+    assert_eq!(fs::read(&installed).unwrap(), original);
+    fs::write(&installed, "user edit").unwrap();
+    assert!(!f.run("uninstall.sh", &["--purge"]).status.success());
+    assert!(f.binary().exists() && f.desktop().exists() && f.settings().exists());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), "user edit");
+    fs::write(&installed, original).unwrap();
+    assert!(f.run("uninstall.sh", &["--purge"]).status.success());
+    assert!(!installed.exists());
+    assert!(!f.home.join(".local/state/lilt/install-backup").exists());
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 6);
+    assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+    assert!(cache.exists());
 }
