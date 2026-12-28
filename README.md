@@ -309,7 +309,7 @@ Bind the **dispatcher** once, in the compositor or desktop settings. Replace `li
 | Sway config | `bindsym Mod1+space exec lilt` |
 | [Hyprland Lua](https://wiki.hypr.land/configuring/core/binds/) | `hl.bind("ALT + SPACE", hl.dsp.exec_cmd("lilt"))` |
 | Hyprland legacy `hyprland.conf` | `bind = ALT, SPACE, exec, lilt` |
-| [Niri config.kdl](https://niri-wm.github.io/niri/Configuration%3A-Key-Bindings.html) | Inside `binds { … }`, add `Alt+Space { spawn "lilt"; }` |
+| [Niri config.kdl](https://niri-wm.github.io/niri/Configuration%3A-Key-Bindings.html) | Inside your existing `binds { … }` block, add the line printed by the installer, e.g. `Alt+Space { spawn "/home/alex/.local/bin/lilt"; }` with your own path. |
 
 Layer Shell requests a centered overlay with keyboard focus while visible. Its namespace is `lilt`. It reserves no desktop space. **Esc** dismisses it even if clicking outside leaves keyboard focus on the overlay.
 
@@ -368,7 +368,16 @@ Edited startup entries, modified executables or icons and package-owned files bl
 
 ## Troubleshooting
 
-- **No panel appears / backend setup failed.** Lilt uses native Wayland when reachable (`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`) and falls back to native X11 (`DISPLAY`) when Wayland is unavailable. Force a backend with `LILT_BACKEND=wayland` or `LILT_BACKEND=x11`. Run `./target/release/lilt` from a terminal to see the specific setup error. In resident mode, check `systemctl --user status lilt.service` and `journalctl --user -u lilt.service` (or your compositor/XDG autostart logs).
+For a default per-user install, run the following in a graphical terminal. The first command checks your installation without building or launching anything. The second opens Lilt. Neither needs a Git checkout.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash -s -- --check 2>&1 | tee lilt-debug.log
+"$HOME/.local/bin/lilt"
+```
+
+For custom paths, pass the same destination options after `--check` and run the installed dispatcher. Review the log for personal paths before sharing. Include whether the panel appeared, accepted typing and opened via Alt+Space. In on-demand mode, an absent `lilt.service` and an empty journal are normal.
+
+- **No panel appears / backend setup failed.** Lilt uses native Wayland when reachable (`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`) and falls back to native X11 (`DISPLAY`) when Wayland is unavailable. Force a backend with `LILT_BACKEND=wayland` or `LILT_BACKEND=x11`. Check the terminal for setup errors. In resident mode, check `systemctl --user status lilt.service` and `journalctl --user -u lilt.service` (or your compositor/XDG autostart logs).
 - **Shortcut appears to do nothing.** Confirm the desktop shortcut command is the absolute path printed by `./install.sh` and is unchanged between modes. A duplicate one-shot launch is deliberately ignored. If `lilt` starts `lilt-ui` but focus does not arrive, wait for the compositor to configure the fresh toplevel; GNOME decides placement and focus. Check `pgrep -a lilt-ui` for a stale or hidden resident, then stop it before retrying.
 - **Resident starts at login but does not see the right display or Flatpaks.** The user systemd manager must inherit `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, `XDG_DATA_DIRS`, `XDG_CONFIG_HOME` and related environment variables. Compare `systemctl --user show-environment | grep -E '^(WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_DATA_DIRS|XDG_DATA_HOME)='` with your login shell, then log out and back in after changing Flatpak integration. The unit is `PartOf=graphical-session.target`; enabling the unit does not replace a logout/login verification.
 - **An app does not launch.** The panel stays open with `Could not launch that application. Try again.` and writes the reason to stderr. If the message is `Could not start gio launch: ...`, install the GLib/GIO package containing `/usr/bin/gio` (`libglib2.0-bin` on Debian/Ubuntu, `glib2` on Fedora/Arch, `glib2-tools` on openSUSE). `DBusActivatable=true` entries are activated over the session bus with `gdbus` from the same package; if `gdbus` is missing or the session bus is unreachable, Lilt falls back to `gio launch`, and other D-Bus activation failures are reported under `gdbus activation failed: ...`. If a `Terminal=true` entry fails with a message mentioning a missing terminal, install/configure a terminal helper GIO recognizes, such as `xdg-terminal-exec` or the desktop's terminal setting; Lilt intentionally adds no terminal fallback. Stale or edited entries are revalidated before launch and may report `The application changed or is no longer available.`
