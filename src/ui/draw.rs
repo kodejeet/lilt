@@ -130,7 +130,7 @@ struct Palette {
 /// Midnight Glass palette for compositors with native backdrop blur enabled.
 const DARK_BLUR: Palette = Palette {
     bg: (20, 22, 48, 177),
-    header_bg: (23, 25, 52, 180),
+    header_bg: (20, 22, 48, 177),
     border_top: (250, 249, 255, 184),
     border_side_top: (239, 235, 255, 156),
     border_side_bot: (236, 232, 255, 138),
@@ -161,7 +161,7 @@ const DARK_BLUR: Palette = Palette {
 /// preserving crisp rim lighting, inner shadow and glass depth.
 const DARK_OPAQUE: Palette = Palette {
     bg: (28, 29, 77, 253),
-    header_bg: (31, 33, 79, 253),
+    header_bg: (28, 29, 77, 253),
     selected_row: (177, 134, 245, 51),
     selected_row_border: (230, 222, 255, 4),
     outer_shadow: (3, 3, 10, 76),
@@ -806,10 +806,6 @@ impl Renderer {
             palette,
         );
 
-        if !frame.light {
-            paint_reflection(pixmap, ox, oy, panel_w, panel_h, s, frame.blur);
-        }
-
         // Delicate inset horizontal divider separating the integrated search
         // bar from the result rows, paired with a 1px contact shadow below.
         let divider_pad = ox + (10.0 * s).round() as u32;
@@ -1207,75 +1203,6 @@ fn scale_alpha(color: Rgba, factor: f32) -> Rgba {
     (color.0, color.1, color.2, a)
 }
 
-/// Soft reflected light on the dark material. Use panel coordinates so the
-/// highlights stay in place as typing changes the number of visible rows.
-/// Native blur supplies most of the colour on capable compositors.
-fn paint_reflection(
-    pixmap: &mut PixmapMut<'_>,
-    ox: u32,
-    oy: u32,
-    width: u32,
-    height: u32,
-    scale: f32,
-    blur: bool,
-) {
-    let stride = pixmap.width() as usize;
-    let pixels = pixmap.data_mut().as_chunks_mut::<4>().0;
-    let inset = (8.0 * scale).ceil() as u32;
-    let spans = width.saturating_sub(2 * inset) / 16;
-    if spans == 0 {
-        return;
-    }
-    let left_edge = (width - spans * 16) / 2;
-    let right_edge = left_edge + spans * 16;
-    let strength = if blur { 0.32 } else { 1.0 };
-    let inv = 1.0 / scale;
-    for y in inset..height.saturating_sub(inset) {
-        // The inset excludes both the curved rim and the inner shadow, so
-        // the header or body beneath this scanline is a single solid colour.
-        let start = (oy + y) as usize * stride + (ox + left_edge) as usize;
-        let line = &mut pixels[start..start + spans as usize * 16];
-        let [r, g, b, a] = line[0];
-        let base = [r, g, b].map(u16::from);
-        let py = y as f32 * inv;
-        let edge = ((y.min(height - y) - inset) as f32 * inv / 30.0).min(1.0);
-        let sample = |x: u32| {
-            let px = x as f32 * inv;
-            let fade = ((x - left_edge).min(right_edge - x) as f32 * inv / 40.0).min(1.0);
-            let glow = |dx: f32, dy: f32| {
-                let d = (1.0 - dx * dx - dy * dy).max(0.0);
-                d * d * d * edge * fade * strength
-            };
-            let lilac = glow((px + 1.85 * py - 448.0) / 196.0, (py - 124.0) / 155.0);
-            let blue = glow((px - 316.0) / 280.0, (py - 136.0) / 225.0)
-                + glow((px - 94.0) / 136.0, (py - 235.0) / 135.0);
-            let add =
-                |channel: u8, light: f32| channel.saturating_add(light.round() as u8).min(a) as u16;
-            [
-                add(r, 64.0 * lilac + 2.0 * blue),
-                add(g, 64.0 * lilac + 5.0 * blue),
-                add(b, 92.0 * lilac + 49.0 * blue),
-            ]
-        };
-        // Interpolate 16 pixels at a time with the original alpha. No
-        // wallpaper read, second surface or retained full-frame cache.
-        let mut left = base;
-        for (i, span) in line.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let right = sample(left_edge + 16 * (i as u32 + 1));
-            if left != base || right != base {
-                for (j, pixel) in span.iter_mut().enumerate() {
-                    let t = j as u16;
-                    let mix = |c: usize| ((left[c] * (16 - t) + right[c] * t + 8) >> 4) as u8;
-                    *pixel = [mix(0), mix(1), mix(2), a];
-                }
-            }
-            left = right;
-        }
-    }
-}
-
-/// Composite the fill and rim over the local colour at each pixel, including
-/// the curved tips. Sampling the middle would flatten the reflection beneath it.
 #[allow(clippy::too_many_arguments)]
 fn paint_glass_pill(
     pixmap: &mut PixmapMut<'_>,
@@ -2055,17 +1982,15 @@ mod tests {
     }
 
     #[test]
-    fn reflection_survives_selection_without_changing_surface_opacity() {
+    fn panel_and_selection_have_uniform_tint() {
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
             let selected = render_case(scale, "", 7, 2, false);
             let plain = render_case(scale, "", 7, 0, false);
             let y = (130.0 * scale) as u32;
             let sample = |p: &Pixmap, x: f32| p.pixel((x * scale) as u32, y).unwrap();
-            let highlight = sample(&plain, 215.0);
-            let shade = sample(&plain, 390.0);
-            assert_eq!(highlight.alpha(), DARK_OPAQUE.bg.3);
-            assert_eq!(shade.alpha(), DARK_OPAQUE.bg.3);
-            assert!(highlight.blue() > shade.blue() + 40);
+            assert_eq!(sample(&plain, 215.0), sample(&plain, 390.0));
+            assert_eq!(sample(&selected, 215.0), sample(&selected, 390.0));
+            assert_eq!(sample(&plain, 215.0), premultiplied_rgba(DARK_OPAQUE.bg));
             for x in [215.0, 390.0] {
                 let expected = blend_over(sample(&plain, x), DARK_OPAQUE.selected_row);
                 assert!(pixel_close(sample(&selected, x), expected));
