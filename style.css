@@ -1,3 +1,18 @@
+/* ASCII subsets of Playfair Display. See assets/OFL.txt. */
+@font-face {
+  font-family: "Lilt Display";
+  src: url("assets/display-normal.woff") format("woff");
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Lilt Display";
+  font-style: italic;
+  font-weight: 700;
+  src: url("assets/display-italic.woff") format("woff");
+  font-display: swap;
+}
+
 :root {
   color-scheme: light;
   --paper: #ffecd3;
@@ -52,7 +67,7 @@ button svg, .arrow {
   position: absolute;
   inset: 0;
   z-index: -1;
-  background: var(--art) right 25% / cover no-repeat;
+  background: var(--art) 90% 25% / cover no-repeat;
 }
 
 header, .brand, nav, .github, .methods, .shortcut, footer, .dialog-head, .dialog-foot {
@@ -72,16 +87,17 @@ header {
 
 header a, .shortcut { text-decoration: none; }
 .brand {
-  gap: .18em;
+  font-family: "Lilt Display", "Times New Roman", serif;
+  gap: .22em;
   margin-right: auto;
   margin-left: -.04em;
   font-weight: 700;
-  font-size: clamp(2.9rem, 4.12vw, 6rem);
+  font-size: clamp(2.9rem, 3.82vw, 6rem);
   line-height: 1;
   letter-spacing: -.063em;
 }
 .brand img {
-  width: 1.02em;
+  width: 1.1em;
   height: auto;
   filter: drop-shadow(0 .06em .08em #53260529);
 }
@@ -100,21 +116,28 @@ main {
   grid-template-columns: 40.7fr 34.3fr 10.4fr;
   gap: 3.3vw;
   align-items: center;
-  padding-block: 2.5vw 3.2vw;
+  padding-block: 2.2vw 5.4vw;
 }
 
 .intro, .showcase { min-width: 0; }
 h1 {
   position: relative;
-  font-size: 8.52vw;
-  font-weight: 400;
-  line-height: .835;
-  letter-spacing: -.037em;
+  font-family: "Lilt Display", "Times New Roman", serif;
+  font-size: 7.84vw;
+  font-weight: 700;
+  line-height: .967;
+  letter-spacing: -.035em;
   margin-left: -.018em;
-  -webkit-text-stroke: .028em;
+  top: -.04em;
+  -webkit-text-stroke: .004em;
 }
 h1 span, h1 em { display: block; white-space: nowrap; }
-h1 em { letter-spacing: -.031em; }
+h1 em {
+  font-size: .97em;
+  letter-spacing: -.035em;
+  word-spacing: -.02em;
+  -webkit-text-stroke: .006em;
+}
 h1::after {
   content: "";
   position: absolute;
@@ -122,14 +145,14 @@ h1::after {
   width: 84%;
   aspect-ratio: 580/60;
   left: .015em;
-  top: 98%;
+  top: 101%;
   background: url("assets/stroke.svg") center / contain no-repeat;
 }
 .tagline {
   font-size: clamp(1.25rem, 1.92vw, 3rem);
   line-height: 1.22;
   letter-spacing: -.014em;
-  margin: 4.78vw 0 3.25vw;
+  margin: 5vw 0 3.25vw;
   -webkit-text-stroke: .012em;
 }
 
@@ -139,7 +162,7 @@ h1::after {
   align-items: center;
   position: relative;
   gap: .65em;
-  padding: .55em .58em .55em 1.25em;
+  padding: .5em .5em .5em 1em;
   color: #fffbf5;
   background: #150f0c;
   border: 1px solid #eee0c52b;
@@ -162,7 +185,7 @@ code {
   min-width: 0;
   line-height: 1.5;
   white-space: pre-wrap;
-  letter-spacing: -.012em;
+  letter-spacing: -.035em;
 }
 .copy {
   display: grid;
@@ -350,32 +373,34 @@ html:has(dialog[open]) { overflow: hidden; }
   .theme::before, .arrow, kbd { transition: transform .18s ease, box-shadow .18s ease; }
 }
 
-@media (max-aspect-ratio: 3/2) {
-  .scene::before {
-    background-size: 110% auto;
-    background-position: right bottom;
-    mask-image: linear-gradient(transparent, black 14%);
-  }
-}
 
 @media (max-width: 1280px) {
   main { grid-template-columns: 45fr 38fr 3fr; gap: 3vw; }
-  h1 { font-size: 9.2vw; }
+  h1 { font-size: 8.64vw; }
   .intro .command { font-size: max(.82rem, 1.075vw); }
   .showcase { transform: translateY(-2.5vw); }
 }
 
+@media (max-width: 1280px), (max-aspect-ratio: 8/5) {
+  .theme { justify-self: start; }
+}
+@media (min-width: 861px) and (min-aspect-ratio: 1/1) and (max-aspect-ratio: 3/2) {
+  .scene::before {
+    background-position: 79% 25%;
+    mask-image: linear-gradient(90deg, #000a 40%, #000 56%);
+  }
+}
 @media (max-width: 1180px) {
-  .intro .command code { text-wrap: balance; }
+  .intro .command code, dialog .command code { text-wrap: balance; }
 }
 
 @media (max-width: 860px), (max-aspect-ratio: 1/1) {
   :root { --gutter: 6vw; }
   .scene::before {
     top: auto;
-    height: min(100%, 45rem, 122vw);
+    height: min(100%, 38rem, 118vw);
     background-size: auto 100%;
-    background-position: 96% bottom;
+    background-position: right bottom;
     mask-image: linear-gradient(transparent, black 12%);
   }
   main {
@@ -386,11 +411,13 @@ html:has(dialog[open]) { overflow: hidden; }
     gap: clamp(2rem, 6vw, 4rem);
   }
   .intro { width: min(100%, 36rem); }
-  h1 { font-size: min(19.5vw, 7.6rem); }
+  h1 { font-size: min(17.9vw, 7.1rem); }
   h1::after { width: 94%; }
-  .tagline { margin: min(11vw, 4.3rem) 0 1.5rem; font-size: clamp(1.28rem, 4.5vw, 1.72rem); }
+  .tagline { text-wrap: balance; margin: min(12vw, 4.3rem) 0 1.5rem; font-size: clamp(1.28rem, 4.5vw, 1.72rem); }
   .methods { margin-top: 1.15rem; }
   .showcase { width: min(100%, 32rem); transform: none; gap: 1.3rem; }
+  .shortcut { color: white; text-shadow: 0 1px 4px #151520; }
+  kbd { text-shadow: none; }
   .preview { box-shadow: 0 .45rem 1rem #1613223d, 0 1.25rem 2rem -.5rem #18142385; }
 }
 
@@ -416,12 +443,12 @@ html:has(dialog[open]) { overflow: hidden; }
   nav a { padding: .7rem 1.1rem; }
   .menu[aria-expanded="false"] + nav { display: none; }
   .intro .command { font-size: .875rem; padding-left: .85em; gap: .55em; }
-  .shortcut { color: white; text-shadow: 0 1px 4px #151520; }
-  kbd { text-shadow: none; }
+  .methods { padding-block: .45em .15em; margin-top: .65rem; }
 }
 
 @media (max-width: 365px) {
   .intro .command { font-size: .8rem; }
   .prompt { display: none; }
+  dialog .command { font-size: .8rem; }
   footer { gap: 1rem; }
 }

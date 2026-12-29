@@ -27,6 +27,8 @@
       }
     } catch { /* Storage can be disabled. */ }
   </script>
+  <link rel="preload" href="assets/display-normal.woff" as="font" type="font/woff" crossorigin>
+  <link rel="preload" href="assets/display-italic.woff" as="font" type="font/woff" crossorigin>
   <link rel="stylesheet" href="style.css">
   <script defer src="site.js"></script>
   <noscript>
@@ -76,7 +78,7 @@
         <p class="tagline">A fast, quiet launcher for your Linux desktop.</p>
         <div class="command">
           <span class="prompt" aria-hidden="true">$</span>
-          <code>curl -fsSL https://kodejeet.github.io/lilt/install | bash</code>
+          <code>curl -fsSL https://<wbr>kodejeet.<wbr>github.io/<wbr>lilt/install | bash</code>
           <button type="button" class="copy" aria-label="Copy install command">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <rect x="9" y="9" width="13" height="13" rx="3"/>
@@ -135,7 +137,7 @@ brew install kodejeet/tap/lilt</code>
     <p>Homebrew 7 and later require the trust command.</p>
     <h3>wget</h3>
     <div class="command">
-      <code>wget -nv -O- https://kodejeet.github.io/lilt/install | bash</code>
+      <code>wget -nv -O- https://<wbr>kodejeet.<wbr>github.io/<wbr>lilt/install | bash</code>
       <button type="button" class="copy" aria-label="Copy wget command"></button>
       <span class="feedback" role="status"></span>
     </div>
