@@ -93,8 +93,8 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: clamp(1rem, 3.1dvh, 2.05rem);
-      padding: clamp(1rem, 3dvh, 2rem) clamp(1rem, 4vw, 1.75rem) 0.5rem;
+      gap: clamp(0.65rem, 2.2dvh, 1.45rem);
+      padding: clamp(0.9rem, 2.8dvh, 1.85rem) clamp(1rem, 4vw, 1.75rem) 0.35rem;
       inline-size: 100%;
       max-inline-size: 56rem;
       margin-inline: auto;
@@ -170,8 +170,8 @@
 
     .preview picture {
       display: block;
-      inline-size: min(100%, 480px, calc(45dvh * 480 / 304));
-      aspect-ratio: 480 / 304;
+      inline-size: min(100%, 540px, calc(51dvh * 540 / 363));
+      aspect-ratio: 540 / 363;
       line-height: 0;
     }
 
@@ -179,11 +179,7 @@
       display: block;
       inline-size: 100%;
       block-size: auto;
-      aspect-ratio: 480 / 304;
-      border-radius: var(--radius);
-      filter:
-        drop-shadow(0 24px 40px rgba(42, 26, 18, 0.2))
-        drop-shadow(0 6px 14px rgba(42, 26, 18, 0.1));
+      aspect-ratio: 540 / 363;
     }
 
     .install {
@@ -543,7 +539,7 @@
     <figure class="preview">
       <picture>
         <source srcset="assets/demo.webp" type="image/webp">
-        <img src="assets/demo.gif" width="480" height="304" alt="Lilt searching and filtering applications across dark and light frosted glass themes" decoding="async" fetchpriority="high">
+        <img src="assets/demo.gif" width="540" height="363" alt="Lilt searching and filtering applications across dark and light frosted glass themes" decoding="async" fetchpriority="high">
       </picture>
     </figure>
 
