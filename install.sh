@@ -532,8 +532,8 @@ check_startup_files() {
 # Download only the pinned application source and packaging data. No second
 # installer is run. Keep the temporary build separate from any local checkout.
 download_source() {
-    local commit=711b4cec47daa9b9b2ed098845d4124c32b2a2ac
-    local digest=fffcb7a9de00a397815c0f0c432f894b83980035371231942a96db3b1bed72fe
+    local commit=f47d52dfd5cbfc6fb6bcaf6fd2b44b1aeabbbbf3
+    local digest=59e68a73d0c9091ae1b393aaf491165178c8eb43160a38b7d3cb9c65b820defa
     local url="https://github.com/kodejeet/lilt/archive/$commit.tar.gz"
     local tool
     for tool in tar gzip sha256sum; do
