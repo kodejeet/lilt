@@ -29,6 +29,19 @@
   </script>
   <link rel="stylesheet" href="style.css">
   <script defer src="site.js"></script>
+  <noscript>
+    <style>
+      .copy, .menu, .menu[aria-expanded="false"] { display: none; }
+      header { flex-wrap: wrap; }
+      .menu[aria-expanded="false"] + nav {
+        display: flex; position: static; flex-wrap: wrap; order: 1;
+        gap: 1rem; background: none; box-shadow: none; border: 0; padding: 0;
+      }
+      nav a { padding: 0; }
+      #privacy-dialog:target { display: block; position: static; margin: 1rem auto; }
+      .dialog-close { display: none; }
+    </style>
+  </noscript>
 </head>
 <body>
   <div class="scene">
@@ -73,7 +86,7 @@
           </button>
           <span class="feedback" role="status"></span>
         </div>
-        <a class="methods" href="https://github.com/kodejeet/lilt#quick-start" data-dialog="install-dialog">
+        <a class="methods" aria-haspopup="dialog" href="https://github.com/kodejeet/lilt#quick-start" data-dialog="install-dialog">
           Other install methods
           <svg class="arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg>
         </a>
@@ -99,7 +112,7 @@
     </main>
   </div>
   <footer>
-    <a href="#privacy" data-dialog="privacy-dialog">Privacy</a>
+    <a href="#privacy" aria-haspopup="dialog" data-dialog="privacy-dialog">Privacy</a>
     <a href="https://github.com/kodejeet/lilt/blob/main/THIRD_PARTY_NOTICES.md">Notices</a>
     <a href="https://github.com/kodejeet/lilt/blob/main/LICENSE">MIT License</a>
   </footer>
