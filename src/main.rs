@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 fn usage() {
     println!(
-        "Usage: lilt [--resident]\n  --resident  Start hidden and keep the application index in memory"
+        "Usage: lilt [--resident] [--version]\n  --resident  Start hidden and keep the application index in memory\n  --version   Print the version and exit"
     );
 }
 
@@ -18,12 +18,17 @@ fn main() -> ExitCode {
             usage();
             return ExitCode::SUCCESS;
         }
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("lilt-ui {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         _ => {
-            eprintln!("Usage: lilt [--resident]");
+            eprintln!("Usage: lilt [--resident] [--version]");
             return ExitCode::FAILURE;
         }
     };
-    match ui::run(resident, config::row_count()) {
+    let settings = config::load();
+    match ui::run(resident, settings.rows, settings.external_blur) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Lilt: {error}");

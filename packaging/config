@@ -1,2 +1,7 @@
 # Number of visible applications. Choose 6, 7 or 8.
 results=7
+
+# Use the translucent Midnight Glass tint when an external compositor rule or
+# GNOME extension blurs Lilt without advertising ext_background_effect_v1.
+# Set to true or false. LILT_EXTERNAL_BLUR=1 or 0 overrides this setting.
+# external_blur=false

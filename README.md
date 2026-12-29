@@ -13,7 +13,8 @@
   <a href="#quick-start">Install</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#compatibility">Wayland &amp; X11</a> ·
-  <a href="./docs/benchmarks.md">Benchmarks</a>
+  <a href="./docs/benchmarks.md">Benchmarks</a> ·
+  <a href="https://kodejeet.github.io/lilt/">Site</a>
 </p>
 
 <p align="center">
@@ -25,13 +26,13 @@
 On Linux, install [stable Rust](https://rustup.rs/) and the [build dependencies](#linux-distribution-packages) for your distribution. On Ubuntu or Debian, run `sudo apt install build-essential pkg-config binutils libxkbcommon-dev xkb-data`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash
+curl -fsSL https://kodejeet.github.io/lilt/install | bash
 ```
 
 <details>
 <summary><h3><strong>VERIFY BEFORE INSTALLING</strong></h3></summary>
 
-Review the installer with Bashka and follow its prompts.
+`https://kodejeet.github.io/lilt/install` is a thin wrapper that downloads and runs `https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh`. Review the installer directly with Bashka and follow its prompts.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bashka
@@ -80,7 +81,7 @@ Run `lilt` to open the launcher. Use `command -v lilt` to get the path for your 
 Use the same prerequisites as the curl installer. This works without curl.
 
 ```sh
-wget -nv -O- https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash
+wget -nv -O- https://kodejeet.github.io/lilt/install | bash
 ```
 
 #### Build from a checkout
@@ -117,6 +118,66 @@ Type an app name or abbreviation. Exact matches come first. Lilt uses successful
 
 Top-row and keypad digits work. Unavailable slots and repeated launch keys are ignored. Hover to select a result. Right-click, middle-click and scrolling are ignored. See [input and accessibility limits](docs/engineering.md#accessibility-pointer-and-text-limitations).
 
+## Per-user installation and Alt+Space
+
+If you installed with curl or wget, repeat the command to upgrade when the pinned snapshot changes. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
+
+From a checkout or unpacked portable tarball, use the local installer.
+
+```sh
+./install.sh --check       # inspect arch, libc, distro hints, service manager, and deps (no writes)
+./install.sh --check --source target/portable  # validate both binaries without writing
+./install.sh --dry-run     # preview installation and ownership checks
+./install.sh               # install to ~/.local (or unpack the tarball and run ./install.sh)
+./install.sh --prefix DIR  # install under a custom prefix
+./install.sh --rollback    # restore the previous upgrade snapshot (keeps config and history)
+```
+
+Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It explains why it skips an incompatible or outdated build and shows which binaries it uses. A checkout builds from source if no suitable pair is available. Use `--source DIR` to require a particular pair. If that pair fails validation, installation stops.
+
+The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings and SQLite history survive upgrades, rollback and ordinary removal.
+
+The Breakout icon ships in 13 PNG sizes from 16 to 512 pixels. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
+
+The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected. Spaces in binary paths are supported. For `--with-service`, choose a binary directory without apostrophes because systemd rejects them in executable paths.
+
+If your compositor or a GNOME extension blurs Lilt without advertising `ext_background_effect_v1`, add `external_blur=true` to `${XDG_CONFIG_HOME:-$HOME/.config}/lilt/config` (or override it at launch with `LILT_EXTERNAL_BLUR=1` / `0`).
+
+### GNOME
+
+1. Open **Settings → Keyboard → View and Customize Shortcuts**.
+2. Under **Windows**, clear or reassign **Activate the window menu** if it owns **Alt+Space**.
+3. Under **Custom Shortcuts**, add **Lilt**. Use the absolute command printed by the installer, or run `command -v lilt` for Homebrew. Quote the full path if it contains spaces.
+4. Assign **Alt+Space**. Keep the command the same in both modes.
+
+See [GNOME's shortcut instructions](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html). Lilt has no global keyboard listener. GNOME decides the final window placement and whether to give it focus. Each presentation creates a fresh xdg toplevel so Mutter treats it as a new window; the [Wayland design notes](docs/engineering.md#window-management) explain why exact centering and guaranteed activation cannot be promised.
+
+### KDE Plasma, Sway, Hyprland and Niri
+
+Bind the **dispatcher** once, in the compositor or desktop settings. Replace `lilt` with the absolute path printed by the installer if the session cannot find it. Reassign an existing Alt+Space binding first, such as KRunner on Plasma.
+
+| Desktop or config | Alt+Space binding |
+| --- | --- |
+| KDE Plasma | In System Settings → Keyboard → Shortcuts, add a command for the installed `lilt` executable and assign Alt+Space. |
+| Sway config | `bindsym Mod1+space exec lilt` |
+| [Hyprland Lua](https://wiki.hypr.land/configuring/core/binds/) | `hl.bind("ALT + SPACE", hl.dsp.exec_cmd("lilt"))` |
+| Hyprland legacy `hyprland.conf` | `bind = ALT, SPACE, exec, lilt` |
+| [Niri config.kdl](https://niri-wm.github.io/niri/Configuration%3A-Key-Bindings.html) | Inside `binds { … }`, add `Alt+Space { spawn "lilt"; }` |
+
+Layer Shell requests a centered overlay with keyboard focus while visible. Its namespace is `lilt`. It reserves no desktop space. **Esc** dismisses it even if clicking outside leaves keyboard focus on the overlay.
+
+Set `LILT_WAYLAND_SHELL=xdg` for a regular window or `LILT_WAYLAND_SHELL=layer` to require Layer Shell. The default is `auto`. Set the variable on the UI process at startup. If using a resident, set it in the resident’s environment and restart that process. A shortcut cannot change the running resident’s backend.
+
+### X11 sessions (i3, Openbox, XFCE, KDE X11, Cinnamon and MATE)
+
+Bind `lilt` to Alt+Space (or your preferred hotkey) in your window manager or desktop settings:
+
+- **i3:** `bindsym Mod1+space exec --no-startup-id lilt`
+- **Openbox (`rc.xml`):** `<keybind key="A-space"><action name="Execute"><command>lilt</command></action></keybind>`
+- **XFCE / KDE X11 / Cinnamon / MATE:** Add a custom keyboard shortcut running the installed `lilt` binary.
+
+By default (`LILT_BACKEND=auto`), Lilt prefers native Wayland when available and falls back to X11. Force a backend with `LILT_BACKEND=x11` or `LILT_BACKEND=wayland`. On X11, scale is read from `LILT_SCALE`, `GDK_SCALE`, `QT_SCALE_FACTOR`, or root `RESOURCE_MANAGER` `Xft.dpi`. Run `./scripts/test-x11.sh` (with optional `LILT_X11_WM=openbox|i3|xfwm4|marco|muffin|kwin_x11`) to exercise the X11 backend in a private `Xvfb` display.
+
 ## Compatibility
 
 **0.1.0 development tree · x86-64 Linux · Wayland & X11**
@@ -132,7 +193,7 @@ The table combines earlier live desktop checks with isolated reruns. See the [ve
 | Linux Mint 22 | Official `linuxmintd/mint22-amd64` container passed portable pair lifecycle (`glibc 2.39`). |
 | Pop!_OS, EndeavourOS | No official Docker Hub images; Ubuntu-based and Arch-based derivatives covered via Ubuntu 22.04/24.04/26.04 and Arch Linux. |
 | Gentoo (stage3) | `PARTIAL`: `gentoo/stage3` detected `glibc 2.43` and `openrc` and loaded `lilt --help`; minimal stage3 lacks `libxkbcommon.so.0`. |
-| Alpine Linux (musl), Void Linux (musl & glibc) | Native musl build (`packaging/musl.Dockerfile`, 324,216 B + 3,056,528 B, `/lib/ld-musl-x86_64.so.1`, no `DT_RELR`, no glibc symbols) passed installer (`apk`/`xbps`, OpenRC/runit detection, `--with-autostart`), `uninstall.sh`, and Alpine Xvfb launch without `gio`/`gdbus`. Void glibc also passed with the portable glibc 2.34 pair (`glibc 2.41`). |
+| Alpine Linux (musl), Void Linux (musl & glibc) | Native musl build (`packaging/musl.Dockerfile`, 324,216 B + 3,056,528 B, `/lib/ld-musl-x86_64.so.1`, no `DT_RELR`, no glibc symbols) passed installer (`apk`/`xbps`, OpenRC/runit detection, `--with-autostart`), `uninstall.sh`, and Alpine Xvfb launch without `gio`/`gdbus`. Minimal Alpine needs `libgcc` for `libgcc_s.so.1` with the dynamic musl build. Void glibc also passed with the portable glibc 2.34 pair (`glibc 2.41`). |
 | NixOS & Fedora Silverblue | `flake.nix` (`nix build .#lilt`, `.#lilt-wayland-only`, `nix flake check`, `nix develop`) passed on `nixos/nix` (verified at `52fb6e2`). Installer detects `/run/ostree-booted` on simulated Fedora Silverblue (`PARTIAL`; full Silverblue image untested). |
 | Wayland (10/10 compositors) | `scripts/test-matrix-wayland.sh` passed real runtime checks (auto role selection, forced xdg-shell fallback, live portable resident `memfd:smithay`) on **Mutter 51.2** (`xdg`), **KWin 6.8.4** (`layer`), **Hyprland 0.57.2** (`layer`, nested in Mutter with `/dev/dri/renderD128`), **Sway 1.12** (`layer`), **Niri 26.04** (`layer`), **Wayfire 0.11** (`layer`), **River (`river-classic 0.3.18`)** (`layer`), **Labwc 0.20.3** (`layer`), **Weston 16.0.93** (`xdg`), and **COSMIC (`cosmic-comp 1.0.0`)** (`layer`). 7 of 10 (Hyprland, Sway, Niri, Wayfire, River, Labwc, COSMIC) also launched `Terminal.desktop` via `wtype`. Non-monolithic `river 0.5.2` requires a separate WM binding `river_layer_shell_v1`. |
 | X11 (10/10 DEs/WMs + Xvfb/Xwayland) | `scripts/test-matrix-x11.sh` (reusing `scripts/test-x11.sh`) passed with the portable pair and a running window manager on **KDE Plasma (`kwin_x11`)**, **GNOME Xorg (`gnome-shell --x11` on Debian 12)**, **XFCE (`xfwm4` composited & non-composited)**, **Cinnamon (`muffin`)**, **MATE (`marco`)**, **i3**, **Openbox**, **AwesomeWM**, **bspwm**, and **DWM** (with `Alt+1`/`Alt+2` skipped on `dwm` due to its default `Mod1+digit` tag binding), plus bare Xvfb and an earlier live Xwayland check. |
@@ -267,64 +328,6 @@ Build reproducible artifacts from the portable binary pair (see [Portable x86-64
 
 None of the packages automatically modify desktop shortcuts, enable user services, or touch user configuration or SQLite launch history.
 
-## Per-user installation and Alt+Space
-
-If you installed with curl or wget, repeat the command to upgrade when the pinned snapshot changes. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
-
-From a checkout or unpacked portable tarball, use the local installer.
-
-```sh
-./install.sh --check       # inspect arch, libc, distro hints, service manager, and deps (no writes)
-./install.sh --check --source target/portable  # validate both binaries without writing
-./install.sh --dry-run     # preview installation and ownership checks
-./install.sh               # install to ~/.local (or unpack the tarball and run ./install.sh)
-./install.sh --prefix DIR  # install under a custom prefix
-./install.sh --rollback    # restore the previous upgrade snapshot (keeps config and history)
-```
-
-Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It explains why it skips an incompatible or outdated build and shows which binaries it uses. A checkout builds from source if no suitable pair is available. Use `--source DIR` to require a particular pair. If that pair fails validation, installation stops.
-
-The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings and SQLite history survive upgrades, rollback and ordinary removal.
-
-The Breakout icon ships in 13 PNG sizes from 16 to 512 pixels. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
-
-The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected. Spaces in binary paths are supported. For `--with-service`, choose a binary directory without apostrophes because systemd rejects them in executable paths.
-
-### GNOME
-
-1. Open **Settings → Keyboard → View and Customize Shortcuts**.
-2. Under **Windows**, clear or reassign **Activate the window menu** if it owns **Alt+Space**.
-3. Under **Custom Shortcuts**, add **Lilt**. Use the absolute command printed by the installer, or run `command -v lilt` for Homebrew. Quote the full path if it contains spaces.
-4. Assign **Alt+Space**. Keep the command the same in both modes.
-
-See [GNOME's shortcut instructions](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html). Lilt has no global keyboard listener. GNOME decides the final window placement and whether to give it focus. Each presentation creates a fresh xdg toplevel so Mutter treats it as a new window; the [Wayland design notes](docs/engineering.md#window-management) explain why exact centering and guaranteed activation cannot be promised.
-
-### KDE Plasma, Sway, Hyprland and Niri
-
-Bind the **dispatcher** once, in the compositor or desktop settings. Replace `lilt` with the absolute path printed by the installer if the session cannot find it. Reassign an existing Alt+Space binding first, such as KRunner on Plasma.
-
-| Desktop or config | Alt+Space binding |
-| --- | --- |
-| KDE Plasma | In System Settings → Keyboard → Shortcuts, add a command for the installed `lilt` executable and assign Alt+Space. |
-| Sway config | `bindsym Mod1+space exec lilt` |
-| [Hyprland Lua](https://wiki.hypr.land/configuring/core/binds/) | `hl.bind("ALT + SPACE", hl.dsp.exec_cmd("lilt"))` |
-| Hyprland legacy `hyprland.conf` | `bind = ALT, SPACE, exec, lilt` |
-| [Niri config.kdl](https://niri-wm.github.io/niri/Configuration%3A-Key-Bindings.html) | Inside `binds { … }`, add `Alt+Space { spawn "lilt"; }` |
-
-Layer Shell requests a centered overlay with keyboard focus while visible. Its namespace is `lilt`. It reserves no desktop space. **Esc** dismisses it even if clicking outside leaves keyboard focus on the overlay.
-
-Set `LILT_WAYLAND_SHELL=xdg` for a regular window or `LILT_WAYLAND_SHELL=layer` to require Layer Shell. The default is `auto`. Set the variable on the UI process at startup. If using a resident, set it in the resident’s environment and restart that process. A shortcut cannot change the running resident’s backend.
-
-### X11 sessions (i3, Openbox, XFCE, KDE X11, Cinnamon and MATE)
-
-Bind `lilt` to Alt+Space (or your preferred hotkey) in your window manager or desktop settings:
-
-- **i3:** `bindsym Mod1+space exec --no-startup-id lilt`
-- **Openbox (`rc.xml`):** `<keybind key="A-space"><action name="Execute"><command>lilt</command></action></keybind>`
-- **XFCE / KDE X11 / Cinnamon / MATE:** Add a custom keyboard shortcut running the installed `lilt` binary.
-
-By default (`LILT_BACKEND=auto`), Lilt prefers native Wayland when available and falls back to X11. Force a backend with `LILT_BACKEND=x11` or `LILT_BACKEND=wayland`. On X11, scale is read from `LILT_SCALE`, `GDK_SCALE`, `QT_SCALE_FACTOR`, or root `RESOURCE_MANAGER` `Xft.dpi`. Run `./scripts/test-x11.sh` (with optional `LILT_X11_WM=openbox|i3|xfwm4|marco|muffin|kwin_x11`) to exercise the X11 backend in a private `Xvfb` display.
-
 ## Optional resident mode
 
 Without a resident, each `lilt` invocation exits when the UI is dismissed or after launching an application. For a warm session, either run `~/.local/bin/lilt --resident` in a terminal and leave it open, or install the optional unit. Start with no existing Lilt UI instance. The resident starts hidden and accepts normal `lilt` invocations on the session bus. Stop a foreground resident with Ctrl+C.
@@ -359,7 +362,7 @@ From a checkout or unpacked portable tarball, choose **one** command.
 For a curl installation, run the command below. Append `--purge` to also delete user data. With wget, use the same `bash -s -- --uninstall` arguments.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://kodejeet.github.io/lilt/install | bash -s -- --uninstall
 ```
 
 Lilt stops and disables its managed user service when needed, removes its binaries, desktop entry, icons and optional startup files, then reports what it removed and kept. Use the same destination options you used for installation, such as `--prefix DIR`. You can also purge after a regular uninstall.
@@ -387,7 +390,7 @@ Edited startup entries, modified executables or icons and package-owned files bl
 - **Shaping and fallback coverage.** Automatic fallback covers missing glyphs from up to six common system fallback fonts (read-only mapped; primary font metrics and glyph shapes stay unchanged), but it is not a full fontconfig lookup and does not provide HarfBuzz shaping or complex-script reordering. Install a font covering your scripts or set `LILT_FONT`; CJK fallback requires a CJK system font such as Noto Sans CJK or Droid Sans Fallback.
 - **Wayland coverage.** Live Wayland testing is on GNOME 50.1/Mutter; fractional scales 100/125/150/175/200% are automated in headless Mutter, and `scripts/test-matrix.sh` automates mixed-DPI multi-monitor placement, monitor hotplug, runtime scale changes, overview/workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch in a private headless GNOME Shell 50 session. See the [compatibility table](#compatibility) for compositor coverage. A real GNOME logout/login remains a manual check.
 - **Launch and service.** `gio launch` handles desktop launch semantics including `Terminal=true`. Without `gio`, Lilt uses the direct launch path described above. For valid `DBusActivatable=true` entries, `gdbus` keeps the session-bus connection open until `org.freedesktop.Application.Activate` returns, avoiding lost activation calls; missing `gdbus` or connection failures fall back to `gio launch`. The D-Bus service's missing-bus, malformed/rejected-auth bus, activation, duplicate-resident and error behavior is covered by `scripts/test-dbus.sh` and fake-bus tests, while a real GNOME logout/login is a manual session check.
-- **Deferred to post-stable beta.** Versioning/changelogs/release notes, publishing release artifacts and system-accent/GTK theme integration remain deferred as tracked in [todos.md](todos.md); the fixed dark and light palettes, pointer support, licensing and third-party notices are present (`LICENSE`, `THIRD_PARTY_NOTICES.md`), along with CI, font fallback, the SVG worker cap, the dedicated D-Bus suite, the Wayland session matrix, the 500–1,000-cycle lifecycle soak (`scripts/soak.sh`) and parser property tests; the offscreen `render_soak` remains a separate rendering stress test.
+- **Deferred to post-stable beta.** Tags, release notes publishing, published release artifacts and system-accent/GTK theme integration remain deferred as tracked in [todos.md](todos.md) (see [CHANGELOG.md](CHANGELOG.md) for unreleased changes); the fixed dark and light palettes, pointer support, `--version`, licensing and third-party notices are present (`LICENSE`, `THIRD_PARTY_NOTICES.md`), along with CI, font fallback, the SVG worker cap, the dedicated D-Bus suite, the Wayland session matrix, the 500–1,000-cycle lifecycle soak (`scripts/soak.sh`) and parser property tests; the offscreen `render_soak` remains a separate rendering stress test.
 
 ## Architecture
 

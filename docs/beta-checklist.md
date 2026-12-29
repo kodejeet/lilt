@@ -79,7 +79,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 ## 6. Packaging and release readiness
 
 - [x] Choose and add a [LICENSE](../LICENSE) (MIT) and [third-party notices](../THIRD_PARTY_NOTICES.md) covering all 74 locked Rust crates and bundled SQLite 3.55.0
-- [ ] Add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1` (deferred; no tag was created)
+- [x] Add `--version` and [CHANGELOG.md](../CHANGELOG.md) with known limitations (no git tag or GitHub Release created)
 - [x] Test fresh-install failure, upgrade, rollback, uninstall and protection of changed config, startup files and binaries.
 - [x] Reject missing or inconsistent matrix evidence. Verify both GNU and musl installer inputs with `readelf`.
 - [ ] Publish checksummed source/binary release artifacts, or a `.deb` if broader testing is wanted (deferred; nothing was published)
@@ -94,7 +94,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 
 ## Explicitly deferred to post-stable beta
 
-- `--version`, changelog, release notes and version/tag scheme
+- Git tag / versioned release notes scheme (no release created)
 - Checksummed source/binary release artifacts or a `.deb`
 - System accent / GTK theme integration (the fixed dark and light palettes are implemented)
 
