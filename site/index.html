@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f5ede0">
+  <title>Lilt — Two keys. Every app. Any Linux.</title>
+  <meta name="description" content="Two keys. Every app. Any Linux. One fast, quiet app launcher for every Linux desktop.">
+  <link rel="canonical" href="https://kodejeet.github.io/lilt/">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="192x192" href="assets/icon-192.png">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Lilt">
+  <meta property="og:description" content="Two keys. Every app. Any Linux. One fast, quiet app launcher for every Linux desktop.">
+  <meta property="og:url" content="https://kodejeet.github.io/lilt/">
+  <meta property="og:image" content="https://kodejeet.github.io/lilt/assets/icon-256.png">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Lilt">
+  <meta name="twitter:description" content="Two keys. Every app. Any Linux. One fast, quiet app launcher for every Linux desktop.">
+  <meta name="twitter:image" content="https://kodejeet.github.io/lilt/assets/icon-256.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,SOFT,WONK,wght@9..144,0..100,0..1,600..700&family=Geist+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f5ede0;
+      --bg-glow: #fdf9f1;
+      --bg-edge: #e9dac2;
+      --ink: #1b1411;
+      --ink-muted: #523e35;
+      --ink-soft: #6c5347;
+      --accent: #b83208;
+      --accent-amber: #f7be2b;
+      --line: rgba(70, 48, 43, 0.16);
+      --cmd-bg: #211814;
+      --cmd-ink: #f8f1e5;
+      --cmd-border: rgba(255, 224, 150, 0.16);
+      --dialog-bg: #fbf6ec;
+      --radius: 14px;
+      --font-display: 'Fraunces', Georgia, 'Times New Roman', serif;
+      --font-body: 'Instrument Sans', ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --font-mono: 'Geist Mono', 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+      --in-oklab: ;
+    }
+
+    @supports (background: radial-gradient(in oklab, white, black)) {
+      :root {
+        --in-oklab: in oklab;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      font-size: 100%;
+      background-color: var(--bg);
+      color: var(--ink);
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-body);
+      line-height: 1.5;
+      text-align: start;
+      color: var(--ink);
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(ellipse 56% 42% at 50% 45% var(--in-oklab), rgba(255, 198, 28, 0.17), rgba(239, 66, 17, 0.04) 55%, transparent 78%),
+        radial-gradient(ellipse 80% 72% at 50% 38% var(--in-oklab), var(--bg-glow) 0%, var(--bg) 56%, var(--bg-edge) 100%);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 1fr auto;
+      block-size: 100dvh;
+      min-block-size: 100dvh;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    @media (max-height: 610px), (max-width: 359px) {
+      body {
+        block-size: auto;
+        overflow-y: auto;
+      }
+    }
+
+    .stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: clamp(0.65rem, 2.2dvh, 1.45rem);
+      padding: clamp(0.9rem, 2.8dvh, 1.85rem) clamp(1rem, 4vw, 1.75rem) 0.35rem;
+      inline-size: 100%;
+      max-inline-size: 56rem;
+      margin-inline: auto;
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+
+    .hero {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 0.42rem;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.85rem;
+    }
+
+    .app-icon {
+      inline-size: clamp(2.9rem, 2.45rem + 1.4vw, 3.7rem);
+      block-size: auto;
+      aspect-ratio: 1;
+      display: block;
+      filter:
+        drop-shadow(0 8px 16px rgba(120, 62, 10, 0.22))
+        drop-shadow(0 2px 4px rgba(56, 36, 22, 0.14));
+      user-select: none;
+    }
+
+    h1 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-variation-settings: "opsz" 144, "SOFT" 70, "WONK" 0;
+      font-size: clamp(2.65rem, 2.1rem + 2.1vw, 3.75rem);
+      font-weight: 600;
+      line-height: 0.96;
+      letter-spacing: -0.032em;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+
+    .tagline {
+      margin: 0.28rem 0 0;
+      font-family: var(--font-body);
+      font-size: clamp(1.02rem, 0.92rem + 0.42vw, 1.24rem);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.3;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+
+    .sub {
+      margin: 0;
+      font-size: clamp(0.84rem, 0.8rem + 0.18vw, 0.93rem);
+      font-weight: 400;
+      letter-spacing: -0.005em;
+      line-height: 1.35;
+      color: var(--ink-soft);
+      text-wrap: balance;
+    }
+
+    .preview {
+      margin: 0;
+      display: flex;
+      justify-content: center;
+      inline-size: 100%;
+    }
+
+    .preview picture {
+      display: block;
+      inline-size: min(100%, 540px, calc(51dvh * 540 / 363));
+      aspect-ratio: 540 / 363;
+      line-height: 0;
+    }
+
+    .preview img {
+      display: block;
+      inline-size: 100%;
+      block-size: auto;
+      aspect-ratio: 540 / 363;
+    }
+
+    .install {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      inline-size: fit-content;
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      padding: 0.48rem 0.48rem 0.48rem 1.15rem;
+      background-color: var(--cmd-bg);
+      color: var(--cmd-ink);
+      border: 1px solid var(--cmd-border);
+      border-radius: var(--radius);
+      box-shadow:
+        0 18px 32px -18px rgba(36, 22, 14, 0.44),
+        0 4px 10px -4px rgba(36, 22, 14, 0.2),
+        inset 0 1px 0 rgba(255, 244, 220, 0.08);
+    }
+
+    .prompt {
+      flex: none;
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: var(--accent-amber);
+      user-select: none;
+    }
+
+    .cmd-scroll {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .cmd-scroll::-webkit-scrollbar {
+      display: none;
+    }
+
+    .install code {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: clamp(0.78rem, 0.74rem + 0.18vw, 0.86rem);
+      font-weight: 400;
+      line-height: 1.5;
+      color: var(--cmd-ink);
+      white-space: nowrap;
+      letter-spacing: -0.015em;
+    }
+
+    .copy {
+      position: relative;
+      flex: none;
+      display: inline-flex;
+    }
+
+    .copy-button {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: 2.35rem;
+      min-block-size: 2.35rem;
+      padding: 0.45rem;
+      border: 1px solid rgba(255, 232, 190, 0.18);
+      border-radius: 10px;
+      background-color: rgba(255, 244, 220, 0.07);
+      color: var(--cmd-ink);
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+    }
+
+    .copy-button:hover {
+      background-color: rgba(247, 190, 43, 0.18);
+      border-color: rgba(247, 190, 43, 0.45);
+      color: #fff6e0;
+    }
+
+    .copy-button:active {
+      transform: scale(0.95);
+    }
+
+    .copy-button svg {
+      inline-size: 1rem;
+      block-size: 1rem;
+      display: block;
+    }
+
+    .copy-button .icon-check,
+    .copy-button .icon-fail {
+      display: none;
+    }
+
+    .copy-button[data-copied] {
+      background-color: rgba(247, 190, 43, 0.22);
+      border-color: rgba(247, 190, 43, 0.6);
+      color: var(--accent-amber);
+    }
+
+    .copy-button[data-copied] .icon-copy {
+      display: none;
+    }
+
+    .copy-button[data-copied] .icon-check {
+      display: block;
+      animation: pop 180ms ease-out;
+    }
+
+    .copy-button[data-failed] {
+      border-color: #f08a6b;
+      color: #ffb199;
+    }
+
+    .copy-button[data-failed] .icon-copy {
+      display: none;
+    }
+
+    .copy-button[data-failed] .icon-fail {
+      display: block;
+    }
+
+    .tip {
+      position: absolute;
+      inset-block-end: calc(100% + 0.55rem);
+      inset-inline-end: 0;
+      padding: 0.25rem 0.6rem;
+      border-radius: 8px;
+      background-color: var(--ink);
+      color: var(--cmd-ink);
+      font-family: var(--font-body);
+      font-size: 0.75rem;
+      font-weight: 500;
+      line-height: 1.3;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 150ms ease, transform 150ms ease;
+      box-shadow: 0 8px 18px rgba(27, 20, 17, 0.22);
+    }
+
+    .copy-button[data-copied] + .tip,
+    .copy-button[data-failed] + .tip {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .footer {
+      padding: clamp(0.75rem, 2dvh, 1.25rem) clamp(1rem, 4vw, 1.75rem) clamp(0.95rem, 2.4dvh, 1.5rem);
+      display: flex;
+      justify-content: center;
+    }
+
+    .footer nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 0.35rem 1.15rem;
+      max-inline-size: 46rem;
+    }
+
+    .footer a {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 2rem;
+      padding-block: 0.15rem;
+      font-size: 0.85rem;
+      font-weight: 500;
+      letter-spacing: -0.005em;
+      color: var(--ink-muted);
+      text-decoration: none;
+      text-decoration-thickness: 1.5px;
+      text-underline-offset: 0.28em;
+      transition: color 140ms ease;
+    }
+
+    .footer a:hover {
+      color: var(--accent);
+      text-decoration-line: underline;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+
+    .copy-button:focus-visible {
+      outline-color: var(--accent-amber);
+      outline-offset: 2px;
+    }
+
+    dialog#privacy-dialog {
+      inline-size: min(calc(100% - 2rem), 34rem);
+      padding: 1.5rem 1.6rem 1.35rem;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background-color: var(--dialog-bg);
+      color: var(--ink);
+      box-shadow:
+        0 28px 64px -20px rgba(36, 22, 14, 0.35),
+        0 8px 20px -6px rgba(36, 22, 14, 0.14);
+    }
+
+    dialog#privacy-dialog::backdrop {
+      background-color: rgba(27, 20, 17, 0.42);
+      backdrop-filter: blur(4px);
+    }
+
+    .dialog-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-block-end: 0.85rem;
+    }
+
+    .dialog-head h2 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-variation-settings: "opsz" 72, "SOFT" 70, "WONK" 0;
+      font-size: 1.45rem;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }
+
+    .dialog-close {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: 2rem;
+      min-block-size: 2rem;
+      padding: 0.3rem;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background-color: transparent;
+      color: var(--ink-muted);
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .dialog-close:hover {
+      background-color: rgba(70, 48, 43, 0.08);
+      color: var(--ink);
+    }
+
+    dialog#privacy-dialog ul {
+      margin: 0 0 1.05rem;
+      padding-inline-start: 1.15rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      font-size: 0.92rem;
+      line-height: 1.5;
+      color: var(--ink-muted);
+    }
+
+    dialog#privacy-dialog li strong {
+      color: var(--ink);
+    }
+
+    dialog#privacy-dialog code {
+      font-family: var(--font-mono);
+      font-size: 0.78em;
+      padding: 0.1em 0.35em;
+      border-radius: 5px;
+      background-color: rgba(70, 48, 43, 0.08);
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    .dialog-foot {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding-block-start: 0.85rem;
+      border-block-start: 1px solid var(--line);
+      font-size: 0.84rem;
+    }
+
+    .dialog-foot a {
+      color: var(--accent);
+      font-weight: 500;
+      text-decoration: none;
+      text-underline-offset: 0.25em;
+    }
+
+    .dialog-foot a:hover {
+      text-decoration-line: underline;
+    }
+
+    @keyframes pop {
+      from { transform: scale(0.75); }
+      to { transform: scale(1); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .copy-button,
+      .tip,
+      .footer a,
+      .dialog-close {
+        transition: none;
+      }
+      .copy-button:active {
+        transform: none;
+      }
+      .copy-button[data-copied] .icon-check {
+        animation: none;
+      }
+      .tip {
+        transform: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      body {
+        background-image: none;
+      }
+      .install {
+        border: 1px solid CanvasText;
+        box-shadow: none;
+      }
+      .copy-button {
+        border: 1px solid ButtonText;
+      }
+      .tip {
+        border: 1px solid CanvasText;
+      }
+      .footer a {
+        color: LinkText;
+      }
+      dialog#privacy-dialog {
+        border: 1px solid CanvasText;
+        box-shadow: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="stage">
+    <div class="hero">
+      <div class="brand">
+        <img class="app-icon" src="assets/icon-128.png" width="58" height="58" alt="">
+        <h1>Lilt</h1>
+      </div>
+      <p class="tagline">Two keys. Every app. Any Linux.</p>
+      <p class="sub">One fast, quiet app launcher for every Linux desktop.</p>
+    </div>
+
+    <figure class="preview">
+      <picture>
+        <source srcset="assets/demo.webp" type="image/webp">
+        <img src="assets/demo.gif" width="540" height="363" alt="Lilt searching and filtering applications across dark and light frosted glass themes" decoding="async" fetchpriority="high">
+      </picture>
+    </figure>
+
+    <div class="install" role="group" aria-label="Installation command">
+      <span class="prompt" aria-hidden="true">$</span>
+      <div class="cmd-scroll">
+        <code id="install-cmd">curl -fsSL https://kodejeet.github.io/lilt/install | bash</code>
+      </div>
+      <span class="copy">
+        <button type="button" class="copy-button" command="--copy" commandfor="install-cmd" aria-label="Copy install command">
+          <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+          <svg class="icon-fail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+        <span class="tip" role="status"></span>
+      </span>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <nav aria-label="Documentation and project links">
+      <a href="https://github.com/kodejeet/lilt">GitHub</a>
+      <a href="https://github.com/kodejeet/lilt/blob/main/docs/engineering.md">Docs</a>
+      <a href="https://github.com/kodejeet/lilt/blob/main/docs/benchmarks.md">Benchmarks</a>
+      <a href="https://github.com/kodejeet/lilt/blob/main/docs/compatibility-matrix.md">Compatibility</a>
+      <a href="#privacy" id="privacy-link">Privacy</a>
+      <a href="https://github.com/kodejeet/lilt/blob/main/THIRD_PARTY_NOTICES.md">Notices</a>
+      <a href="https://github.com/kodejeet/lilt/blob/main/LICENSE">MIT License</a>
+    </nav>
+  </footer>
+
+  <dialog id="privacy-dialog" aria-labelledby="privacy-title">
+    <div class="dialog-head">
+      <h2 id="privacy-title">Privacy</h2>
+      <button type="button" class="dialog-close" aria-label="Close privacy note">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <ul>
+      <li><strong>No network calls or telemetry.</strong> Lilt contains no remote search, analytics, crash reporting, or shell extension.</li>
+      <li><strong>Local launch history only.</strong> Successful launches are saved in a local SQLite file at <code>${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3</code> (up to 512 records). Delete it anytime to reset rankings.</li>
+      <li><strong>No query history.</strong> Typed search queries are never persisted.</li>
+      <li><strong>Launched apps.</strong> Applications you open through Lilt follow their own privacy policies.</li>
+    </ul>
+    <div class="dialog-foot">
+      <a href="https://github.com/kodejeet/lilt/blob/main/README.md#architecture">Read in README</a>
+      <a href="https://github.com/kodejeet/lilt/blob/main/THIRD_PARTY_NOTICES.md">Third-party notices</a>
+    </div>
+  </dialog>
+
+  <script>
+    const timers = new WeakMap();
+    let lastMessage = '';
+
+    function legacyCopy(text) {
+      const previousFocus = document.activeElement;
+      const field = Object.assign(document.createElement('textarea'), { value: text });
+      field.setAttribute('readonly', '');
+      field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+      document.body.append(field);
+      field.select();
+      try {
+        return document.execCommand('copy');
+      } finally {
+        field.remove();
+        previousFocus?.focus({ preventScroll: true });
+      }
+    }
+
+    function report(button, ok) {
+      const tip = button.nextElementSibling;
+      clearTimeout(timers.get(button));
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      let message = ok ? 'Copied' : 'Copy failed';
+      if (message === lastMessage) message += '\u00A0';
+      lastMessage = message;
+      tip.textContent = '';
+      void button.offsetWidth;
+      button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+      requestAnimationFrame(() => { tip.textContent = message; });
+      timers.set(button, setTimeout(() => {
+        button.removeAttribute('data-copied');
+        button.removeAttribute('data-failed');
+        tip.textContent = '';
+      }, 2000));
+    }
+
+    async function copy(button, target) {
+      const text = target.innerText.trim();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        report(button, true);
+      } catch {
+        report(button, legacyCopy(text));
+      }
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', (event) => {
+        if (event.command === '--copy') copy(event.source, event.target);
+      }, true);
+    } else {
+      document.addEventListener('click', (event) => {
+        if (event.defaultPrevented) return;
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute('commandfor'));
+        if (target) copy(button, target);
+      });
+    }
+
+    const privacyDialog = document.getElementById('privacy-dialog');
+    const privacyLink = document.getElementById('privacy-link');
+    const closeBtn = privacyDialog.querySelector('.dialog-close');
+
+    function openPrivacy() {
+      if (!privacyDialog.open) privacyDialog.showModal();
+    }
+
+    privacyLink.addEventListener('click', (event) => {
+      event.preventDefault();
+      openPrivacy();
+    });
+
+    closeBtn.addEventListener('click', () => {
+      privacyDialog.close();
+    });
+
+    privacyDialog.addEventListener('click', (event) => {
+      const rect = privacyDialog.getBoundingClientRect();
+      const inside =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+      if (!inside) privacyDialog.close();
+    });
+
+    privacyDialog.addEventListener('close', () => {
+      if (location.hash === '#privacy') {
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+    });
+
+    if (location.hash === '#privacy') {
+      openPrivacy();
+    }
+  </script>
+</body>
+</html>

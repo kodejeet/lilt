@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+dir="$(mktemp -d)"
+trap 'rm -rf -- "$dir"' EXIT
+
+curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh -o "$dir/install.sh"
+bash "$dir/install.sh" "$@"
