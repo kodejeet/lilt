@@ -58,7 +58,40 @@ jobs:
       - name: Test (probe)
         run: cargo test --locked --features probe
       - name: Build release binaries
-        run: cargo build --locked --release --bins
+        run: |
+          cargo build --locked --release --bins
+          ./target/release/lilt --version
+          ./target/release/lilt-ui --version
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/local.lilt.Launcher.desktop
+
+  arm64:
+    name: Native ARM64 build and tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libxkbcommon-dev \
+            xkb-data \
+            desktop-file-utils \
+            libglib2.0-bin \
+            fonts-dejavu-core
+      - name: Test (default features)
+        run: cargo test --locked
+      - name: Build release binaries and check CLI flags
+        run: |
+          cargo build --locked --release --bins
+          ./target/release/lilt --help
+          ./target/release/lilt --version
+          ./target/release/lilt-ui --help
+          ./target/release/lilt-ui --version
       - name: Validate desktop entry
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
 

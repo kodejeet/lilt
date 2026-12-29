@@ -43,6 +43,6 @@ Status reconciled with the code, tests and docs on December 23, 2026. Unchecked 
 
 These remaining items are intentionally deferred and were not implemented or released in this beta-completion change:
 
-- [ ] **Versioning and release notes:** add `--version`, a changelog, release notes, known limitations and a version/tag scheme such as `v0.1.0-beta.1`; no tag or release was created in this change.
-- [ ] **Release artifacts:** publish checksummed source/binary release artifacts and/or a `.deb`; nothing was published in this change.
+- [x] **CLI version and changelog:** added `--version` / `-V` to both `lilt` and `lilt-ui`, plus [CHANGELOG.md](CHANGELOG.md) covering current behavior and known limitations; no git tag or release was created.
+- [ ] **Releases and tags:** tagging `v0.1.0-beta.1` and publishing checksummed release artifacts remain deferred (no release created).
 - [ ] **System accent/GTK theme integration:** Lilt uses the fixed dark Midnight and light warm-cream palettes toggled with `Ctrl+S`; reading desktop accent/theme settings remains deferred.

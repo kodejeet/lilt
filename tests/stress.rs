@@ -92,4 +92,18 @@ fn command_line_never_activates_on_invalid_options() {
         let output = if success { out.stdout } else { out.stderr };
         assert!(output.starts_with(b"Usage: lilt"));
     }
+    for flag in ["--version", "-V"] {
+        let out = Command::new(binary)
+            .arg(flag)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("lilt {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
 }

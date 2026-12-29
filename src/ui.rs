@@ -1353,7 +1353,19 @@ fn bind_optional(
     }
 }
 
-fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State>), String> {
+fn resolve_external_blur(env_value: Option<&str>, config_value: bool) -> bool {
+    match env_value {
+        Some("1") => true,
+        Some("0") => false,
+        _ => config_value,
+    }
+}
+
+fn setup(
+    resident: bool,
+    rows: usize,
+    external_blur: bool,
+) -> Result<(State, EventLoop<'static, State>), String> {
     // Discovery is deferred to the first presentation: the resident must not
     // pay for reading 180 desktop files before anyone presses the shortcut.
     let conn = Connection::connect_to_env()
@@ -1404,7 +1416,10 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
         seat_state,
         compositor,
         background_effect,
-        external_blur: std::env::var_os("LILT_EXTERNAL_BLUR").is_some_and(|v| v == "1"),
+        external_blur: resolve_external_blur(
+            std::env::var("LILT_EXTERNAL_BLUR").ok().as_deref(),
+            external_blur,
+        ),
         shell,
         activation: globals.bind(&qh, 1..=1, NoEvents).ok(),
         #[cfg(not(feature = "probe"))]
@@ -1463,7 +1478,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
     Ok((state, event_loop))
 }
 
-pub fn run(resident: bool, rows: usize) -> Result<(), String> {
+pub fn run(resident: bool, rows: usize, external_blur: bool) -> Result<(), String> {
     let preference = std::env::var("LILT_BACKEND").ok();
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
     let has_wayland = non_empty_env("WAYLAND_DISPLAY") || non_empty_env("WAYLAND_SOCKET");
@@ -1475,9 +1490,9 @@ pub fn run(resident: bool, rows: usize) -> Result<(), String> {
         has_x11_display,
         cfg!(feature = "x11"),
     )? {
-        BackendChoice::Wayland => run_wayland(resident, rows),
+        BackendChoice::Wayland => run_wayland(resident, rows, external_blur),
         BackendChoice::X11 => run_x11(resident, rows),
-        BackendChoice::Auto { has_x11, .. } => match run_wayland(resident, rows) {
+        BackendChoice::Auto { has_x11, .. } => match run_wayland(resident, rows, external_blur) {
             Ok(()) => Ok(()),
             Err(wayland_error)
                 if has_x11 && wayland_error.starts_with("could not connect to Wayland:") =>
@@ -1500,7 +1515,7 @@ fn run_x11(_resident: bool, _rows: usize) -> Result<(), String> {
     Err("this build does not include X11 support".into())
 }
 
-fn run_wayland(resident: bool, rows: usize) -> Result<(), String> {
+fn run_wayland(resident: bool, rows: usize, external_blur: bool) -> Result<(), String> {
     // Arbitrate before connecting to Wayland, even when several launches race.
     let owner = if resident {
         None
@@ -1510,7 +1525,7 @@ fn run_wayland(resident: bool, rows: usize) -> Result<(), String> {
         };
         Some(owner)
     };
-    let (mut state, mut event_loop) = setup(resident, rows)?;
+    let (mut state, mut event_loop) = setup(resident, rows, external_blur)?;
     #[cfg(feature = "probe")]
     if resident {
         println!("ready");
@@ -1574,7 +1589,7 @@ mod tests {
             root.join("gio").read_link().unwrap(),
             Path::new("/bin/false")
         );
-        let (mut ui, mut events) = setup(false, 7).unwrap();
+        let (mut ui, mut events) = setup(false, 7, false).unwrap();
         // Skip registration of the real session-bus service.
         ui.app_id = "local.lilt.KeyTest".into();
         ui.resident = true;
@@ -2177,7 +2192,7 @@ mod tests {
             }
         }
 
-        let (mut ui, mut events) = setup(false, 7).unwrap();
+        let (mut ui, mut events) = setup(false, 7, false).unwrap();
         ui.app_id = format!("local.lilt.SoakTest.p{}", std::process::id());
         ui.resident = true;
         fn wait(
@@ -3212,5 +3227,14 @@ mod tests {
             KeyAction::Edited
         );
         assert!(query.is_empty() && !selected);
+    }
+
+    #[test]
+    fn external_blur_env_overrides_config() {
+        assert!(!resolve_external_blur(None, false));
+        assert!(resolve_external_blur(None, true));
+        assert!(resolve_external_blur(Some("1"), false));
+        assert!(!resolve_external_blur(Some("0"), true));
+        assert!(resolve_external_blur(Some("other"), true));
     }
 }
