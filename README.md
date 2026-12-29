@@ -133,6 +133,9 @@ From a checkout or unpacked portable tarball, use the local installer.
 ./install.sh --rollback    # restore the previous upgrade snapshot (keeps config and history)
 ```
 
+<details>
+<summary><h3><strong>Installer details and Alt+Space setup</strong></h3></summary>
+
 Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It explains why it skips an incompatible or outdated build and shows which binaries it uses. A checkout builds from source if no suitable pair is available. Use `--source DIR` to require a particular pair. If that pair fails validation, installation stops.
 
 The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings and SQLite history survive upgrades, rollback and ordinary removal.
@@ -177,6 +180,8 @@ Bind `lilt` to Alt+Space (or your preferred hotkey) in your window manager or de
 - **XFCE / KDE X11 / Cinnamon / MATE:** Add a custom keyboard shortcut running the installed `lilt` binary.
 
 By default (`LILT_BACKEND=auto`), Lilt prefers native Wayland when available and falls back to X11. Force a backend with `LILT_BACKEND=x11` or `LILT_BACKEND=wayland`. On X11, scale is read from `LILT_SCALE`, `GDK_SCALE`, `QT_SCALE_FACTOR`, or root `RESOURCE_MANAGER` `Xft.dpi`. Run `./scripts/test-x11.sh` (with optional `LILT_X11_WM=openbox|i3|xfwm4|marco|muffin|kwin_x11`) to exercise the X11 backend in a private `Xvfb` display.
+
+</details>
 
 ## Compatibility
 
