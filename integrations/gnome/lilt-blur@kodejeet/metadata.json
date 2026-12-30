@@ -1,0 +1,8 @@
+{
+  "uuid": "lilt-blur@kodejeet",
+  "name": "Lilt Blur",
+  "description": "Apply a configurable background blur to Lilt windows only when blur=gnome is selected.",
+  "shell-version": ["50"],
+  "url": "https://github.com/kodejeet/lilt",
+  "version": 1
+}

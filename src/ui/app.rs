@@ -529,7 +529,7 @@ pub(super) struct App {
     pub(super) blur_active: bool,
     pub(super) caret_visible: bool,
     pub(super) resident: bool,
-    pub(super) rows: usize,
+    pub(super) settings: crate::config::Settings,
     pub(super) app_id: String,
     pub(super) exit: bool,
     pub(super) fatal: Option<String>,
@@ -552,7 +552,10 @@ impl App {
             blur_active: false,
             caret_visible: true,
             resident,
-            rows,
+            settings: crate::config::Settings {
+                rows,
+                ..Default::default()
+            },
             app_id,
             exit: false,
             fatal: None,
@@ -565,7 +568,7 @@ impl App {
         self.hits = if self.failed {
             [None; MAX_RESULTS]
         } else {
-            self.index.top(&self.query, self.rows)
+            self.index.top(&self.query, self.settings.rows)
         };
     }
 
@@ -755,7 +758,7 @@ impl App {
             selected: self.selected,
             message,
             light: self.light,
-            blur: self.blur_active,
+            glass_opacity: self.blur_active.then(|| self.settings.opacity(self.light)),
         };
         #[cfg(feature = "probe")]
         let draw_start = Instant::now();

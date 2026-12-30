@@ -787,6 +787,15 @@ cleanup() {
     exit "$status"
 }
 
+# Replace only the byte-for-byte original configuration shipped with
+# external_blur. Even a one-line edit or an added comment belongs to the user.
+stock_settings() {
+    local digest
+    [[ -f $settings && ! -L $settings ]] || return 1
+    digest=$(sha256sum < "$settings") || return 1
+    [[ ${digest%% *} == a2ef8b133ffa2ed309b55d9809a8c0ea31e44d165c72d713703bbe9cea04dd33 ]]
+}
+
 apply_install() {
     local dest key tmp digest ui_digest
     # These are also read by the EXIT trap after the function returns.
@@ -812,7 +821,7 @@ apply_install() {
             done
             manifest "$snapshot" > "$snapshot/manifest"
         fi
-        [[ -e $settings ]] || keys+=(settings)
+        if [[ ! -e $settings ]] || stock_settings; then keys+=(settings); fi
     fi
 
     for key in "${keys[@]}"; do
@@ -841,7 +850,9 @@ apply_install() {
                 ui_digest=$(sha256sum < "${staged[ui_binary]}")
                 render_desktop "${digest%% *}" "${ui_digest%% *}" > "$tmp"
                 chmod 0644 "$tmp" ;;
-            settings) install -m 0644 -- packaging/config "$tmp" ;;
+            settings)
+                install -m 0644 -- packaging/config "$tmp"
+                if [[ -f $dest ]]; then chmod --reference="$dest" "$tmp"; fi ;;
             unit) render_unit > "$tmp"; chmod 0644 "$tmp" ;;
             autostart) render_autostart > "$tmp"; chmod 0644 "$tmp" ;;
         esac
@@ -1002,7 +1013,9 @@ main() {
                 report 'Would install' "${paths[$key]}"
             fi
         done
-        if [[ -e $settings ]]; then report 'Would keep' "$settings"; else report 'Would create' "$settings"; fi
+        if [[ ! -e $settings ]]; then report 'Would create' "$settings"
+        elif stock_settings; then report 'Would update stock settings' "$settings"
+        else report 'Would keep' "$settings"; fi
         if [[ -e $history_db ]]; then report 'Would keep' "$history_db"; fi
         exit 0
     fi

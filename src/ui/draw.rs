@@ -129,8 +129,8 @@ struct Palette {
 
 /// Midnight Glass palette for compositors with native backdrop blur enabled.
 const DARK_BLUR: Palette = Palette {
-    bg: (16, 17, 31, 132),
-    header_bg: (16, 17, 31, 132),
+    bg: (16, 17, 31, 133),
+    header_bg: (16, 17, 31, 133),
     border_top: (250, 249, 255, 184),
     border_side_top: (239, 235, 255, 156),
     border_side_bot: (236, 232, 255, 138),
@@ -170,8 +170,8 @@ const DARK_OPAQUE: Palette = Palette {
 
 /// Frosted warm cream light palette for blur-capable compositors (`Ctrl+S`).
 const LIGHT_BLUR: Palette = Palette {
-    bg: (245, 241, 234, 224),
-    header_bg: (248, 244, 238, 230),
+    bg: (245, 241, 234, 168),
+    header_bg: (248, 244, 238, 168),
     border_top: (255, 255, 255, 200),
     border_side_top: (92, 76, 66, 64),
     border_side_bot: (82, 68, 58, 56),
@@ -206,13 +206,15 @@ const LIGHT_OPAQUE: Palette = Palette {
 };
 
 impl Palette {
-    const fn for_theme(light: bool, blur: bool) -> Self {
-        match (light, blur) {
-            (false, true) => DARK_BLUR,
-            (false, false) => DARK_OPAQUE,
-            (true, true) => LIGHT_BLUR,
-            (true, false) => LIGHT_OPAQUE,
-        }
+    fn for_theme(light: bool, glass_opacity: Option<u8>) -> Self {
+        let Some(percent) = glass_opacity else {
+            return if light { LIGHT_OPAQUE } else { DARK_OPAQUE };
+        };
+        let mut palette = if light { LIGHT_BLUR } else { DARK_BLUR };
+        let alpha = ((u16::from(percent) * 255 + 50) / 100) as u8;
+        palette.bg.3 = alpha;
+        palette.header_bg.3 = alpha;
+        palette
     }
 }
 
@@ -231,7 +233,7 @@ pub struct Frame<'a> {
     pub selected: usize,
     pub message: &'a str,
     pub light: bool,
-    pub blur: bool,
+    pub glass_opacity: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -778,7 +780,7 @@ impl Renderer {
         #[cfg(feature = "probe")]
         let render_start = std::time::Instant::now();
         let s = frame.scale;
-        let palette = Palette::for_theme(frame.light, frame.blur);
+        let palette = Palette::for_theme(frame.light, frame.glass_opacity);
         let ox = (frame.shadow.left as f32 * s).round() as u32;
         let oy = (frame.shadow.top as f32 * s).round() as u32;
         let ox_f = ox as f32;
@@ -1770,7 +1772,7 @@ mod tests {
             selected,
             message,
             light,
-            blur: false,
+            glass_opacity: None,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         pixmap
@@ -1868,7 +1870,7 @@ mod tests {
                 selected: 0,
                 message: "",
                 light: false,
-                blur: false,
+                glass_opacity: None,
             };
             renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
             pixmap
@@ -2050,7 +2052,7 @@ mod tests {
         let shadow = ShadowMargins::AMBIENT;
         let total_w = WIDTH + shadow.left + shadow.right;
         let total_h = height + shadow.top + shadow.bottom;
-        let render = |blur: bool| {
+        let render = |light, glass_opacity| {
             let mut pixmap = Pixmap::new(total_w, total_h).unwrap();
             let mut renderer = fixture_renderer();
             let (sender, _receiver) = calloop::channel::channel();
@@ -2067,14 +2069,38 @@ mod tests {
                 caret_visible: true,
                 selected: 2,
                 message: "",
-                light: false,
-                blur,
+                light,
+                glass_opacity,
             };
             renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
             pixmap
         };
-        let blurred = render(true);
-        let opaque = render(false);
+        let defaults = crate::config::Settings::default();
+        let blurred = render(false, Some(defaults.opacity(false)));
+        let opaque = render(false, None);
+        for light in [true, false] {
+            let sample = |opacity| {
+                let image = render(light, opacity);
+                let alpha = |y| {
+                    image
+                        .pixel(shadow.left + 230, shadow.top + y)
+                        .unwrap()
+                        .alpha()
+                };
+                (alpha(20), alpha(280))
+            };
+            assert_eq!(sample(Some(35)), (89, 89));
+            assert_eq!(sample(Some(80)), (204, 204));
+            assert_eq!(sample(None), (253, 253));
+        }
+        let light = render(true, Some(defaults.opacity(true)));
+        assert_eq!(
+            light
+                .pixel(shadow.left + 230, shadow.top + 280)
+                .unwrap()
+                .alpha(),
+            168
+        );
         let blur_body = blurred.pixel(shadow.left + 230, shadow.top + 280).unwrap();
         let opaque_body = opaque.pixel(shadow.left + 230, shadow.top + 280).unwrap();
         assert_eq!(blur_body.alpha(), DARK_BLUR.bg.3);
@@ -2151,7 +2177,7 @@ mod tests {
             selected: 0,
             message: "",
             light: false,
-            blur: false,
+            glass_opacity: None,
         };
         let unselected = render_case(scale, "", rows, usize::MAX, false);
         let mut times = Vec::with_capacity(repeats);
@@ -2362,7 +2388,7 @@ mod tests {
             selected: 0,
             message: "",
             light: false,
-            blur: false,
+            glass_opacity: None,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         let row_bg = pixmap.pixel(36, HEADER + 1 + LIST_PAD + ROW / 2).unwrap();
@@ -2502,7 +2528,7 @@ mod tests {
             selected: 0,
             message: "",
             light: false,
-            blur: false,
+            glass_opacity: None,
         };
         renderer.render(&mut pixmap.as_mut(), &frame, &mut icons);
         let y = HEADER + 1 + LIST_PAD;

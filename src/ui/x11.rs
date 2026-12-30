@@ -928,7 +928,11 @@ impl State {
         } else {
             draw::ShadowMargins::ZERO
         };
-        self.app.blur_active = self.detect_blur_support(format.composited);
+        self.app.settings = crate::config::load();
+        self.app.blur_active = format.composited
+            && (self.settings.blur.external()
+                || (self.settings.blur == crate::config::Blur::Auto
+                    && self.detect_blur_support(true)));
 
         self.reload_catalog();
         self.reload_history();
@@ -936,7 +940,9 @@ impl State {
 
         let (height, pixel_width, pixel_height, _) = self.app.frame_geometry(scale, shadow)?;
         let panel_px_w = ((draw::WIDTH as f32) * scale).round().max(1.0) as u32;
-        let max_pixel_height = ((panel_height(self.rows) as f32) * scale).round().max(1.0) as u32;
+        let max_pixel_height = ((panel_height(self.settings.rows) as f32) * scale)
+            .round()
+            .max(1.0) as u32;
         let monitor = self.active_monitor();
         let (panel_x, panel_y) = panel_origin(monitor, panel_px_w, max_pixel_height);
         let x = panel_x - (shadow.left as f32 * scale).round() as i32;
@@ -1000,7 +1006,7 @@ impl State {
             .map_err(|error| format!("could not create X11 graphics context: {error}"))?;
 
         self.set_window_properties(window, pixel_width, pixel_height)?;
-        if self.app.blur_active {
+        if self.app.blur_active && self.app.settings.blur == crate::config::Blur::Auto {
             self.apply_blur_region(window, height, shadow, scale);
         } else if !format.composited && self.shape_ext {
             self.apply_shape_mask(window, pixel_width, pixel_height, scale);
@@ -1310,7 +1316,7 @@ impl State {
                     .width(pixel_width)
                     .height(pixel_height),
             );
-            if self.app.blur_active {
+            if self.app.blur_active && self.app.settings.blur == crate::config::Blur::Auto {
                 let win = presented.window;
                 let format_scale = presented.scale;
                 let shadow = presented.shadow;
@@ -1804,7 +1810,9 @@ impl State {
         };
         let scale = detect_scale(&self.conn, self.root, self.atoms.RESOURCE_MANAGER);
         let panel_px_w = ((draw::WIDTH as f32) * scale).round().max(1.0) as u32;
-        let max_pixel_height = ((panel_height(self.rows) as f32) * scale).round().max(1.0) as u32;
+        let max_pixel_height = ((panel_height(self.settings.rows) as f32) * scale)
+            .round()
+            .max(1.0) as u32;
         let monitor = self.active_monitor();
         let (panel_x, panel_y) = panel_origin(monitor, panel_px_w, max_pixel_height);
         let x = panel_x - (shadow.left as f32 * scale).round() as i32;
@@ -1996,6 +2004,7 @@ impl State {
                     } else if ev.atom == self.atoms.RESOURCE_MANAGER {
                         self.refresh_layout_for_env_change();
                     } else if ev.atom == self.atoms._NET_SUPPORTED
+                        && self.settings.blur == crate::config::Blur::Auto
                         && let Some((win, composited, scale, shadow)) = self
                             .presented
                             .as_ref()
@@ -2064,7 +2073,8 @@ impl State {
     }
 }
 
-fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State>), String> {
+fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
+    let rows = crate::config::DEFAULT_ROWS;
     let display = std::env::var("DISPLAY").ok();
     let (conn, screen_num) = RustConnection::connect(display.as_deref())
         .map_err(|error| format!("could not connect to X11: {error}"))?;
@@ -2190,7 +2200,7 @@ fn setup(resident: bool, rows: usize) -> Result<(State, EventLoop<'static, State
     Ok((state, event_loop))
 }
 
-pub(super) fn run(resident: bool, rows: usize) -> Result<(), String> {
+pub(super) fn run(resident: bool) -> Result<(), String> {
     let owner = if resident {
         None
     } else {
@@ -2199,7 +2209,7 @@ pub(super) fn run(resident: bool, rows: usize) -> Result<(), String> {
         };
         Some(owner)
     };
-    let (mut state, mut event_loop) = setup(resident, rows)?;
+    let (mut state, mut event_loop) = setup(resident)?;
     #[cfg(feature = "probe")]
     if resident {
         println!("ready");
