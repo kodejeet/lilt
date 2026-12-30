@@ -540,8 +540,8 @@ check_startup_files() {
 # Download only the pinned application source and packaging data. No second
 # installer is run. Keep the temporary build separate from any local checkout.
 download_source() {
-    local commit=f47d52dfd5cbfc6fb6bcaf6fd2b44b1aeabbbbf3
-    local digest=59e68a73d0c9091ae1b393aaf491165178c8eb43160a38b7d3cb9c65b820defa
+    local commit=5a91ef5bb01bf4705b8d30eab10a2f6c39c4a83e
+    local digest=800a36f4ecefe130d08dd549713da7724354e75ab98492793d706ebe3b11fddf
     start_download
     unpack_source "$commit" "$digest"
 }
