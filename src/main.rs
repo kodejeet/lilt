@@ -1,4 +1,5 @@
 mod config;
+mod theme;
 mod ui;
 
 use std::process::ExitCode;
@@ -27,8 +28,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let settings = config::load();
-    match ui::run(resident, settings.rows, settings.external_blur) {
+    match ui::run(resident) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Lilt: {error}");

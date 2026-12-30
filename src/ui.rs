@@ -266,7 +266,6 @@ struct State {
     seat_state: SeatState,
     compositor: CompositorState,
     background_effect: BackgroundEffectState,
-    external_blur: bool,
     shell: Shell,
     activation: Option<XdgActivationV1>,
     #[cfg(not(feature = "probe"))]
@@ -337,6 +336,7 @@ impl State {
             tick("present");
             self.probe_frame_pending = true;
         }
+        self.app.settings = crate::config::load();
         let surface = self.compositor.create_surface(&self.qh);
         let (fractional_scale, viewport) = if let (Some(manager), Some(viewporter)) =
             (&self.fractional_manager, &self.viewporter)
@@ -348,9 +348,12 @@ impl State {
         } else {
             (None, None)
         };
-        let window = self
-            .shell
-            .create(surface, &self.qh, &self.app_id, panel_height(self.rows));
+        let window = self.shell.create(
+            surface,
+            &self.qh,
+            &self.app_id,
+            panel_height(self.settings.rows),
+        );
         // Layer surfaces have their own focus policy. Incoming xdg activation
         // applies only to a toplevel. Launching a result uses a fresh token.
         let activation_token = match window {
@@ -662,13 +665,14 @@ impl State {
     }
 
     fn sync_blur_region(&mut self, height: u32) {
-        let supported = self
-            .background_effect
-            .capabilities()
-            .is_some_and(|caps| caps.contains(BgCapability::Blur));
+        let supported = self.settings.blur == crate::config::Blur::Auto
+            && self
+                .background_effect
+                .capabilities()
+                .is_some_and(|caps| caps.contains(BgCapability::Blur));
         // A compositor rule or Shell extension can blur the window without
         // advertising the Wayland protocol. Keep this explicitly opt-in.
-        self.app.blur_active = self.external_blur;
+        self.app.blur_active = self.settings.blur.external();
         let Some(presented) = self.presented.as_mut() else {
             return;
         };
@@ -1313,10 +1317,11 @@ impl BackgroundEffectHandler for State {
     }
 
     fn update_capabilities(&mut self) {
-        let supported = self
-            .background_effect
-            .capabilities()
-            .is_some_and(|caps| caps.contains(BgCapability::Blur));
+        let supported = self.settings.blur == crate::config::Blur::Auto
+            && self
+                .background_effect
+                .capabilities()
+                .is_some_and(|caps| caps.contains(BgCapability::Blur));
         // The draw path applies the region and matching palette in one
         // commit, including the first frame after a capability change.
         if self
@@ -1353,23 +1358,13 @@ fn bind_optional(
     }
 }
 
-fn resolve_external_blur(env_value: Option<&str>, config_value: bool) -> bool {
-    match env_value {
-        Some("1") => true,
-        Some("0") => false,
-        _ => config_value,
-    }
-}
-
-fn setup(
-    resident: bool,
-    rows: usize,
-    external_blur: bool,
-) -> Result<(State, EventLoop<'static, State>), String> {
+fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
+    let rows = crate::config::DEFAULT_ROWS;
     // Discovery is deferred to the first presentation: the resident must not
     // pay for reading 180 desktop files before anyone presses the shortcut.
     let conn = Connection::connect_to_env()
         .map_err(|error| format!("could not connect to Wayland: {error}"))?;
+    let (icons, icon_channel) = icons::Cache::for_session(resident);
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn)
         .map_err(|error| format!("could not read Wayland globals: {error}"))?;
     let qh = event_queue.handle();
@@ -1386,8 +1381,6 @@ fn setup(
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let output_state = OutputState::new(&globals, &qh);
     let seat_state = SeatState::new(&globals, &qh);
-    let (icon_sender, icon_channel): (Sender<icons::IconEvent>, Channel<icons::IconEvent>) =
-        calloop::channel::channel();
     loop_handle
         .insert_source(icon_channel, |event, _, state: &mut State| {
             if let Event::Msg(event) = event {
@@ -1416,10 +1409,6 @@ fn setup(
         seat_state,
         compositor,
         background_effect,
-        external_blur: resolve_external_blur(
-            std::env::var("LILT_EXTERNAL_BLUR").ok().as_deref(),
-            external_blur,
-        ),
         shell,
         activation: globals.bind(&qh, 1..=1, NoEvents).ok(),
         #[cfg(not(feature = "probe"))]
@@ -1438,12 +1427,7 @@ fn setup(
         caret_timer: None,
         pending_paste: None,
         presented: None,
-        app: App::new(
-            resident,
-            rows,
-            app_id.clone(),
-            icons::Cache::new(icon_sender),
-        ),
+        app: App::new(resident, rows, app_id.clone(), icons),
         #[cfg(not(feature = "probe"))]
         pending_launch: None,
         #[cfg(feature = "probe")]
@@ -1478,7 +1462,7 @@ fn setup(
     Ok((state, event_loop))
 }
 
-pub fn run(resident: bool, rows: usize, external_blur: bool) -> Result<(), String> {
+pub fn run(resident: bool) -> Result<(), String> {
     let preference = std::env::var("LILT_BACKEND").ok();
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
     let has_wayland = non_empty_env("WAYLAND_DISPLAY") || non_empty_env("WAYLAND_SOCKET");
@@ -1490,15 +1474,15 @@ pub fn run(resident: bool, rows: usize, external_blur: bool) -> Result<(), Strin
         has_x11_display,
         cfg!(feature = "x11"),
     )? {
-        BackendChoice::Wayland => run_wayland(resident, rows, external_blur),
-        BackendChoice::X11 => run_x11(resident, rows),
-        BackendChoice::Auto { has_x11, .. } => match run_wayland(resident, rows, external_blur) {
+        BackendChoice::Wayland => run_wayland(resident),
+        BackendChoice::X11 => run_x11(resident),
+        BackendChoice::Auto { has_x11, .. } => match run_wayland(resident) {
             Ok(()) => Ok(()),
             Err(wayland_error)
                 if has_x11 && wayland_error.starts_with("could not connect to Wayland:") =>
             {
                 eprintln!("Lilt: {wayland_error}; falling back to X11");
-                run_x11(resident, rows).map_err(|x11_error| format!("{wayland_error}; {x11_error}"))
+                run_x11(resident).map_err(|x11_error| format!("{wayland_error}; {x11_error}"))
             }
             Err(error) => Err(error),
         },
@@ -1506,16 +1490,16 @@ pub fn run(resident: bool, rows: usize, external_blur: bool) -> Result<(), Strin
 }
 
 #[cfg(feature = "x11")]
-fn run_x11(resident: bool, rows: usize) -> Result<(), String> {
-    x11::run(resident, rows)
+fn run_x11(resident: bool) -> Result<(), String> {
+    x11::run(resident)
 }
 
 #[cfg(not(feature = "x11"))]
-fn run_x11(_resident: bool, _rows: usize) -> Result<(), String> {
+fn run_x11(_resident: bool) -> Result<(), String> {
     Err("this build does not include X11 support".into())
 }
 
-fn run_wayland(resident: bool, rows: usize, external_blur: bool) -> Result<(), String> {
+fn run_wayland(resident: bool) -> Result<(), String> {
     // Arbitrate before connecting to Wayland, even when several launches race.
     let owner = if resident {
         None
@@ -1525,7 +1509,7 @@ fn run_wayland(resident: bool, rows: usize, external_blur: bool) -> Result<(), S
         };
         Some(owner)
     };
-    let (mut state, mut event_loop) = setup(resident, rows, external_blur)?;
+    let (mut state, mut event_loop) = setup(resident)?;
     #[cfg(feature = "probe")]
     if resident {
         println!("ready");
@@ -1589,7 +1573,7 @@ mod tests {
             root.join("gio").read_link().unwrap(),
             Path::new("/bin/false")
         );
-        let (mut ui, mut events) = setup(false, 7, false).unwrap();
+        let (mut ui, mut events) = setup(false).unwrap();
         // Skip registration of the real session-bus service.
         ui.app_id = "local.lilt.KeyTest".into();
         ui.resident = true;
@@ -2192,7 +2176,7 @@ mod tests {
             }
         }
 
-        let (mut ui, mut events) = setup(false, 7, false).unwrap();
+        let (mut ui, mut events) = setup(false).unwrap();
         ui.app_id = format!("local.lilt.SoakTest.p{}", std::process::id());
         ui.resident = true;
         fn wait(
@@ -3227,14 +3211,5 @@ mod tests {
             KeyAction::Edited
         );
         assert!(query.is_empty() && !selected);
-    }
-
-    #[test]
-    fn external_blur_env_overrides_config() {
-        assert!(!resolve_external_blur(None, false));
-        assert!(resolve_external_blur(None, true));
-        assert!(resolve_external_blur(Some("1"), false));
-        assert!(!resolve_external_blur(Some("0"), true));
-        assert!(resolve_external_blur(Some("other"), true));
     }
 }

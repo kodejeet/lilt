@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
+# Lilt update format 1
 # Run from a checkout, a portable bundle, or a standalone download.
 # The standalone path verifies a source archive and builds with Cargo.
 # All changes to the installation are made in this file.
+# BEGIN CLI management
 set -euo pipefail
 
 usage() {
@@ -17,7 +19,7 @@ Usage: ./install.sh [OPTIONS]
   --dry-run          Preview the operation without writing files
   --rollback         Restore the last upgrade, keeping settings and history
   --uninstall        Remove Lilt, its icons and managed startup files
-  --purge            Also delete settings, launch history and upgrade backup
+  --purge            Also delete settings, theme, history and upgrade backup
                      (only with uninstall)
   --prefix DIR       Use a custom prefix (default: $HOME/.local)
   --bin-dir DIR      Override the executable directory
@@ -127,6 +129,7 @@ resolve_paths() {
     done
     settings=$config/lilt/config
     history_db=$state/lilt/history.sqlite3
+    theme_file=$state/lilt/theme
     unit=$unit_dir/lilt.service
     autostart_file=$config/autostart/local.lilt.Launcher.desktop
     backup_dir=$state/lilt/install-backup
@@ -240,6 +243,8 @@ check_ownership() {
         fi
     fi
 }
+
+# END CLI management
 
 detect_host_arch() {
     case "$(uname -m)" in
@@ -450,6 +455,7 @@ report_environment() {
     fi
 }
 
+# BEGIN CLI management
 render_desktop() {
     local line key legacy=${3:-0}
     while IFS= read -r line; do
@@ -529,32 +535,49 @@ check_startup_files() {
     fi
 }
 
+# END CLI management
+
 # Download only the pinned application source and packaging data. No second
 # installer is run. Keep the temporary build separate from any local checkout.
 download_source() {
     local commit=f47d52dfd5cbfc6fb6bcaf6fd2b44b1aeabbbbf3
     local digest=59e68a73d0c9091ae1b393aaf491165178c8eb43160a38b7d3cb9c65b820defa
-    local url="https://github.com/kodejeet/lilt/archive/$commit.tar.gz"
-    local tool
-    for tool in tar gzip sha256sum; do
-        command -v "$tool" >/dev/null || die "Missing required command: $tool"
-    done
+    start_download
+    unpack_source "$commit" "$digest"
+}
+
+# BEGIN CLI management
+start_download() {
     work=$(mktemp -d)
     if [[ $work != /* ]]; then work=$PWD/$work; fi
     trap 'rm -rf -- "$work"' EXIT
     cd -- "$work"
-    printf 'Downloading Lilt source %s\n' "$commit"
+}
+
+fetch_https() {
+    local url=$1 dest=$2
     if command -v curl >/dev/null; then
-        curl -fsSL --proto '=https' --tlsv1.2 -o source.tar.gz "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -o "$dest" "$url"
     elif command -v wget >/dev/null; then
-        wget --https-only -nv -O source.tar.gz "$url"
+        wget --https-only --timeout=30 --tries=2 -nv -O "$dest" "$url"
     else
         die "Install curl or wget to download Lilt."
     fi
+}
+
+unpack_source() {
+    local tool commit=$1 digest=$2
+    for tool in tar gzip sha256sum; do
+        command -v "$tool" >/dev/null || die "Missing required command: $tool"
+    done
+    printf 'Downloading Lilt source %s\n' "$commit"
+    fetch_https "https://github.com/kodejeet/lilt/archive/$commit.tar.gz" source.tar.gz
     printf '%s  source.tar.gz\n' "$digest" | sha256sum -c -
     tar -xzf source.tar.gz
     cd -- "lilt-$commit"
+    export LILT_BUILD_COMMIT=$commit
 }
+# END CLI management
 
 build_source() {
     local tool
@@ -592,7 +615,8 @@ select_source() {
             continue
         fi
         if [[ -f Cargo.toml && -d src ]]; then
-            newer=$(find src Cargo.toml Cargo.lock build.rs -type f \
+            newer=$(find src Cargo.toml Cargo.lock build.rs install.sh packaging/lilt.service \
+                packaging/local.lilt.Launcher.desktop packaging/autostart/local.lilt.Launcher.desktop -type f \
                 \( -newer "$candidate/lilt" -o -newer "$candidate/lilt-ui" \) -print -quit)
             if [[ -n $newer ]]; then
                 report 'Skipping' "$candidate (older than $newer)" >&2
@@ -612,6 +636,7 @@ select_source() {
     fi
 }
 
+# BEGIN CLI management
 # Only touch the service that belongs to this installation. A system package
 # or another prefix may have a unit with exactly the same name.
 stop_user_service() {
@@ -677,7 +702,7 @@ remove_file() {
 # directory tree, user-supplied LILT_HISTORY path or another prefix's backup.
 plan_purge() {
     local path key
-    purge_files=("$settings" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal")
+    purge_files=("$settings" "$theme_file" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal")
     for path in "$config/lilt" "$state/lilt"; do
         [[ ! -L $path ]] || die "Refusing to purge through a symlink: $path"
     done
@@ -735,7 +760,7 @@ uninstall_lilt() {
         fi
     else
         if [[ -f $settings ]]; then report 'Kept settings' "$settings"; fi
-        for path in "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal" "$backup_dir"; do
+        for path in "$theme_file" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal" "$backup_dir"; do
             if [[ -e $path ]]; then report 'Kept' "$path"; fi
         done
     fi
@@ -745,6 +770,80 @@ uninstall_lilt() {
     if (( ! removed )); then echo 'Nothing to remove.'; fi
     echo 'Manual desktop shortcuts are unchanged.'
 }
+
+# Read the same pin that controls standalone installs. Never execute the
+# downloaded metadata. Only a verified source tree can supply the installer.
+update_from_cli() {
+    local installed=$1 commit digest fragment
+    shift
+    (( EUID != 0 )) || die 'Run lilt --update as your regular desktop user.'
+    check_startup_files 1 1
+    start_download
+    fetch_https https://kodejeet.github.io/lilt/install channel
+    commit=$(sed -n '/^download_source() {$/,/^}$/s/^    local commit=//p' channel)
+    digest=$(sed -n '/^download_source() {$/,/^}$/s/^    local digest=//p' channel)
+    [[ $commit =~ ^[0-9a-f]{40}$ && $digest =~ ^[0-9a-f]{64}$ ]] ||
+        die 'Invalid Lilt update information. Kept the current installation.'
+    if [[ $installed == "$commit" ]]; then
+        echo "Lilt is up to date ($commit)."
+        return
+    fi
+    if ! grep -Fxq '# Lilt update format 1' channel; then
+        echo 'No compatible update published yet. Kept the current installation.'
+        return
+    fi
+    if (( dry_run )); then
+        report 'Would verify and install' "$commit"
+        return
+    fi
+    unpack_source "$commit" "$digest"
+    # A new installer can still point to a pre-updater snapshot during release.
+    [[ -f uninstall.sh ]] && grep -Fxq '# Lilt update format 1' install.sh ||
+        die 'The published snapshot predates self-update. Kept the current installation.'
+    if [[ -f $unit ]]; then set -- "$@" --with-service; fi
+    if [[ -f $autostart_file ]]; then set -- "$@" --with-autostart; fi
+    bash ./install.sh "$@"
+    if [[ -f $unit ]] && command -v systemctl >/dev/null &&
+       fragment=$(systemctl --user show --property=FragmentPath --value lilt.service 2>/dev/null) &&
+       [[ $fragment -ef $unit ]]; then
+        systemctl --user try-restart lilt.service ||
+            echo 'Restart the Lilt user service to load the update.' >&2
+    fi
+    echo "Updated Lilt to $commit."
+}
+
+# The dispatcher passes its own resolved path separately from user options.
+# Never let a package, checkout or second prefix manage another installation.
+manage_from_cli() {
+    local executable=$1 installed=$2 operation=$3
+    shift 3
+    if [[ $operation == --uninstall ]]; then
+        parse_options --uninstall "$@"
+    else
+        parse_options "$@"
+        if (( uninstall || do_rollback || check_only || with_service || with_autostart )) ||
+           [[ -n $src_override ]]; then
+            die 'Use lilt --update with only --dry-run or destination options.'
+        fi
+    fi
+    if [[ -z $LILT_PREFIX && -z $LILT_BIN_DIR && $executable != "$HOME/.local/bin/lilt" &&
+          $executable == */bin/lilt ]]; then
+        LILT_PREFIX=${executable%/bin/lilt}
+        set -- --prefix "$LILT_PREFIX" "$@"
+    fi
+    resolve_paths
+    validate_paths
+    [[ $binary -ef $executable && -f $desktop ]] ||
+        die "No matching managed installation. Use your package manager or pass the original destination options."
+    check_ownership
+    reload=0
+    if (( uninstall )); then
+        uninstall_lilt
+    else
+        update_from_cli "$installed" "$@"
+    fi
+}
+# END CLI management
 
 # Bind the last upgrade snapshot to this prefix, its optional startup files
 # and their contents. A missing file must not be interpreted as a deletion.
@@ -787,6 +886,20 @@ cleanup() {
     exit "$status"
 }
 
+# Refresh comments only for recognized templates. Preserve all custom files.
+stock_settings() {
+    local digest
+    [[ -f $settings && ! -L $settings ]] || return 1
+    digest=$(sha256sum < "$settings") || return 1
+    # Exact stock templates, including the preview's external blur preset.
+    case ${digest%% *} in
+        a2ef8b133ffa2ed309b55d9809a8c0ea31e44d165c72d713703bbe9cea04dd33|\
+        33a9e3b518e57f48889d203db0c8c8a836e6684f5f70a99fda83c7da5d8f1724|\
+        a6e0398f2878521178e35208957922e58d7b01098ed8eff00293f09fed081609) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 apply_install() {
     local dest key tmp digest ui_digest
     # These are also read by the EXIT trap after the function returns.
@@ -812,7 +925,7 @@ apply_install() {
             done
             manifest "$snapshot" > "$snapshot/manifest"
         fi
-        [[ -e $settings ]] || keys+=(settings)
+        if [[ ! -e $settings ]] || stock_settings; then keys+=(settings); fi
     fi
 
     for key in "${keys[@]}"; do
@@ -841,7 +954,14 @@ apply_install() {
                 ui_digest=$(sha256sum < "${staged[ui_binary]}")
                 render_desktop "${digest%% *}" "${ui_digest%% *}" > "$tmp"
                 chmod 0644 "$tmp" ;;
-            settings) install -m 0644 -- packaging/config "$tmp" ;;
+            settings)
+                install -m 0644 -- packaging/config "$tmp"
+                if [[ -f $dest ]]; then
+                    if grep -Fxq 'blur=external' "$dest"; then
+                        sed -i 's/^# blur=auto$/blur=external/' "$tmp"
+                    fi
+                    chmod --reference="$dest" "$tmp"
+                fi ;;
             unit) render_unit > "$tmp"; chmod 0644 "$tmp" ;;
             autostart) render_autostart > "$tmp"; chmod 0644 "$tmp" ;;
         esac
@@ -1002,7 +1122,9 @@ main() {
                 report 'Would install' "${paths[$key]}"
             fi
         done
-        if [[ -e $settings ]]; then report 'Would keep' "$settings"; else report 'Would create' "$settings"; fi
+        if [[ ! -e $settings ]]; then report 'Would create' "$settings"
+        elif stock_settings; then report 'Would update stock settings' "$settings"
+        else report 'Would keep' "$settings"; fi
         if [[ -e $history_db ]]; then report 'Would keep' "$history_db"; fi
         exit 0
     fi

@@ -523,6 +523,7 @@ timeout 5 "$bin/lilt"
 python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" key Control_L s
 sleep 0.1
+[[ $(cat "$XDG_STATE_HOME/lilt/theme") == light ]]
 python3 "$driver" has-pixels
 python3 "$driver" set-dpi 144
 python3 "$driver" wait-width 690 5 >/dev/null
@@ -574,6 +575,19 @@ timeout 5 "$bin/lilt"
 python3 "$driver" wait-height 165 5 >/dev/null
 python3 "$driver" key Escape
 python3 "$driver" wait-gone 5
+
+# A fresh one-shot process must start light. One Ctrl+S then saves dark.
+kill "$ui"
+wait "$ui" || true
+ui=
+"$bin/lilt" &
+ui=$!
+python3 "$driver" wait-height 165 5 >/dev/null
+python3 "$driver" key Control_L s
+python3 "$driver" key Escape
+wait "$ui"
+ui=
+[[ $(cat "$XDG_STATE_HOME/lilt/theme") == dark ]]
 
 if [[ -n $wm ]]; then
     check_wm

@@ -113,14 +113,23 @@ Type an app name or abbreviation. Exact matches come first. Lilt uses successful
 | Select all or paste | **Ctrl+A** or **Ctrl+V** |
 | Delete the previous word | **Ctrl+Backspace** or **Ctrl+W** |
 | Clear the query | **Ctrl+U** |
-| Toggle dark and light mode | **Ctrl+S** |
+| Switch dark and light mode (remembered across launches) | **Ctrl+S** |
 | Dismiss | **Esc** or move focus away |
 
 Top-row and keypad digits work. Unavailable slots and repeated launch keys are ignored. Hover to select a result. Right-click, middle-click and scrolling are ignored. See [input and accessibility limits](docs/engineering.md#accessibility-pointer-and-text-limitations).
 
 ## Per-user installation and Alt+Space
 
-If you installed with curl or wget, repeat the command to upgrade to the latest published `main` build. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
+For a standalone install, including curl or wget, run these commands from any directory.
+
+```sh
+lilt --update --dry-run  # Check the published snapshot without installing it
+lilt --update            # Verify and install it, keeping settings, theme and history
+```
+
+Lilt checks for updates only when asked. It reads the commit and SHA-256 from the [published installer](https://kodejeet.github.io/lilt/install), verifies the source archive, then installs that build of `main`. Updating needs the same build tools as a fresh source install. A running Lilt systemd user service restarts after an update. Restart a manually launched resident yourself.
+
+Pass the original destination options for custom layouts. Older builds without `--update` can repeat the install command. To roll back a curl or wget installation, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. For packaged installs, use your package manager, such as `brew upgrade kodejeet/tap/lilt` for Homebrew.
 
 From a checkout or unpacked portable tarball, use the local installer.
 
@@ -138,13 +147,30 @@ From a checkout or unpacked portable tarball, use the local installer.
 
 Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It explains why it skips an incompatible or outdated build and shows which binaries it uses. A checkout builds from source if no suitable pair is available. Use `--source DIR` to require a particular pair. If that pair fails validation, installation stops.
 
-The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings and SQLite history survive upgrades, rollback and ordinary removal.
+The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings, the selected theme and SQLite history survive upgrades, rollback and ordinary removal.
 
 The Breakout icon ships in 13 PNG sizes from 16 to 512 pixels. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
 
 The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected. Spaces in binary paths are supported. For `--with-service`, choose a binary directory without apostrophes because systemd rejects them in executable paths.
 
-If your compositor or a GNOME extension blurs Lilt without advertising `ext_background_effect_v1`, add `external_blur=true` to `${XDG_CONFIG_HOME:-$HOME/.config}/lilt/config` (or override it at launch with `LILT_EXTERNAL_BLUR=1` / `0`).
+### Configuration
+
+Edit `${XDG_CONFIG_HOME:-$HOME/.config}/lilt/config`, save, then close and reopen Lilt. This works in resident mode too. The [commented example](packaging/config) lists the portable settings. A bad line produces a warning and leaves the other settings intact.
+
+```ini
+results=7
+blur=auto
+dark_opacity=52
+light_opacity=66
+```
+
+| Setting | Accepted values and behavior |
+| --- | --- |
+| `results` | `6`, `7`, or `8` visible apps. |
+| `blur` | `auto` requests blur from the desktop and falls back to a nearly opaque panel. `off` skips blur. `external` makes the panel translucent for an existing desktop blur rule. |
+| `dark_opacity`, `light_opacity` | Whole percentages from `1` to `100`. Lower values reveal more of the background. These apply only to the glass panel. |
+
+Adjust blur strength in your desktop's settings. With `blur=external`, the background stays sharp unless a rule blurs `local.lilt.Launcher`. See [optional desktop integration](integrations/gnome/README.md) for a GNOME example.
 
 ### GNOME
 
@@ -356,21 +382,31 @@ To keep Lilt installed and return to on-demand use, run `systemctl --user disabl
 
 ## Uninstall
 
+For standalone installations (including curl and wget), run the installed dispatcher from any directory. Removal uses Bash and works offline.
+
+```sh
+lilt --uninstall                   # Keep settings, theme, history and rollback backup
+lilt --uninstall --purge --dry-run # Preview removal including user data
+lilt --uninstall --purge           # Remove Lilt and its user data
+```
+
+Use the original destination options for custom layouts. For Homebrew and distribution packages, use your package manager. Older builds without this flag can use the commands below.
+
 From a checkout or unpacked portable tarball, choose **one** command.
 
 ```sh
-./uninstall.sh                   # Keep settings, launch history and rollback backup
-./uninstall.sh --purge           # Also delete those three, including SQLite sidecar files
+./uninstall.sh                   # Keep settings, theme, history and rollback backup
+./uninstall.sh --purge           # Also delete user data, including SQLite sidecar files
 ./uninstall.sh --purge --dry-run # Preview a purge without changing anything
 ```
 
-For a curl installation, run the command below. Append `--purge` to also delete user data. With wget, use the same `bash -s -- --uninstall` arguments.
+For an older curl installation, run the command below. Append `--purge` to also delete user data. With wget, use the same `bash -s -- --uninstall` arguments.
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bash -s -- --uninstall
 ```
 
-Lilt stops and disables its managed user service when needed, removes its binaries, desktop entry, icons and optional startup files, then reports what it removed and kept. Use the same destination options you used for installation, such as `--prefix DIR`. You can also purge after a regular uninstall.
+Lilt stops and disables its managed user service when needed, removes its binaries, desktop entry, icons and optional startup files, then reports what it removed and kept. Use the same destination options you used for installation, such as `--prefix DIR`. A purge includes the default history database, saved theme and rollback backup. It leaves custom `LILT_HISTORY` paths and unrelated files alone. After ordinary removal, use the checkout or downloaded installer to purge remaining data.
 
 Edited startup entries, modified executables or icons and package-owned files block removal. Manual shortcuts, unrelated files and external `LILT_HISTORY` paths stay untouched.
 
@@ -408,7 +444,7 @@ Edited startup entries, modified executables or icons and package-owned files bl
 - [Service](src/ui/service.rs) owns the D-Bus name and forwards activation commands to the Wayland event loop through a channel, without a GLib main loop. [Draw](src/ui/draw.rs) and [icons](src/ui/icons.rs) contain the software renderer and icon resolver, including golden snapshot, fallback-font, bounded-input and property tests.
 - [Build choices, native alternatives, limitations and packaging notes](docs/engineering.md) describe the trade-offs, input/localization and accessibility bounds, compatibility details and manual checks. [Measurement commands and definitions](docs/benchmarks.md) cover startup, search, memory, idle CPU, disk use and build costs.
 
-The runtime contains no remote search, telemetry or shell extension. Its only persistent data is the local launch-history SQLite file (created after a successful launch); it runs no persistent service unless you enable the optional user unit. Applications that you choose to launch have their own behavior.
+Lilt searches locally and collects no telemetry. It saves successful launches in SQLite and remembers your Ctrl+S choice in `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/theme`. Typed queries stay in memory. Only an explicit `lilt --update` or `lilt --update --dry-run` checks for a new build. Applications you launch have their own network and privacy settings.
 
 ## License
 

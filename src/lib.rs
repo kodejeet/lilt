@@ -7,6 +7,21 @@ pub mod limited;
 pub mod search;
 pub mod session;
 
+/// Shared XDG state for Lilt. Unlike the history database, this directory
+/// is independent of the optional LILT_HISTORY file override.
+pub fn state_dir() -> Option<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let base = env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    base.is_absolute().then(|| base.join("lilt"))
+}
+
 /// Read rollup counters only in probe builds, after taking the latency stamp.
 #[cfg(feature = "probe")]
 pub fn sample_visible() {

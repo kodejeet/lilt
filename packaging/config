@@ -1,7 +1,18 @@
-# Number of visible applications. Choose 6, 7 or 8.
+# Save this file, then close and reopen Lilt to apply changes.
+# Lines starting with # are comments. Remove # to activate a setting.
+
+# Number of visible apps. Choose 6, 7 or 8.
 results=7
 
-# Use the translucent Midnight Glass tint when an external compositor rule or
-# GNOME extension blurs Lilt without advertising ext_background_effect_v1.
-# Set to true or false. LILT_EXTERNAL_BLUR=1 or 0 overrides this setting.
-# external_blur=false
+# Choose one background mode.
+#   auto      Ask your desktop for blur. Fall back to a nearly opaque panel.
+#   off       Use a nearly opaque panel without requesting blur.
+#   external  Use transparency with your own desktop blur rule.
+# For example, if Blur My Shell already blurs local.lilt.Launcher, use blur=external.
+# blur=auto
+
+# Glass opacity in each theme. Use whole percentages from 1 to 100.
+# Lower values reveal more of the background. Ctrl+S switches themes.
+# Adjust blur strength in your desktop's blur settings.
+dark_opacity=52
+light_opacity=66

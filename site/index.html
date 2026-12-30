@@ -142,6 +142,7 @@ brew install kodejeet/tap/lilt</code>
       <span class="feedback" role="status"></span>
     </div>
     <p>Install <a href="https://github.com/kodejeet/lilt#linux-distribution-packages">Rust and the build dependencies</a> first.</p>
+    <p>For curl and wget installs, run <code>lilt --update</code> to upgrade or <code>lilt --uninstall</code> to remove Lilt. <a href="https://github.com/kodejeet/lilt#uninstall">Manage saved data</a>.</p>
     <div class="dialog-foot">
       <a href="https://github.com/kodejeet/lilt#quick-start">Build from source</a>
       <a href="https://github.com/kodejeet/lilt#per-user-installation-and-altspace">Set up Alt + Space</a>
@@ -158,8 +159,9 @@ brew install kodejeet/tap/lilt</code>
       </button>
     </div>
     <ul>
-      <li><strong>No network calls or telemetry.</strong> Lilt contains no remote search, analytics, crash reporting, or shell extension.</li>
-      <li><strong>Local launch history only.</strong> Successful launches are saved in a local SQLite file at <code>${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3</code> (up to 512 records). Delete it anytime to reset rankings.</li>
+      <li><strong>Local search, no telemetry.</strong> Lilt only checks for updates when you run <code>lilt --update</code>, including with <code>--dry-run</code>.</li>
+      <li><strong>Local launch history.</strong> Successful launches are saved in a local SQLite file at <code>${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3</code> (up to 512 records). Delete it anytime to reset rankings.</li>
+      <li><strong>Theme preference.</strong> Ctrl+S saves your choice in <code>${XDG_STATE_HOME:-$HOME/.local/state}/lilt/theme</code>.</li>
       <li><strong>No query history.</strong> Typed search queries are never persisted.</li>
       <li><strong>Launched apps.</strong> Applications you open through Lilt follow their own privacy policies.</li>
     </ul>

@@ -5,17 +5,23 @@ All notable changes to Lilt are recorded here. No tagged release or published bi
 ## Unreleased (`0.1.0` pre-beta)
 
 ### Added
+
 - `--version` / `-V` flags on both `lilt` and `lilt-ui`.
-- `external_blur=true|false` option in `${XDG_CONFIG_HOME:-$HOME/.config}/lilt/config` for compositors or extensions that blur Lilt without advertising `ext_background_effect_v1` (`LILT_EXTERNAL_BLUR=1|0` overrides it).
-- Minimal landing page under `site/` deployed via `.github/workflows/pages.yml` to https://kodejeet.github.io/lilt/, including the `/install` wrapper.
+- Standalone installations now support `lilt --update`, offline `lilt --uninstall` and `lilt --uninstall --purge`. Use `--dry-run` to preview either operation. Ordinary removal keeps settings, theme, history and the rollback backup.
+- The [public installer](https://kodejeet.github.io/lilt/install) and updater use the same verified snapshot of `main` from GitHub Pages.
+- [Configuration](README.md#configuration) now supports `blur=auto|off|external` and separate dark and light opacity. Saving and reopening applies changes in both on-demand and resident mode. The legacy `external_blur` key still works. An explicit `blur` setting takes priority.
 - Native `ubuntu-24.04-arm` (`aarch64`) build, test, and `--version` CI job.
 
 ### Changed
+
+- Ctrl+S remembers your light or dark theme across launches.
+- Cold starts overlap icon discovery with display setup and skip duplicate icon search paths.
 - Midnight Glass dark theme (default) with `Ctrl+S` toggle to the warm cream light theme, native Wayland `ext_background_effect_v1` blur, and X11 `_KDE_NET_WM_BLUR_BEHIND_REGION` detection.
 - Moved **Per-user installation and Alt+Space** above **Compatibility** and below **Controls** in `README.md`, and unified install commands on `https://kodejeet.github.io/lilt/install`.
 - Set `LILT_MAINTAINER` to `kodejeet <kodejeet@users.noreply.github.com>` and `LILT_HOMEPAGE` to `https://kodejeet.github.io/lilt/`.
 
 ### Known limitations
+
 - Linux only (Wayland and X11); Windows and macOS are unsupported.
 - No AT-SPI screen-reader tree, `text-input-v3`/IME composition windows, or HarfBuzz complex-script shaping.
 - Minimal Alpine with the dynamic musl build requires `libgcc` for `libgcc_s.so.1`.

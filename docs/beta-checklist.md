@@ -7,7 +7,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 ## Beta bar
 
 - [x] Complete daily launcher session matrix coverage (earlier live GNOME Wayland checks and automated suites pass, including `scripts/test-matrix.sh` in a private headless GNOME Shell 50 session for mixed-DPI/multi-monitor placement, monitor hotplug, runtime scale changes, overview, workspace switching, Alt+Tab, fullscreen windows, lock screen, rapid Alt+Space and immediate reopen after launch; real logout/login remains a manual check)
-- [x] Safe install, upgrade and uninstall (`tests/install.rs`; real systemd logout/login remains a manual check)
+- [x] Standalone install, update, rollback and offline removal with or without `--purge` (`tests/install.rs`). Real systemd logout/login remains a manual check.
 - [x] Graceful handling of malformed desktop files, fonts and icons (bounded reads/decoding, rejection tests and deterministic parser property tests)
 - [x] Check memory growth over 1,000 cycles on both backends. See [measured deltas and limits](benchmarks.md) for the warm-up and sampling rules.
 - [x] Verify native X11 under eleven WM configurations and bare Xvfb.
@@ -33,7 +33,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
   - [x] Cover rejection of fonts with no visible glyph outlines (the Cantarell-VF blank-glyph issue)
   - [x] Verify the light palette keeps identical geometry and the dark palette/fixtures remain unchanged
 - [x] Pointer unit/live handler tests: logical row hit-testing across integer/fractional scales, hover/click/cancel/non-left/axis actions, panel-surface filtering, capability release/recycle, pending-launch duplicate suppression and synthetic click launch
-- [x] Ctrl+S light/dark palette toggle tests (non-repeating press, key-repeat ignored, query unchanged, live redraw)
+- [x] Ctrl+S light/dark palette toggle tests (key repeat ignored, query unchanged, live redraw, saved choice restored on a fresh launch)
 - [x] Parser fuzz/property tests for malformed `.desktop` files, invalid UTF-8, huge lines, weird IDs, malformed/mutated fonts and malformed PNG/theme data (`src/catalog.rs`, `src/ui/draw.rs`, `src/ui/icons.rs`)
 - [x] PNG icons decode and downscale row-by-row; parity tests compare streaming output byte-for-byte with full decode plus resize across RGB/RGBA/grayscale/alpha/palette/16-bit, equal-size, downscale and upscale cases, with interlaced/APNG fallback and truncated/oversized rejection
 - [x] Dedicated `dbus-run-session` integration suite (`scripts/test-dbus.sh`) for dispatcher/service activation, fallback exec, missing/malformed/rejected-auth buses, second resident, missing-bus and rejected-auth resident failures, Ping/GetMachineId/Introspect, unknown methods and non-absent activation errors

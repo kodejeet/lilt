@@ -207,6 +207,7 @@ pub struct Cache {
     entries: HashMap<(String, u32), Entry>,
     bytes: usize,
     paths: Option<IconPaths>,
+    discovery: Option<thread::JoinHandle<IconPaths>>,
     sender: Sender<IconEvent>,
 }
 
@@ -216,8 +217,26 @@ impl Cache {
             entries: HashMap::new(),
             bytes: 0,
             paths: None,
+            discovery: None,
             sender,
         }
+    }
+
+    /// For a one-shot launch only, overlap theme discovery with display setup,
+    /// keyboard setup and indexing. Wait for it at the first named icon so
+    /// the first frame still has the same PNGs and theme precedence. Resident
+    /// sessions keep lazy discovery and never spawn this worker.
+    pub(super) fn for_session(resident: bool) -> (Self, calloop::channel::Channel<IconEvent>) {
+        let (sender, channel) = calloop::channel::channel();
+        let mut cache = Self::new(sender);
+        if !resident {
+            cache.discovery = thread::Builder::new()
+                .name("lilt-icon-paths".into())
+                .stack_size(512 * 1024)
+                .spawn(IconPaths::discover)
+                .ok();
+        }
+        (cache, channel)
     }
 
     /// Run once on opening the panel, never on a keystroke or a timer.
@@ -259,7 +278,12 @@ impl Cache {
             inspect(PathBuf::from(description), size)
         } else {
             self.paths
-                .get_or_insert_with(IconPaths::discover)
+                .get_or_insert_with(|| {
+                    self.discovery
+                        .take()
+                        .and_then(|worker| worker.join().ok())
+                        .unwrap_or_else(IconPaths::discover)
+                })
                 .resolve(description, size)
         };
         match resolved {
@@ -599,6 +623,9 @@ fn icon_dirs(roots: &[PathBuf], themes: &[String], parents: &mut Vec<Source>) ->
             // Breeze uses apps/48, while hicolor uses 48x48/apps.
             let index = Source::new(base.path.join("index.theme"));
             if let Ok(text) = limited::read_to_string_limited(&index.path, MAX_THEME_BYTES) {
+                // Large themes list hundreds of directories. Check uniqueness in
+                // linear time without changing the ordered search vector.
+                let mut seen: HashSet<_> = dirs.iter().map(|d| d.path.clone()).collect();
                 for key in ["Directories", "ScaledDirectories"] {
                     for entry in setting(&text, "[Icon Theme]", key)
                         .unwrap_or_default()
@@ -614,7 +641,7 @@ fn icon_dirs(roots: &[PathBuf], themes: &[String], parents: &mut Vec<Source>) ->
                             continue;
                         }
                         let dir = base.path.join(relative);
-                        if !dirs.iter().any(|d| d.path == dir) {
+                        if seen.insert(dir.clone()) {
                             let dir = Source::new(dir);
                             if dir.is_dir() {
                                 dirs.push(dir);
@@ -1193,6 +1220,31 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn cold_discovery_joins_once_and_residents_stay_lazy() {
+        let (resident, _) = Cache::for_session(true);
+        assert!(resident.paths.is_none() && resident.discovery.is_none());
+        let root = temp_dir("early-theme");
+        let file = root.join("theme/64x64/apps/editor.png");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        Pixmap::new(2, 2).unwrap().save_png(&file).unwrap();
+        let (sender, _channel) = calloop::channel::channel();
+        let mut cache = Cache::new(sender);
+        let dir = root.clone();
+        cache.discovery = Some(thread::spawn(move || {
+            IconPaths::new(vec![dir], &["theme".into()])
+        }));
+        // First catalog scan happens after starting discovery.
+        cache.refresh(true);
+        assert!(cache.get(Some("editor"), 16).is_some());
+        assert!(cache.discovery.is_none() && cache.paths.is_some());
+        assert!(cache.get(Some("editor"), 32).is_some());
+        fs::remove_file(file).unwrap();
+        cache.refresh(false);
+        assert!(cache.entries.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
