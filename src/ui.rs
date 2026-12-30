@@ -1364,6 +1364,7 @@ fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
     // pay for reading 180 desktop files before anyone presses the shortcut.
     let conn = Connection::connect_to_env()
         .map_err(|error| format!("could not connect to Wayland: {error}"))?;
+    let (icons, icon_channel) = icons::Cache::for_session(resident);
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn)
         .map_err(|error| format!("could not read Wayland globals: {error}"))?;
     let qh = event_queue.handle();
@@ -1380,8 +1381,6 @@ fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let output_state = OutputState::new(&globals, &qh);
     let seat_state = SeatState::new(&globals, &qh);
-    let (icon_sender, icon_channel): (Sender<icons::IconEvent>, Channel<icons::IconEvent>) =
-        calloop::channel::channel();
     loop_handle
         .insert_source(icon_channel, |event, _, state: &mut State| {
             if let Event::Msg(event) = event {
@@ -1428,12 +1427,7 @@ fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
         caret_timer: None,
         pending_paste: None,
         presented: None,
-        app: App::new(
-            resident,
-            rows,
-            app_id.clone(),
-            icons::Cache::new(icon_sender),
-        ),
+        app: App::new(resident, rows, app_id.clone(), icons),
         #[cfg(not(feature = "probe"))]
         pending_launch: None,
         #[cfg(feature = "probe")]

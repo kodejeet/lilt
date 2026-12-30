@@ -2078,6 +2078,7 @@ fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
     let display = std::env::var("DISPLAY").ok();
     let (conn, screen_num) = RustConnection::connect(display.as_deref())
         .map_err(|error| format!("could not connect to X11: {error}"))?;
+    let (icons, icon_channel) = icons::Cache::for_session(resident);
     let conn = Arc::new(conn);
     let root = conn.setup().roots[screen_num].root;
     let atoms = Atoms::new(&*conn)
@@ -2123,8 +2124,6 @@ fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
     let event_loop = EventLoop::<State>::try_new()
         .map_err(|error| format!("could not create event loop: {error}"))?;
     let loop_handle = event_loop.handle();
-    let (icon_sender, icon_channel): (Sender<icons::IconEvent>, Channel<icons::IconEvent>) =
-        calloop::channel::channel();
     loop_handle
         .insert_source(icon_channel, |event, _, state: &mut State| {
             if let ChannelEvent::Msg(event) = event {
@@ -2162,12 +2161,7 @@ fn setup(resident: bool) -> Result<(State, EventLoop<'static, State>), String> {
         #[cfg(not(feature = "probe"))]
         pending_launch: None,
         presented: None,
-        app: App::new(
-            resident,
-            rows,
-            app_id.clone(),
-            icons::Cache::new(icon_sender),
-        ),
+        app: App::new(resident, rows, app_id.clone(), icons),
     };
 
     if resident {
