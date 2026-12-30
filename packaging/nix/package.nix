@@ -41,6 +41,7 @@ rustPlatform.buildRustPackage {
     "--skip=ui::icons::tests::missing_converter_oversized_output_timeout_and_large_svg_are_bounded"
     "--skip=failed_install_reverts_fresh_and_upgraded_files"
     "--skip=offline_dispatcher_uninstall"
+    "--skip=dispatcher_updates_only_verified_snapshots_and_keeps_user_data"
     "--skip=installer_migrates_legacy_icons_and_protects_user_files"
     "--skip=installer_service_shutdown_and_explicit_purge"
     "--skip=installer_purge_preflights_links_and_edited_files_before_service_changes"

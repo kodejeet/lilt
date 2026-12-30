@@ -2,6 +2,12 @@
 !Cargo.lock
 !Cargo.toml
 !build.rs
+!install.sh
+!packaging/
+!packaging/local.lilt.Launcher.desktop
+!packaging/lilt.service
+!packaging/autostart/
+!packaging/autostart/local.lilt.Launcher.desktop
 !.cargo/
 !.cargo/config.toml
 !scripts/
