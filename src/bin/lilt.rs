@@ -18,7 +18,7 @@ const ABSENT_ERRORS: [&str; 2] = [
 
 fn usage() {
     println!(
-        "Usage: lilt [--resident] [--version]\n  --resident  Start hidden and keep the application index in memory\n  --version   Print the version and exit"
+        "Usage: lilt [--resident | --version | --uninstall [--purge] [--dry-run] [destination options]]\n  --resident  Start hidden and keep the application index in memory\n  --version   Print the version and exit\n  --uninstall Remove a standalone installation offline. Keep settings and history unless --purge is given.\n  --dry-run   Preview removal. Use lilt --uninstall --help for destination options."
     );
 }
 
@@ -381,10 +381,28 @@ fn call_resident(id: &str) -> io::Result<Result<(), String>> {
     }
 }
 
+// Only pay for Bash on explicit removal. The script and packaging templates
+// come from this build, never the current directory or a network download.
+fn uninstall(args: &[std::ffi::OsString]) -> ExitCode {
+    let result = env::current_exe().map(|executable| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(include_str!(concat!(env!("OUT_DIR"), "/uninstall.bash")))
+            .arg("lilt")
+            .arg(executable)
+            .args(args)
+            .exec()
+    });
+    let error = result.unwrap_or_else(|error| error);
+    eprintln!("Lilt: could not start the uninstaller (requires Bash): {error}");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => {}
+        [flag, rest @ ..] if flag == "--uninstall" => return uninstall(rest),
         [flag] if flag == "--resident" => exec_ui(&args),
         [flag] if flag == "--help" || flag == "-h" => {
             usage();
@@ -395,7 +413,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {
-            eprintln!("Usage: lilt [--resident] [--version]");
+            eprintln!(
+                "Usage: lilt [--resident | --version | --uninstall [--purge] [--dry-run] [destination options]]"
+            );
             return ExitCode::FAILURE;
         }
     }

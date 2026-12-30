@@ -880,3 +880,75 @@ fn installer_migrates_legacy_icons_and_protects_user_files() {
     assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
     assert!(cache.exists());
 }
+
+#[test]
+fn offline_dispatcher_uninstall() {
+    for purge in [false, true] {
+        let f = Fixture::new("offline-cli");
+        if fs::metadata(&f.root).unwrap().uid() == 0 {
+            return;
+        }
+        let prefix = f.root.join("custom prefix");
+        let mut args = vec!["--with-service", "--with-autostart"];
+        let (binary, desktop) = if purge {
+            args.extend(["--prefix", prefix.to_str().unwrap()]);
+            (
+                prefix.join("bin/lilt"),
+                prefix.join("share/applications/local.lilt.Launcher.desktop"),
+            )
+        } else {
+            (f.binary(), f.desktop())
+        };
+        let install = f.run("install.sh", &args);
+        assert!(
+            install.status.success(),
+            "{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        // Debug binaries may use relocations that the portable installer rejects.
+        // Substitute the test dispatcher and its digest after installing the fixture.
+        let manifest = fs::read_to_string(&desktop).unwrap();
+        let old = Fixture::digest(&binary);
+        copy(Path::new(env!("CARGO_BIN_EXE_lilt")), &binary);
+        fs::write(&desktop, manifest.replace(&old, &Fixture::digest(&binary))).unwrap();
+        let ui = binary.with_file_name("lilt-ui");
+        let original = fs::read(&ui).unwrap();
+        let history = f.home.join(".local/state/lilt/history.sqlite3");
+        fs::create_dir_all(history.parent().unwrap()).unwrap();
+        fs::write(&history, "keep").unwrap();
+        fs::remove_dir_all(&f.repo).unwrap();
+        let cli = |args: &[&str]| f.run(binary.to_str().unwrap(), args);
+        assert!(!cli(&["--uninstall", "--rollback"]).status.success());
+        assert!(!cli(&["--uninstall", "--prefix", "/bogus"]).status.success());
+        let preview = cli(&["--uninstall", "--dry-run", "--purge"]);
+        assert!(
+            preview.status.success(),
+            "{}",
+            String::from_utf8_lossy(&preview.stderr)
+        );
+        assert!(String::from_utf8_lossy(&preview.stdout).contains("Would remove"));
+        assert!(binary.exists() && ui.exists() && desktop.exists() && history.exists());
+        fs::write(&ui, "edited").unwrap();
+        assert!(!cli(&["--uninstall", "--purge"]).status.success());
+        assert!(binary.exists() && desktop.exists() && history.exists());
+        fs::write(&ui, original).unwrap();
+        let remove = if purge {
+            cli(&["--uninstall", "--purge"])
+        } else {
+            cli(&["--uninstall"])
+        };
+        assert!(
+            remove.status.success(),
+            "{}",
+            String::from_utf8_lossy(&remove.stderr)
+        );
+        assert!(!binary.exists() && !ui.exists() && !desktop.exists());
+        assert!(
+            !f.config
+                .join("autostart/local.lilt.Launcher.desktop")
+                .exists()
+        );
+        assert_eq!(f.settings().exists(), !purge);
+        assert_eq!(history.exists(), !purge);
+    }
+}

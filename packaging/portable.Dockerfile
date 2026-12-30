@@ -8,7 +8,9 @@ COPY --from=bootstrap /usr/local/cargo/bin/rustup /usr/local/bin/rustup
 RUN ln -s rustup /usr/local/bin/cargo && ln -s rustup /usr/local/bin/rustc && \
     rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
 WORKDIR /build
-COPY Cargo.lock Cargo.toml build.rs ./
+COPY Cargo.lock Cargo.toml build.rs install.sh ./
+COPY packaging/local.lilt.Launcher.desktop packaging/lilt.service ./packaging/
+COPY packaging/autostart/local.lilt.Launcher.desktop ./packaging/autostart/
 COPY .cargo/config.toml .cargo/config.toml
 COPY scripts/release.sh scripts/check-portable.sh ./scripts/
 COPY src ./src

@@ -356,6 +356,16 @@ To keep Lilt installed and return to on-demand use, run `systemctl --user disabl
 
 ## Uninstall
 
+For standalone installations (including curl and wget), run the installed dispatcher from any directory. Removal uses Bash and works offline.
+
+```sh
+lilt --uninstall                   # Keep settings, history and rollback backup
+lilt --uninstall --purge --dry-run # Preview removal including user data
+lilt --uninstall --purge           # Remove Lilt and its user data
+```
+
+Use the original destination options for custom layouts. For Homebrew and distribution packages, use your package manager. Older builds without this flag can use the commands below.
+
 From a checkout or unpacked portable tarball, choose **one** command.
 
 ```sh
@@ -364,7 +374,7 @@ From a checkout or unpacked portable tarball, choose **one** command.
 ./uninstall.sh --purge --dry-run # Preview a purge without changing anything
 ```
 
-For a curl installation, run the command below. Append `--purge` to also delete user data. With wget, use the same `bash -s -- --uninstall` arguments.
+For an older curl installation, run the command below. Append `--purge` to also delete user data. With wget, use the same `bash -s -- --uninstall` arguments.
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bash -s -- --uninstall

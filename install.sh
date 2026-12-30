@@ -2,6 +2,7 @@
 # Run from a checkout, a portable bundle, or a standalone download.
 # The standalone path verifies a source archive and builds with Cargo.
 # All changes to the installation are made in this file.
+# BEGIN offline uninstall
 set -euo pipefail
 
 usage() {
@@ -241,6 +242,8 @@ check_ownership() {
     fi
 }
 
+# END offline uninstall
+
 detect_host_arch() {
     case "$(uname -m)" in
         x86_64|amd64) echo "x86_64" ;;
@@ -450,6 +453,7 @@ report_environment() {
     fi
 }
 
+# BEGIN offline uninstall
 render_desktop() {
     local line key legacy=${3:-0}
     while IFS= read -r line; do
@@ -529,6 +533,8 @@ check_startup_files() {
     fi
 }
 
+# END offline uninstall
+
 # Download only the pinned application source and packaging data. No second
 # installer is run. Keep the temporary build separate from any local checkout.
 download_source() {
@@ -592,7 +598,8 @@ select_source() {
             continue
         fi
         if [[ -f Cargo.toml && -d src ]]; then
-            newer=$(find src Cargo.toml Cargo.lock build.rs -type f \
+            newer=$(find src Cargo.toml Cargo.lock build.rs install.sh packaging/lilt.service \
+                packaging/local.lilt.Launcher.desktop packaging/autostart/local.lilt.Launcher.desktop -type f \
                 \( -newer "$candidate/lilt" -o -newer "$candidate/lilt-ui" \) -print -quit)
             if [[ -n $newer ]]; then
                 report 'Skipping' "$candidate (older than $newer)" >&2
@@ -612,6 +619,7 @@ select_source() {
     fi
 }
 
+# BEGIN offline uninstall
 # Only touch the service that belongs to this installation. A system package
 # or another prefix may have a unit with exactly the same name.
 stop_user_service() {
@@ -745,6 +753,26 @@ uninstall_lilt() {
     if (( ! removed )); then echo 'Nothing to remove.'; fi
     echo 'Manual desktop shortcuts are unchanged.'
 }
+
+# The dispatcher passes its own resolved path separately from user options.
+# Never let a package, checkout or second prefix remove another installation.
+uninstall_from_cli() {
+    local executable=$1
+    shift
+    parse_options --uninstall "$@"
+    if [[ -z $LILT_PREFIX && -z $LILT_BIN_DIR && $executable != "$HOME/.local/bin/lilt" &&
+          $executable == */bin/lilt ]]; then
+        LILT_PREFIX=${executable%/bin/lilt}
+    fi
+    resolve_paths
+    validate_paths
+    [[ $binary -ef $executable && -f $desktop ]] ||
+        die "No matching managed installation. Use your package manager or pass the original destination options."
+    check_ownership
+    reload=0
+    uninstall_lilt
+}
+# END offline uninstall
 
 # Bind the last upgrade snapshot to this prefix, its optional startup files
 # and their contents. A missing file must not be interpreted as a deletion.
