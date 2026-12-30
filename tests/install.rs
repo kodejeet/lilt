@@ -110,6 +110,7 @@ impl Fixture {
             .args(args)
             .env_clear()
             .env("HOME", &self.home)
+            .env("TMPDIR", &self.root)
             .env("XDG_DATA_HOME", &self.data)
             .env("XDG_CONFIG_HOME", &self.config)
             .env(
@@ -154,6 +155,15 @@ impl Fixture {
             .next()
             .unwrap()
             .to_owned()
+    }
+
+    fn use_dispatcher(binary: &Path, desktop: &Path) {
+        // Debug binaries may use relocations that the portable installer rejects.
+        // Substitute the test dispatcher and its digest after installing the fixture.
+        let manifest = fs::read_to_string(desktop).unwrap();
+        let old = Fixture::digest(binary);
+        copy(Path::new(env!("CARGO_BIN_EXE_lilt")), binary);
+        fs::write(desktop, manifest.replace(&old, &Fixture::digest(binary))).unwrap();
     }
 
     fn assert_installed(&self, label: &str, ui_label: &str) {
@@ -927,12 +937,7 @@ fn offline_dispatcher_uninstall() {
             "{}",
             String::from_utf8_lossy(&install.stderr)
         );
-        // Debug binaries may use relocations that the portable installer rejects.
-        // Substitute the test dispatcher and its digest after installing the fixture.
-        let manifest = fs::read_to_string(&desktop).unwrap();
-        let old = Fixture::digest(&binary);
-        copy(Path::new(env!("CARGO_BIN_EXE_lilt")), &binary);
-        fs::write(&desktop, manifest.replace(&old, &Fixture::digest(&binary))).unwrap();
+        Fixture::use_dispatcher(&binary, &desktop);
         let ui = binary.with_file_name("lilt-ui");
         let original = fs::read(&ui).unwrap();
         let history = f.home.join(".local/state/lilt/history.sqlite3");
@@ -977,4 +982,130 @@ fn offline_dispatcher_uninstall() {
         assert_eq!(history.exists(), !purge);
         assert_eq!(theme.exists(), !purge);
     }
+}
+
+#[test]
+fn dispatcher_updates_only_verified_snapshots_and_keeps_user_data() {
+    let f = Fixture::new("update");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    let prefix = f.root.join("custom prefix");
+    let binary = prefix.join("bin/lilt");
+    let desktop = prefix.join("share/applications/local.lilt.Launcher.desktop");
+    let options = [
+        "--prefix",
+        prefix.to_str().unwrap(),
+        "--with-autostart",
+        "--with-service",
+    ];
+    let installed = f.run("install.sh", &options);
+    assert!(installed.status.success(), "{installed:?}");
+    Fixture::use_dispatcher(&binary, &desktop);
+    let original = Fixture::digest(&binary);
+    let state = f.home.join(".local/state/lilt");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("theme"), "light").unwrap();
+    fs::write(state.join("history.sqlite3"), "history").unwrap();
+    fs::write(f.settings(), "results=8\n").unwrap();
+
+    // Use a real installer and ELF pair. Only HTTPS is simulated.
+    let commit = "a".repeat(40);
+    let name = format!("lilt-{commit}");
+    let tarball = f.home.join("archive");
+    write_binary(&f.repo.join("target/release/lilt"), "v2");
+    write_binary(&f.repo.join("target/release/lilt-ui"), "v2-ui");
+    let template = fs::read_to_string(f.repo.join("install.sh")).unwrap();
+    fs::rename(&f.repo, f.root.join(&name)).unwrap();
+    assert!(
+        Command::new("tar")
+            .current_dir(&f.root)
+            .arg("-czf")
+            .arg(&tarball)
+            .arg(&name)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(f.root.join(&name)).unwrap();
+
+    let curl = f.root.join("fakebin/curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/bash
+set -eu
+case ${!#} in
+    https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh) cp "$HOME/channel" channel ;;
+    https://github.com/kodejeet/lilt/archive/*.tar.gz) cp "$HOME/archive" source.tar.gz ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    make_executable(&curl);
+    let channel = f.home.join("channel");
+    let publish = |hash: &str| {
+        let mut contents = String::from("touch \"$HOME/metadata-executed\"\n");
+        for line in template.lines() {
+            if line.starts_with("    local commit=") {
+                contents.push_str(&format!("    local commit={commit}"));
+            } else if line.starts_with("    local digest=") {
+                contents.push_str(&format!("    local digest={hash}"));
+            } else {
+                contents.push_str(line);
+            }
+            contents.push('\n');
+        }
+        fs::write(&channel, contents).unwrap();
+    };
+    let cli = |args: &[&str]| f.run(binary.to_str().unwrap(), args);
+    for flag in ["--purge", "--uninstall", "--rollback", "--with-service"] {
+        assert!(!cli(&["--update", flag]).status.success());
+    }
+    publish("invalid");
+    let malformed = cli(&["--update"]);
+    assert!(!malformed.status.success());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("Invalid Lilt update"));
+    publish(&"0".repeat(64));
+    let bad = cli(&["--update"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("source.tar.gz: FAILED"));
+    publish(&Fixture::digest(&tarball));
+    let valid = fs::read_to_string(&channel).unwrap();
+    fs::write(&channel, valid.replace("# Lilt update format 1", "")).unwrap();
+    let old = cli(&["--update"]);
+    assert!(old.status.success() && String::from_utf8_lossy(&old.stdout).contains("No compatible"));
+    fs::write(&channel, valid).unwrap();
+    let preview = cli(&["--update", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains(&commit));
+    assert_eq!(Fixture::digest(&binary), original);
+    assert!(!state.join("install-backup").exists());
+
+    let update = cli(&["--update"]);
+    assert!(update.status.success(), "{update:?}");
+    assert!(!f.home.join("metadata-executed").exists());
+    assert!(fs::read(&binary).unwrap().ends_with(b"v2"));
+    assert!(
+        fs::read(binary.with_file_name("lilt-ui"))
+            .unwrap()
+            .ends_with(b"v2-ui")
+    );
+    assert!(prefix.join("lib/systemd/user/lilt.service").exists());
+    assert!(
+        f.config
+            .join("autostart/local.lilt.Launcher.desktop")
+            .exists()
+    );
+    assert!(!f.binary().exists());
+    assert_eq!(
+        Fixture::digest(&state.join("install-backup/binary")),
+        original
+    );
+    assert_eq!(fs::read_to_string(f.settings()).unwrap(), "results=8\n");
+    assert_eq!(fs::read_to_string(state.join("theme")).unwrap(), "light");
+    assert_eq!(
+        fs::read_to_string(state.join("history.sqlite3")).unwrap(),
+        "history"
+    );
 }

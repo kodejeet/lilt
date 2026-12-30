@@ -16,9 +16,20 @@ const ABSENT_ERRORS: [&str; 2] = [
     "org.freedesktop.DBus.Error.NameHasNoOwner",
 ];
 
+const USAGE: &str = "Usage: lilt [--resident | --version | --update | --uninstall [--purge]]";
+
 fn usage() {
     println!(
-        "Usage: lilt [--resident | --version | --uninstall [--purge] [--dry-run] [destination options]]\n  --resident  Start hidden and keep the application index in memory\n  --version   Print the version and exit\n  --uninstall Remove a standalone installation offline. Keep settings and history unless --purge is given.\n  --dry-run   Preview removal. Use lilt --uninstall --help for destination options."
+        "{USAGE}
+  --resident   Start hidden and keep the application index in memory
+  --version    Print the version and exit
+  --update     Install the latest pinned standalone build
+  --uninstall  Remove Lilt offline and keep settings, theme and history
+  --purge      With --uninstall, also remove user data and the rollback backup
+  --dry-run    Preview an update or removal
+
+For custom installations, pass the original --prefix, --bin-dir, --data-dir,
+--config-dir or --systemd-dir with its directory after --update or --uninstall."
     );
 }
 
@@ -381,20 +392,20 @@ fn call_resident(id: &str) -> io::Result<Result<(), String>> {
     }
 }
 
-// Only pay for Bash on explicit removal. The script and packaging templates
-// come from this build, never the current directory or a network download.
-fn uninstall(args: &[std::ffi::OsString]) -> ExitCode {
+// Normal presentations never invoke Bash or check for updates.
+fn manage(args: &[std::ffi::OsString]) -> ExitCode {
     let result = env::current_exe().map(|executable| {
         Command::new("bash")
             .arg("-c")
-            .arg(include_str!(concat!(env!("OUT_DIR"), "/uninstall.bash")))
+            .arg(include_str!(concat!(env!("OUT_DIR"), "/manage.bash")))
             .arg("lilt")
             .arg(executable)
+            .arg(option_env!("LILT_BUILD_COMMIT").unwrap_or(""))
             .args(args)
             .exec()
     });
     let error = result.unwrap_or_else(|error| error);
-    eprintln!("Lilt: could not start the uninstaller (requires Bash): {error}");
+    eprintln!("Lilt: could not manage the installation (requires Bash): {error}");
     ExitCode::FAILURE
 }
 
@@ -402,7 +413,13 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => {}
-        [flag, rest @ ..] if flag == "--uninstall" => return uninstall(rest),
+        [flag, ..] if flag == "--uninstall" || flag == "--update" => {
+            if matches!(&args[1..], [help] if help == "--help" || help == "-h") {
+                usage();
+                return ExitCode::SUCCESS;
+            }
+            return manage(&args);
+        }
         [flag] if flag == "--resident" => exec_ui(&args),
         [flag] if flag == "--help" || flag == "-h" => {
             usage();
@@ -413,9 +430,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {
-            eprintln!(
-                "Usage: lilt [--resident | --version | --uninstall [--purge] [--dry-run] [destination options]]"
-            );
+            eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
     }

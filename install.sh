@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
+# Lilt update format 1
 # Run from a checkout, a portable bundle, or a standalone download.
 # The standalone path verifies a source archive and builds with Cargo.
 # All changes to the installation are made in this file.
-# BEGIN offline uninstall
+# BEGIN CLI management
 set -euo pipefail
 
 usage() {
@@ -243,7 +244,7 @@ check_ownership() {
     fi
 }
 
-# END offline uninstall
+# END CLI management
 
 detect_host_arch() {
     case "$(uname -m)" in
@@ -454,7 +455,7 @@ report_environment() {
     fi
 }
 
-# BEGIN offline uninstall
+# BEGIN CLI management
 render_desktop() {
     local line key legacy=${3:-0}
     while IFS= read -r line; do
@@ -534,34 +535,49 @@ check_startup_files() {
     fi
 }
 
-# END offline uninstall
+# END CLI management
 
 # Download only the pinned application source and packaging data. No second
 # installer is run. Keep the temporary build separate from any local checkout.
 download_source() {
     local commit=f47d52dfd5cbfc6fb6bcaf6fd2b44b1aeabbbbf3
     local digest=59e68a73d0c9091ae1b393aaf491165178c8eb43160a38b7d3cb9c65b820defa
-    local url="https://github.com/kodejeet/lilt/archive/$commit.tar.gz"
-    local tool
-    for tool in tar gzip sha256sum; do
-        command -v "$tool" >/dev/null || die "Missing required command: $tool"
-    done
+    start_download
+    unpack_source "$commit" "$digest"
+}
+
+# BEGIN CLI management
+start_download() {
     work=$(mktemp -d)
     if [[ $work != /* ]]; then work=$PWD/$work; fi
     trap 'rm -rf -- "$work"' EXIT
     cd -- "$work"
-    printf 'Downloading Lilt source %s\n' "$commit"
+}
+
+fetch_https() {
+    local url=$1 dest=$2
     if command -v curl >/dev/null; then
-        curl -fsSL --proto '=https' --tlsv1.2 -o source.tar.gz "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -o "$dest" "$url"
     elif command -v wget >/dev/null; then
-        wget --https-only -nv -O source.tar.gz "$url"
+        wget --https-only --timeout=30 --tries=2 -nv -O "$dest" "$url"
     else
         die "Install curl or wget to download Lilt."
     fi
+}
+
+unpack_source() {
+    local tool commit=$1 digest=$2
+    for tool in tar gzip sha256sum; do
+        command -v "$tool" >/dev/null || die "Missing required command: $tool"
+    done
+    printf 'Downloading Lilt source %s\n' "$commit"
+    fetch_https "https://github.com/kodejeet/lilt/archive/$commit.tar.gz" source.tar.gz
     printf '%s  source.tar.gz\n' "$digest" | sha256sum -c -
     tar -xzf source.tar.gz
     cd -- "lilt-$commit"
+    export LILT_BUILD_COMMIT=$commit
 }
+# END CLI management
 
 build_source() {
     local tool
@@ -620,7 +636,7 @@ select_source() {
     fi
 }
 
-# BEGIN offline uninstall
+# BEGIN CLI management
 # Only touch the service that belongs to this installation. A system package
 # or another prefix may have a unit with exactly the same name.
 stop_user_service() {
@@ -755,15 +771,65 @@ uninstall_lilt() {
     echo 'Manual desktop shortcuts are unchanged.'
 }
 
-# The dispatcher passes its own resolved path separately from user options.
-# Never let a package, checkout or second prefix remove another installation.
-uninstall_from_cli() {
-    local executable=$1
+# Read the same pin that controls standalone installs. Never execute the
+# downloaded metadata. Only a verified source tree can supply the installer.
+update_from_cli() {
+    local installed=$1 commit digest fragment
     shift
-    parse_options --uninstall "$@"
+    (( EUID != 0 )) || die 'Run lilt --update as your regular desktop user.'
+    check_startup_files 1 1
+    start_download
+    fetch_https https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh channel
+    commit=$(sed -n '/^download_source() {$/,/^}$/s/^    local commit=//p' channel)
+    digest=$(sed -n '/^download_source() {$/,/^}$/s/^    local digest=//p' channel)
+    [[ $commit =~ ^[0-9a-f]{40}$ && $digest =~ ^[0-9a-f]{64}$ ]] ||
+        die 'Invalid Lilt update information. Kept the current installation.'
+    if [[ $installed == "$commit" ]]; then
+        echo "Lilt is up to date ($commit)."
+        return
+    fi
+    if ! grep -Fxq '# Lilt update format 1' channel; then
+        echo 'No compatible update published yet. Kept the current installation.'
+        return
+    fi
+    if (( dry_run )); then
+        report 'Would verify and install' "$commit"
+        return
+    fi
+    unpack_source "$commit" "$digest"
+    # A new installer can still point to a pre-updater snapshot during release.
+    [[ -f uninstall.sh ]] && grep -Fxq '# Lilt update format 1' install.sh ||
+        die 'The published snapshot predates self-update. Kept the current installation.'
+    if [[ -f $unit ]]; then set -- "$@" --with-service; fi
+    if [[ -f $autostart_file ]]; then set -- "$@" --with-autostart; fi
+    bash ./install.sh "$@"
+    if [[ -f $unit ]] && command -v systemctl >/dev/null &&
+       fragment=$(systemctl --user show --property=FragmentPath --value lilt.service 2>/dev/null) &&
+       [[ $fragment -ef $unit ]]; then
+        systemctl --user try-restart lilt.service ||
+            echo 'Restart the Lilt user service to load the update.' >&2
+    fi
+    echo "Updated Lilt to $commit."
+}
+
+# The dispatcher passes its own resolved path separately from user options.
+# Never let a package, checkout or second prefix manage another installation.
+manage_from_cli() {
+    local executable=$1 installed=$2 operation=$3
+    shift 3
+    if [[ $operation == --uninstall ]]; then
+        parse_options --uninstall "$@"
+    else
+        parse_options "$@"
+        if (( uninstall || do_rollback || check_only || with_service || with_autostart )) ||
+           [[ -n $src_override ]]; then
+            die 'Use lilt --update with only --dry-run or destination options.'
+        fi
+    fi
     if [[ -z $LILT_PREFIX && -z $LILT_BIN_DIR && $executable != "$HOME/.local/bin/lilt" &&
           $executable == */bin/lilt ]]; then
         LILT_PREFIX=${executable%/bin/lilt}
+        set -- --prefix "$LILT_PREFIX" "$@"
     fi
     resolve_paths
     validate_paths
@@ -771,9 +837,13 @@ uninstall_from_cli() {
         die "No matching managed installation. Use your package manager or pass the original destination options."
     check_ownership
     reload=0
-    uninstall_lilt
+    if (( uninstall )); then
+        uninstall_lilt
+    else
+        update_from_cli "$installed" "$@"
+    fi
 }
-# END offline uninstall
+# END CLI management
 
 # Bind the last upgrade snapshot to this prefix, its optional startup files
 # and their contents. A missing file must not be interpreted as a deletion.
@@ -816,8 +886,7 @@ cleanup() {
     exit "$status"
 }
 
-# Replace only the byte-for-byte original configuration shipped with
-# external_blur. Even a one-line edit or an added comment belongs to the user.
+# Refresh comments only for recognized templates. Preserve all custom files.
 stock_settings() {
     local digest
     [[ -f $settings && ! -L $settings ]] || return 1

@@ -120,7 +120,16 @@ Top-row and keypad digits work. Unavailable slots and repeated launch keys are i
 
 ## Per-user installation and Alt+Space
 
-If you installed with curl or wget, repeat the command to upgrade when the pinned snapshot changes. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
+For a standalone install, including curl or wget, run these commands from any directory.
+
+```sh
+lilt --update --dry-run  # Check the published snapshot without installing it
+lilt --update            # Verify and install it, keeping settings, theme and history
+```
+
+Lilt checks for updates only when asked. It reads the source commit and SHA-256 from the official installer on `main`, verifies the archive, then uses the installer in that archive. Updating needs the same build tools as a fresh source install. A running Lilt systemd user service restarts after an update. Restart a manually launched resident yourself.
+
+Pass the original destination options for custom layouts. Older builds without `--update` can repeat the install command. To roll back a curl or wget installation, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. For packaged installs, use your package manager, such as `brew upgrade kodejeet/tap/lilt` for Homebrew.
 
 From a checkout or unpacked portable tarball, use the local installer.
 
@@ -397,7 +406,7 @@ For an older curl installation, run the command below. Append `--purge` to also 
 curl -fsSL https://kodejeet.github.io/lilt/install | bash -s -- --uninstall
 ```
 
-Lilt stops and disables its managed user service when needed, removes its binaries, desktop entry, icons and optional startup files, then reports what it removed and kept. Use the same destination options you used for installation, such as `--prefix DIR`. You can also purge after a regular uninstall.
+Lilt stops and disables its managed user service when needed, removes its binaries, desktop entry, icons and optional startup files, then reports what it removed and kept. Use the same destination options you used for installation, such as `--prefix DIR`. A purge includes the default history database, saved theme and rollback backup. It leaves custom `LILT_HISTORY` paths and unrelated files alone. After ordinary removal, use the checkout or downloaded installer to purge remaining data.
 
 Edited startup entries, modified executables or icons and package-owned files block removal. Manual shortcuts, unrelated files and external `LILT_HISTORY` paths stay untouched.
 
