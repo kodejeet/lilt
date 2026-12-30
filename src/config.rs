@@ -111,7 +111,7 @@ fn parse(text: &str, env_blur: Option<&str>, mut warn: impl FnMut(usize, &str)) 
                 "off" => blur = Some(Blur::Off),
                 "external" => blur = Some(Blur::External),
                 "gnome" => blur = Some(Blur::Gnome),
-                _ => warn(i + 1, "blur=auto, off, external or gnome"),
+                _ => warn(i + 1, "blur=auto, off or external"),
             },
             "external_blur" => match value {
                 "true" => legacy = Some(Blur::External),
@@ -133,10 +133,7 @@ fn parse(text: &str, env_blur: Option<&str>, mut warn: impl FnMut(usize, &str)) 
                     warn(i + 1, "blur_radius=1..100");
                 }
             }
-            _ => warn(
-                i + 1,
-                "results, blur, dark_opacity, light_opacity, blur_radius or external_blur",
-            ),
+            _ => warn(i + 1, "results, blur, dark_opacity or light_opacity"),
         }
     }
     settings.blur = blur.or(legacy).unwrap_or(if env_blur == Some("1") {

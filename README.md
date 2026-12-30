@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>One shortcut. A few letters. Enter.</strong><br>
-  A keyboard-driven app launcher for Linux, from GNOME on Ubuntu to Hyprland on Arch.
+  A keyboard-driven app launcher for Linux desktops on Wayland and X11.
 </p>
 
 <p align="center">
@@ -146,27 +146,22 @@ The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}
 
 ### Configuration
 
-Edit `${XDG_CONFIG_HOME:-$HOME/.config}/lilt/config`, save, then close and reopen Lilt. This works in resident mode too. The [commented example](packaging/config) lists every key. A bad line produces a warning and leaves the other settings intact.
+Edit `${XDG_CONFIG_HOME:-$HOME/.config}/lilt/config`, save, then close and reopen Lilt. This works in resident mode too. The [commented example](packaging/config) lists the portable settings. A bad line produces a warning and leaves the other settings intact.
 
 ```ini
 results=7
 blur=auto
 dark_opacity=52
 light_opacity=66
-blur_radius=30
 ```
 
 | Setting | Accepted values and behavior |
 | --- | --- |
 | `results` | `6`, `7`, or `8` visible apps. |
-| `blur` | `auto` requests native blur when available. `off` skips the request and uses the nearly opaque palette. `external` makes Lilt translucent for your own compositor rule or Blur My Shell. `gnome` uses the optional [Lilt Blur companion](integrations/gnome/README.md). |
-| `dark_opacity`, `light_opacity` | Integer percentages from `1` to `100`. Lower values reveal more of the backdrop. These apply only to the glass background. Use Ctrl+S to compare themes. |
-| `blur_radius` | Integer from `1` to `100` for the GNOME companion. Larger values produce stronger blur. Native compositors and external rules control their own radius. |
-| `external_blur` | Legacy `true` means `external` and `false` means `auto`. An explicit `blur` takes priority. |
+| `blur` | `auto` requests blur from the desktop and falls back to a nearly opaque panel. `off` skips blur. `external` makes the panel translucent for an existing desktop blur rule. |
+| `dark_opacity`, `light_opacity` | Whole percentages from `1` to `100`. Lower values reveal more of the background. These apply only to the glass panel. |
 
-**Already using Blur My Shell?** Keep the rule for `local.lilt.Launcher` and set `blur=external`. Adjust the radius in its Applications pipeline. To set radius inside Lilt's config instead, use the optional GNOME companion and remove that one external rule to avoid double blur. Forced glass modes need a working blur provider. Without one the background remains sharp.
-
-`LILT_EXTERNAL_BLUR=1` or `0` is a legacy environment default used only when neither blur key is set. `ext_background_effect_v1` is a Wayland protocol detected automatically. Neither belongs in the config file.
+Adjust blur strength in your desktop's settings. With `blur=external`, the background stays sharp unless a rule blurs `local.lilt.Launcher`. See [optional desktop integration](integrations/gnome/README.md) for a GNOME example.
 
 ### GNOME
 

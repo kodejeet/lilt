@@ -1,28 +1,18 @@
-# Save this file and reopen Lilt. Resident mode rereads it on each open.
-# Remove the leading # to use a commented setting. Use one value per key.
+# Save this file, then close and reopen Lilt to apply changes.
+# Lines starting with # are comments. Remove # to activate a setting.
 
-# Visible apps: 6, 7 or 8.
+# Number of visible apps. Choose 6, 7 or 8.
 results=7
 
-# Choose ONE blur mode:
-#   auto     Request native blur when supported, otherwise stay almost opaque.
-#   off      Use the nearly opaque panel and skip native blur.
-#   external Use transparency with Blur My Shell or another existing blur rule.
-#   gnome    Use the optional Lilt Blur extension for GNOME Shell 50.
-# If Blur My Shell already blurs local.lilt.Launcher, use blur=external.
-# Without an extension or rule, external and gnome only add transparency.
+# Choose one background mode.
+#   auto      Ask your desktop for blur. Fall back to a nearly opaque panel.
+#   off       Use a nearly opaque panel without requesting blur.
+#   external  Use transparency with your own desktop blur rule.
+# For example, if Blur My Shell already blurs local.lilt.Launcher, use blur=external.
 # blur=auto
 
-# Panel opacity with blur: integers 1..100 (percent). Lower shows more background.
-# Text, icons and selection keep their own opacity. Ctrl+S switches themes.
+# Glass opacity in each theme. Use whole percentages from 1 to 100.
+# Lower values reveal more of the background. Ctrl+S switches themes.
+# Adjust blur strength in your desktop's blur settings.
 dark_opacity=52
 light_opacity=66
-
-# Actual radius: integer 1..100, larger means stronger blur. Only for blur=gnome
-# with Lilt Blur installed. In auto or external, use your desktop's blur settings.
-blur_radius=30
-
-# Older files can still use external_blur=true (external) or false (auto).
-# Explicit blur wins, then external_blur, then the legacy environment default.
-# LILT_EXTERNAL_BLUR=1 or 0 belongs in a shell, not here.
-# ext_background_effect_v1 is detected automatically. It is not a setting.

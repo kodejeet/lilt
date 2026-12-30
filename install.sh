@@ -821,7 +821,13 @@ stock_settings() {
     local digest
     [[ -f $settings && ! -L $settings ]] || return 1
     digest=$(sha256sum < "$settings") || return 1
-    [[ ${digest%% *} == a2ef8b133ffa2ed309b55d9809a8c0ea31e44d165c72d713703bbe9cea04dd33 ]]
+    # Exact stock templates, including the preview's external blur preset.
+    case ${digest%% *} in
+        a2ef8b133ffa2ed309b55d9809a8c0ea31e44d165c72d713703bbe9cea04dd33|\
+        33a9e3b518e57f48889d203db0c8c8a836e6684f5f70a99fda83c7da5d8f1724|\
+        a6e0398f2878521178e35208957922e58d7b01098ed8eff00293f09fed081609) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 apply_install() {
@@ -880,7 +886,12 @@ apply_install() {
                 chmod 0644 "$tmp" ;;
             settings)
                 install -m 0644 -- packaging/config "$tmp"
-                if [[ -f $dest ]]; then chmod --reference="$dest" "$tmp"; fi ;;
+                if [[ -f $dest ]]; then
+                    if grep -Fxq 'blur=external' "$dest"; then
+                        sed -i 's/^# blur=auto$/blur=external/' "$tmp"
+                    fi
+                    chmod --reference="$dest" "$tmp"
+                fi ;;
             unit) render_unit > "$tmp"; chmod 0644 "$tmp" ;;
             autostart) render_autostart > "$tmp"; chmod 0644 "$tmp" ;;
         esac
