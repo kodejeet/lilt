@@ -25,7 +25,7 @@ trap cleanup EXIT
 
 # The group keeps concurrent test runs on separate D-Bus names.
 export LILT_PROBE_GROUP=$$
-export LILT_HISTORY="$root/history.sqlite3"
+export LILT_HISTORY="$root/history.sqlite3" XDG_STATE_HOME="$root/state"
 
 wait_for() {
     local file=$1 pattern=$2 count=${3:-1}

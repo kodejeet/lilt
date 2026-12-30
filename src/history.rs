@@ -72,15 +72,7 @@ pub fn database_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("LILT_HISTORY").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let base = env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
-    Some(base.join("lilt/history.sqlite3"))
+    Some(crate::state_dir()?.join("history.sqlite3"))
 }
 
 pub fn load_scores() -> Scores {

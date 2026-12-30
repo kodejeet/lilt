@@ -18,7 +18,7 @@ Usage: ./install.sh [OPTIONS]
   --dry-run          Preview the operation without writing files
   --rollback         Restore the last upgrade, keeping settings and history
   --uninstall        Remove Lilt, its icons and managed startup files
-  --purge            Also delete settings, launch history and upgrade backup
+  --purge            Also delete settings, theme, history and upgrade backup
                      (only with uninstall)
   --prefix DIR       Use a custom prefix (default: $HOME/.local)
   --bin-dir DIR      Override the executable directory
@@ -128,6 +128,7 @@ resolve_paths() {
     done
     settings=$config/lilt/config
     history_db=$state/lilt/history.sqlite3
+    theme_file=$state/lilt/theme
     unit=$unit_dir/lilt.service
     autostart_file=$config/autostart/local.lilt.Launcher.desktop
     backup_dir=$state/lilt/install-backup
@@ -685,7 +686,7 @@ remove_file() {
 # directory tree, user-supplied LILT_HISTORY path or another prefix's backup.
 plan_purge() {
     local path key
-    purge_files=("$settings" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal")
+    purge_files=("$settings" "$theme_file" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal")
     for path in "$config/lilt" "$state/lilt"; do
         [[ ! -L $path ]] || die "Refusing to purge through a symlink: $path"
     done
@@ -743,7 +744,7 @@ uninstall_lilt() {
         fi
     else
         if [[ -f $settings ]]; then report 'Kept settings' "$settings"; fi
-        for path in "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal" "$backup_dir"; do
+        for path in "$theme_file" "$history_db" "$history_db-wal" "$history_db-shm" "$history_db-journal" "$backup_dir"; do
             if [[ -e $path ]]; then report 'Kept' "$path"; fi
         done
     fi

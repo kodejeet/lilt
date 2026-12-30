@@ -548,7 +548,7 @@ impl App {
             hits: [None; MAX_RESULTS],
             selected: 0,
             failed: false,
-            light: false,
+            light: crate::theme::light(),
             blur_active: false,
             caret_visible: true,
             resident,
@@ -671,6 +671,7 @@ impl App {
             KeyAction::Paste => KeyOutcome::Paste,
             KeyAction::ToggleTheme => {
                 self.light = !self.light;
+                crate::theme::remember(self.light);
                 KeyOutcome::Redraw
             }
             KeyAction::Edited => {

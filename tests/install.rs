@@ -938,6 +938,8 @@ fn offline_dispatcher_uninstall() {
         let history = f.home.join(".local/state/lilt/history.sqlite3");
         fs::create_dir_all(history.parent().unwrap()).unwrap();
         fs::write(&history, "keep").unwrap();
+        let theme = history.with_file_name("theme");
+        fs::write(&theme, "light").unwrap();
         fs::remove_dir_all(&f.repo).unwrap();
         let cli = |args: &[&str]| f.run(binary.to_str().unwrap(), args);
         assert!(!cli(&["--uninstall", "--rollback"]).status.success());
@@ -950,6 +952,7 @@ fn offline_dispatcher_uninstall() {
         );
         assert!(String::from_utf8_lossy(&preview.stdout).contains("Would remove"));
         assert!(binary.exists() && ui.exists() && desktop.exists() && history.exists());
+        assert_eq!(fs::read_to_string(&theme).unwrap(), "light");
         fs::write(&ui, "edited").unwrap();
         assert!(!cli(&["--uninstall", "--purge"]).status.success());
         assert!(binary.exists() && desktop.exists() && history.exists());
@@ -972,5 +975,6 @@ fn offline_dispatcher_uninstall() {
         );
         assert_eq!(f.settings().exists(), !purge);
         assert_eq!(history.exists(), !purge);
+        assert_eq!(theme.exists(), !purge);
     }
 }

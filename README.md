@@ -113,7 +113,7 @@ Type an app name or abbreviation. Exact matches come first. Lilt uses successful
 | Select all or paste | **Ctrl+A** or **Ctrl+V** |
 | Delete the previous word | **Ctrl+Backspace** or **Ctrl+W** |
 | Clear the query | **Ctrl+U** |
-| Toggle dark and light mode | **Ctrl+S** |
+| Switch dark and light mode (remembered across launches) | **Ctrl+S** |
 | Dismiss | **Esc** or move focus away |
 
 Top-row and keypad digits work. Unavailable slots and repeated launch keys are ignored. Hover to select a result. Right-click, middle-click and scrolling are ignored. See [input and accessibility limits](docs/engineering.md#accessibility-pointer-and-text-limitations).
@@ -138,7 +138,7 @@ From a checkout or unpacked portable tarball, use the local installer.
 
 Lilt checks both executables for the correct architecture, dynamic loader, libc and symbol versions. It explains why it skips an incompatible or outdated build and shows which binaries it uses. A checkout builds from source if no suitable pair is available. Use `--source DIR` to require a particular pair. If that pair fails validation, installation stops.
 
-The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings and SQLite history survive upgrades, rollback and ordinary removal.
+The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings, the selected theme and SQLite history survive upgrades, rollback and ordinary removal.
 
 The Breakout icon ships in 13 PNG sizes from 16 to 512 pixels. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
 
@@ -376,7 +376,7 @@ To keep Lilt installed and return to on-demand use, run `systemctl --user disabl
 For standalone installations (including curl and wget), run the installed dispatcher from any directory. Removal uses Bash and works offline.
 
 ```sh
-lilt --uninstall                   # Keep settings, history and rollback backup
+lilt --uninstall                   # Keep settings, theme, history and rollback backup
 lilt --uninstall --purge --dry-run # Preview removal including user data
 lilt --uninstall --purge           # Remove Lilt and its user data
 ```
@@ -386,8 +386,8 @@ Use the original destination options for custom layouts. For Homebrew and distri
 From a checkout or unpacked portable tarball, choose **one** command.
 
 ```sh
-./uninstall.sh                   # Keep settings, launch history and rollback backup
-./uninstall.sh --purge           # Also delete those three, including SQLite sidecar files
+./uninstall.sh                   # Keep settings, theme, history and rollback backup
+./uninstall.sh --purge           # Also delete user data, including SQLite sidecar files
 ./uninstall.sh --purge --dry-run # Preview a purge without changing anything
 ```
 
