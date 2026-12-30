@@ -228,8 +228,22 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
         assert!(String::from_utf8_lossy(&output.stdout).contains(path.to_str().unwrap()));
     }
 
-    // Upgrade replaces both binaries and updates desktop digests but keeps the
-    // existing config untouched.
+    // An untouched file from the previous installer receives the new comments.
+    let previous = r#"# Number of visible applications. Choose 6, 7 or 8.
+results=7
+
+# Use the translucent Midnight Glass tint when an external compositor rule or
+# GNOME extension blurs Lilt without advertising ext_background_effect_v1.
+# Set to true or false. LILT_EXTERNAL_BLUR=1 or 0 overrides this setting.
+# external_blur=false
+"#;
+    fs::write(fixture.settings(), previous).unwrap();
+    fs::set_permissions(fixture.settings(), fs::Permissions::from_mode(0o600)).unwrap();
+    let preview = fixture.run("install.sh", &["--dry-run"]);
+    assert!(preview.status.success());
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Would update stock settings"));
+    assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), previous);
+
     write_binary(&fixture.repo.join("target/release/lilt"), "v2");
     write_binary(&fixture.repo.join("target/release/lilt-ui"), "v2-ui");
     let output = fixture.run("install.sh", &[]);
@@ -244,6 +258,14 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
         packaged_config
     );
 
+    assert_eq!(
+        fs::metadata(fixture.settings())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     // Modified configuration is preserved by another upgrade.
     fs::write(fixture.settings(), "results=8\n").unwrap();
     let output = fixture.run("install.sh", &[]);
