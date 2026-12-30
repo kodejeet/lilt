@@ -3,9 +3,6 @@ name: Deploy Pages
 on:
   push:
     branches: [main]
-    paths:
-      - "site/**"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -19,12 +16,17 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Pin the public installer to this main commit
+        run: ./scripts/prepare-pages-installer.sh
+      - name: Verify the download before publishing
+        run: bash site/install --dry-run
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

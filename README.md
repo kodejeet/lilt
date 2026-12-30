@@ -32,10 +32,10 @@ curl -fsSL https://kodejeet.github.io/lilt/install | bash
 <details>
 <summary><h3><strong>VERIFY BEFORE INSTALLING</strong></h3></summary>
 
-`https://kodejeet.github.io/lilt/install` is a thin wrapper that downloads and runs `https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh`. Review the installer directly with Bashka and follow its prompts.
+Each successful [Pages deployment](.github/workflows/pages.yml) publishes a copy of [install.sh](install.sh) pinned to that exact `main` commit and its source archive’s SHA-256. Review the published script with Bashka and follow its prompts.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh | bashka
+curl -fsSL https://kodejeet.github.io/lilt/install | bashka
 ```
 
 For a review without installation, use `bashka --check`. In a checkout, run `bashka --check < ./install.sh`. Running `./install.sh | bashka` installs Lilt first and sends the printed status messages to Bashka.
@@ -46,7 +46,7 @@ Download the script and inspect it yourself. Run both blocks in the same shell.
 
 ```sh
 script="$(mktemp)" &&
-  curl -fsSL https://raw.githubusercontent.com/kodejeet/lilt/main/install.sh -o "$script" &&
+  curl -fsSL https://kodejeet.github.io/lilt/install -o "$script" &&
   less "$script"
 ```
 
@@ -120,7 +120,7 @@ Top-row and keypad digits work. Unavailable slots and repeated launch keys are i
 
 ## Per-user installation and Alt+Space
 
-If you installed with curl or wget, repeat the command to upgrade when the pinned snapshot changes. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
+If you installed with curl or wget, repeat the command to upgrade to the latest published `main` build. For rollback, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. Homebrew installs use `brew upgrade` and `brew uninstall`.
 
 From a checkout or unpacked portable tarball, use the local installer.
 
