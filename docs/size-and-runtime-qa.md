@@ -1,5 +1,7 @@
 # Lilt size, runtime and indexing — answers
 
+> Historical snapshot. See [current architecture](../ARCHITECTURE.md), [desktop reports](compatibility-matrix.md) and [benchmark methods](benchmarks.md#ci-benchmarks) for the current build.
+
 Snapshot: `feat/beta-completion` at `f64fc4e`, Ubuntu 26.04 x86-64, GNOME Wayland.
 All numbers below are from the installed release binaries and the currently running resident process unless marked as an estimate.
 

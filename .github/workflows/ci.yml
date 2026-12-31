@@ -11,6 +11,24 @@ permissions:
   contents: read
 
 jobs:
+  dependencies:
+    name: Cargo dependency policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify and run cargo-deny
+        env:
+          VERSION: "0.22.3"
+          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          archive="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$archive.tar.gz" -o "$RUNNER_TEMP/deny.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" "$archive/cargo-deny"
+          PATH="$RUNNER_TEMP/$archive:$PATH" cargo deny --locked check
+
   test:
     name: Format, lint, test and release build
     runs-on: ubuntu-latest
@@ -32,7 +50,7 @@ jobs:
             fontconfig fonts-dejavu-core \
             fonts-cantarell \
             librsvg2-bin \
-            dbus
+            dbus xvfb libxtst6
       - name: Exercise matrix evidence rejection cases
         run: ./scripts/test-verify-matrix.sh
       - name: Check formatting
@@ -64,6 +82,22 @@ jobs:
           ./target/release/lilt-ui --version
       - name: Validate desktop entry
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
+      - name: Measure binary size, search, X11 activation and idle resources
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          ./scripts/bench-ci.sh | tee target/benchmarks.txt
+          {
+            echo '### Lilt · native Linux release build'
+            echo '```text'
+            cat target/benchmarks.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('target/benchmarks.txt') != ''
+        with:
+          name: benchmarks-x86_64-linux
+          path: target/benchmarks.txt
 
   arm64:
     name: Native ARM64 build and tests
@@ -131,7 +165,14 @@ jobs:
       - name: Package the verified standalone installer
         run: |
           ./scripts/package.sh --tarball --out target/dist
-          mv target/dist/*.tar.gz target/dist/${{ matrix.arch }}-${{ matrix.libc }}.tar.gz
+          archive="target/dist/${{ matrix.arch }}-${{ matrix.libc }}.tar.gz"
+          mv target/dist/*.tar.gz "$archive"
+          {
+            echo '### Portable build · ${{ matrix.arch }} · ${{ matrix.libc }}'
+            echo "- Compressed download: $(stat -c %s "$archive") bytes"
+            echo "- Dispatcher: $(stat -c %s target/portable/lilt) bytes"
+            echo "- UI: $(stat -c %s target/portable/lilt-ui) bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.arch }}-${{ matrix.libc }}
@@ -455,7 +496,7 @@ jobs:
 
   pages:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [test, arm64, downloads, packages, compatibility]
+    needs: [dependencies, test, arm64, downloads, packages, compatibility]
     permissions:
       contents: read
       pages: write

@@ -1,8 +1,8 @@
-# Lilt Beta TODOs
+# Lilt 0.1.0 beta checklist
 
 Goal: ship a reliable beta with predictable tiny-memory behavior. Keep changes that affect resident allocations or background work isolated so memory and benchmark measurements stay comparable.
 
-See the [project TODO list](../todos.md) for release planning. Unchecked entries below identify remaining verification or implementation work.
+See [contributing](../CONTRIBUTING.md) for scope, [desktop reports](compatibility-matrix.md#desktop-reports-and-automated-checks) for tester coverage and [development](development.md) for commands. Unchecked items still need work.
 
 ## Beta bar
 
@@ -13,7 +13,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 - [x] Verify native X11 under eleven WM configurations and bare Xvfb.
 - [ ] Confirm the candidate in a real logout/login cycle with a user-configured shortcut and optional resident service.
 - [x] Documented limitations (README, engineering notes and troubleshooting)
-- [x] `Alt+1`–`Alt+0` launches the corresponding visible result, with `Alt+0` launching the last visible result; top-row and keypad digits work, repeats/out-of-range slots are ignored and probe builds validate the slot without launching or writing history
+- [x] Alt+1 through Alt+8 launch visible slots. Alt+0 launches the last result. Top-row and keypad digits work. Repeats and absent slots are ignored.
 - [x] Persistent SQLite launch history and bounded frequency/recency (frecency) ranking; exact matches still rank ahead, empty queries list top-frecency apps, history is loaded only on presentation and written only after a successful launch
 - [x] Automatic bounded font fallback for missing glyphs (up to six read-only system fonts, primary glyphs/metrics preserved)
 
@@ -21,8 +21,10 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 
 - [x] GitHub Actions workflow (`.github/workflows/ci.yml`):
   - [x] `cargo fmt --all -- --check`
-  - [x] Locked Clippy for default, no-default and `probe` features (`-D warnings`)
-  - [x] Locked tests with default features, `--no-default-features` and `probe`
+  - [x] Locked Clippy for default, Wayland-only, no-default and `probe` features (`-D warnings`)
+  - [x] Locked tests for the same four feature configurations
+  - [x] Configure `cargo deny --locked check` and [CI benchmarks](benchmarks.md#ci-benchmarks)
+  - [ ] Confirm the dependency and benchmark jobs on the beta candidate and review the [font parser maintenance notice](../SECURITY.md#font-parser-maintenance)
   - [x] Release build
   - [x] `desktop-file-validate packaging/local.lilt.Launcher.desktop`
   - [x] Enforcing `Cargo.lock` / `--locked`
@@ -40,7 +42,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 
 ## 2. Input and UX compatibility
 
-- [x] `Alt+1`–`Alt+0` result shortcuts implemented and covered by keyboard/Wayland tests
+- [x] Alt+digit result shortcuts implemented and covered by keyboard and Wayland tests
 - [x] Pointer support for beta: `wl_pointer` hover highlighting, left-click result launch, click-outside dismissal through compositor focus loss, ignored non-left/scroll events, duplicate-launch suppression and clean seat capability cleanup; covered by unit and live Wayland handler tests and documented limits
 - [x] Test keyboard layouts: US, dead keys, compose, AltGr, non-Latin layouts (French, German, Russian), accents, numpad Enter, Escape and key repeat
 - [x] Verify modifier state resets correctly after focus loss (direct `KeyboardHandler::leave` regression)
@@ -52,7 +54,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 ## 3. Desktop-entry and launch compatibility
 
 - [x] Test real desktop-entry fixtures covering `Terminal=true`, `DBusActivatable=true`, `Actions`, localized `Name[...]`, Flatpak and Snap entries, symlinks, unreadable files and invalid desktop files (`tests/entries.rs`)
-- [x] Verify `gio launch` behavior for terminal applications; no launcher fallback added because GIO delegates to `xdg-terminal-exec`/the terminal helper and reports a clear error when none is available (`tests/launch.rs`)
+- [x] Test GIO terminal handling and the separate direct `Exec` fallback when `gio` is absent.
 - [x] Activate valid `DBusActivatable=true` entries over the session bus with `gdbus` (blocking until acknowledged), falling back to `gio launch` for `Exec` entries, invalid D-Bus IDs, missing `gdbus` or connection failures (`tests/launch.rs`, `src/catalog.rs`)
 - [x] Test rapid double-Enter, missing `gio` and launch-failure recovery
 - [x] Test catalog refresh on installs/removals, including same-second edits and Flatpak changes (`tests/entries.rs`)
@@ -71,18 +73,18 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 ## 5. Resident and service resilience
 
 - [x] Service lifecycle: fake-bus tests cover restart, missing session bus, rejected auth, Hello/RequestName failures, occupied name and D-Bus method handling; second resident and bus-name conflict are covered live; real logout/login is a documented manual check
-- [x] Verify missing `rsvg-convert` falls back to neutral icons and missing `gio` shows a clear error
+- [x] Verify the built-in SVG path when `rsvg-convert` is unavailable and direct launches when `gio` is unavailable.
 - [x] Bound external inputs: huge/corrupt font, icon, theme, SVG, desktop-entry, helper-diagnostic, launch-history and clipboard reads are limited and tested
 - [x] Cap concurrent `rsvg-convert` conversions at two active workers plus a 32-task wait queue (per-conversion timeout/kill and size bounds are implemented and tested; queue overflow falls back to neutral icons)
 - [x] Soak test 500–1,000 open/filter/launch/dismiss cycles while tracking RSS, PSS, file descriptor count and `memfd` count (`scripts/soak.sh`; 500-cycle run passed with bounded hidden memory, 9 fds, 0 `memfd` and persisted history)
 
 ## 6. Packaging and release readiness
 
-- [x] Choose and add a [LICENSE](../LICENSE) (MIT) and [third-party notices](../THIRD_PARTY_NOTICES.md) covering all 74 locked Rust crates and bundled SQLite 3.55.0
+- [x] Choose and add a [LICENSE](../LICENSE) (MIT) and [third-party notices](../THIRD_PARTY_NOTICES.md) covering locked Rust dependencies and bundled SQLite
 - [x] Add `--version` and [CHANGELOG.md](../CHANGELOG.md) with known limitations (no git tag or GitHub Release created)
 - [x] Test fresh-install failure, upgrade, rollback, uninstall and protection of changed config, startup files and binaries.
 - [x] Reject missing or inconsistent matrix evidence. Verify both GNU and musl installer inputs with `readelf`.
-- [ ] Publish checksummed source/binary release artifacts, or a `.deb` if broader testing is wanted (deferred; nothing was published)
+- [x] Verify standalone downloads separately from native package artifacts. The public installer tracks a tested snapshot of `main`.
 - [x] Document supported GNOME/Wayland versions, optional dependencies and beta limitations (README compatibility table, Linux distribution packages, limitations and troubleshooting)
 
 ## Useful beta polish
@@ -92,10 +94,10 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 - [x] Light palette toggled with `Ctrl+S` (default dark, warm-cream light palette sampled from the reference screenshot; same layout/geometry)
 - [ ] System accent / GTK theme integration (deferred to post-stable beta)
 
-## Explicitly deferred to post-stable beta
+## Revisit after beta
 
-- Git tag / versioned release notes scheme (no release created)
-- Checksummed source/binary release artifacts or a `.deb`
+- Native Windows and macOS builds
+- Broader configuration and additional themes once behavior is stable
 - System accent / GTK theme integration (the fixed dark and light palettes are implemented)
 
 ## Explicitly out of scope for beta
@@ -103,7 +105,7 @@ See the [project TODO list](../todos.md) for release planning. Unchecked entries
 - Full AT-SPI screen-reader tree
 - Complete IME/text-input-v3 and HarfBuzz shaping
 - Plugins, search providers, query history, custom themes and GUI settings
-- GNOME Shell extension integration
+- A required desktop extension. Optional [GNOME integration](../integrations/gnome/README.md) stays separate.
 - Page Up/Down
 
-Package builds are test artifacts. No release or tag was created.
+Package builds are test artifacts. A Pages snapshot is separate from a tagged release.

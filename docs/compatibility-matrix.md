@@ -1,6 +1,24 @@
-# Lilt Compatibility Matrix
+# Linux compatibility
 
-The tables combine the December 26, 2026 snapshot at `0bc840a` with the December 27 audit reruns on `feat/compatibility-matrix`. Earlier live sessions and zero-growth observations are historical. See the [current test scope](verification-handoff.md) and [new soak measurements](benchmarks.md).
+## Desktop reports and automated checks
+
+A check mark covers only the behavior in its row. Desktop reports refer to the tested sessions. A container check cannot establish how a shortcut, focus or blur behaves on a physical desktop.
+
+| System | Evidence | Scope |
+| --- | --- | --- |
+| Ubuntu 26.04, GNOME Wayland | ✅ Live desktop | Panel, keyboard, repeated activation and launch. Test a fresh login separately. |
+| Arch Linux, Hyprland Wayland | ✅ Tester report | Working launcher. Hotkeys depend on compositor bindings. |
+| Arch Linux, Niri Wayland | ✅ Manual launch | The launcher ran directly. This does not verify a configured Alt+Space binding. |
+| CachyOS | ✅ Tester report | Reported working. The supplied trace does not establish the desktop or session type. |
+| Pop!_OS 26.04, COSMIC Wayland | ✅ Tester follow-up | Panel launched and the missing icons were confirmed fixed on retest. |
+| Debian 12 and 13 | ✅ Headless X11 | GNOME Xorg on Debian 12 and the window managers listed below on Debian 13. |
+| Fedora 45 and openSUSE Tumbleweed | ✅ Container checks | RPM installation and binary startup. Live desktop behavior still needs confirmation. |
+
+[CI](../.github/workflows/ci.yml) builds x86-64 and ARM64 binaries for glibc and musl. It tests the portable glibc binaries in Debian 13, Fedora 45, Arch and openSUSE containers and runs separate package lifecycles. The broader compositor matrix runs separately. See [requirements](installation.md#requirements) and [known limits](usage.md#limitations).
+
+## Historical automated matrix
+
+The tables combine the December 26, 2026 snapshot at `0bc840a` with the December 27 audit reruns on `feat/compatibility-matrix`. Earlier live sessions and zero-growth observations are historical. See the [audit record](verification-handoff.md) and [soak measurements](benchmarks.md).
 
 The strict gate covers 15 direct installation targets, ten Wayland compositors and eleven X11 configurations. The installation rows exercise portable binaries. Package builds and installation tests are separate. An X11 pass now requires the manager to remain alive and own the root window’s redirect mask through the test. Current runs use the additional MATE schema packages in the revised test image.
 
@@ -31,13 +49,13 @@ Every row uses one exact classification matching real executed evidence (never i
 | **Debian 13 (trixie)** | `x86_64` | glibc 2.41 | Openbox, i3, xfwm4 (on/off), marco, muffin, kwin_x11, AwesomeWM, bspwm, dwm | X11 (`x11rb`) | `debian:trixie` & `lilt-x11-trixie` containers | **Headless runtime verified** | Full `.deb` + tarball + rollback + refusal (Phase 4); portable lifecycle (Phase 6); 10/10 X11 WM targets via `scripts/test-x11.sh`; `i3` fullscreen + workspace switch | Packaged `rustc` 1.85.1 is too old for edition 2024 let-chains; build from source with rustup. |
 | **Debian 12 (bookworm)** | `x86_64` | glibc 2.36 | GNOME Xorg (`gnome-shell --x11 --mode=user`) | X11 (`x11rb`) | `debian:12` & `lilt-x11-bookworm` containers | **Headless runtime verified** | Portable glibc 2.34 lifecycle; full `scripts/test-x11.sh` suite under `gnome-shell --x11` | Wayland session not tested on Debian 12. |
 | **Fedora 45** | `x86_64` | glibc 2.44 | — | — | `fedora:45` container | **Binary startup verified** | `.rpm` build, `rpm -ivh --nosignature`, `rpm -qf`, refusal, upgrade, `rpm -e` (Phase 4); portable lifecycle (Phase 6) | Live Fedora desktop session untested. |
-| **Arch Linux** | `x86_64` | glibc 2.44 | Mutter 51.2, KWin 6.8.4, Hyprland 0.57.2, Sway 1.12, Niri 26.04, Wayfire 0.11, river-classic 0.3.18, Labwc 0.20.3, Weston 16.0.93, COSMIC 1.0.0 | Wayland (`layer` & `xdg`) | `archlinux:latest` & `lilt-wayland-arch` containers | **Headless runtime verified** / **Nested compositor verified** | `PKGBUILD` build (`options=('!lto' '!debug')`), `pacman -U/-Qo/-R`, refusal (Phase 4); portable lifecycle (Phase 6); 10/10 Wayland compositors (7/10 launched `Terminal.desktop` via `wtype`) | Live bare-metal Arch session untested. |
+| **Arch Linux** | `x86_64` | glibc 2.44 | Mutter 51.2, KWin 6.8.4, Hyprland 0.57.2, Sway 1.12, Niri 26.04, Wayfire 0.11, river-classic 0.3.18, Labwc 0.20.3, Weston 16.0.93, COSMIC 1.0.0 | Wayland (`layer` & `xdg`) | `archlinux:latest` & `lilt-wayland-arch` containers | **Headless runtime verified** / **Nested compositor verified** | `PKGBUILD` build (`options=('!lto' '!debug')`), `pacman -U/-Qo/-R`, refusal (Phase 4); portable lifecycle (Phase 6); 10/10 Wayland compositors (7/10 launched `Terminal.desktop` via `wtype`) | The audit used containers. See later desktop reports above. |
 | **openSUSE Tumbleweed** | `x86_64` | glibc 2.44 | — | — | `opensuse/tumbleweed:latest` container | **Binary startup verified** | `.rpm` install/remove (Phase 4); portable lifecycle after `awk`-free `scripts/paths.sh` fix (Phase 6) | Minimal container lacks `gawk` (now handled in pure Bash). Live desktop untested. |
 | **openSUSE Leap 15.6** | `x86_64` | glibc 2.38 | — | — | `opensuse/leap:15.6` container | **Binary startup verified** | Portable glibc 2.34 lifecycle | Live desktop untested. |
 | **Rocky Linux 9** | `x86_64` | glibc 2.34 | — | — | `rockylinux/rockylinux:9` container | **Binary startup verified** | Portable glibc 2.34 lifecycle (exact baseline glibc version) | Ships `coreutils-single` instead of `coreutils`. Live desktop untested. |
 | **AlmaLinux 9** | `x86_64` | glibc 2.34 | — | — | `almalinux:9` container (also portable build host) | **Binary startup verified** | Builds `target/portable` (`packaging/portable.Dockerfile`); portable lifecycle | Ships `coreutils-single`. Live desktop untested. |
 | **Linux Mint 22** | `x86_64` | glibc 2.39 | — | — | `linuxmintd/mint22-amd64:latest` container | **Binary startup verified** | Portable glibc 2.34 lifecycle | Cinnamon X11 compositor (`muffin`) tested separately in `debian:trixie`. |
-| **Pop!_OS** | `x86_64` | — | COSMIC (`cosmic-comp 1.0.0`) tested on Arch | — | No official Docker Hub image | **Untested** (distro image unavailable; base Ubuntu 22.04/24.04/26.04 and `cosmic-comp` verified) | Derived from Ubuntu; `cosmic-comp 1.0.0` passed nested on Arch | No official container image published on Docker Hub. |
+| **Pop!_OS** | `x86_64` | — | COSMIC (`cosmic-comp 1.0.0`) tested on Arch | — | No official Docker Hub image | **Untested** in this container pass. See the later COSMIC desktop report above. | Derived from Ubuntu; `cosmic-comp 1.0.0` passed nested on Arch | No official container image published on Docker Hub. |
 | **EndeavourOS** | `x86_64` | — | — | — | No official Docker Hub image | **Untested** (distro image unavailable; base Arch Linux verified) | Derived from Arch Linux | No official container image published on Docker Hub. |
 | **NixOS** | `x86_64` | Nix store glibc | — | — | `nixos/nix:latest` container | **Build verified** + **Binary startup verified** | `nix flake show`, `nix build .#lilt` (`checkPhase` + `installPhase` + `autostart.desktop.example`), `.#lilt-wayland-only`, `nix flake check`, `nix develop` (verified at `52fb6e2`) | Full NixOS VM / desktop session untested. `distros.tsv` marks `SKIPPED` unless `--with-nix` is passed. |
 | **Alpine Linux** | `x86_64` | musl 1.2.6 | Xvfb (no WM) | X11 (`x11rb`) | `alpine:latest` container | **Headless runtime verified** | Native musl build (`packaging/musl.Dockerfile`); `apk` ownership check; OpenRC detection; `--with-autostart`; font load `/usr/share/fonts/dejavu/DejaVuSans.ttf`; Xvfb launch of `AlpineDemo` via direct shell-free `Exec=` fallback with zero `gio`/`gdbus`/`rsvg-convert` | Missing `libxkbcommon.so.0` test returned `rc=127` (also lacked `libgcc_s.so.1` because musl Dockerfile uses stable Rust). |

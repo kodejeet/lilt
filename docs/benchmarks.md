@@ -1,5 +1,25 @@
 # Measurement protocol
 
+## CI benchmarks
+
+The [CI test job](../.github/workflows/ci.yml) runs [the benchmark script](../scripts/bench-ci.sh) on x86-64 Linux. It writes a job summary and a `benchmarks-x86_64-linux` artifact. The script uses the stable, default-feature release build with bundled SQLite. The four portable jobs report compressed archive and executable bytes separately in their own summaries. The optimized nightly binaries, system SQLite packages and compressed downloads have different sizes.
+
+Run `./scripts/bench-ci.sh` on Linux with the [build tools](development.md), Xvfb, libX11, libXtst, D-Bus, GIO utilities, Python 3 and a supported font. On Ubuntu add `xvfb libxtst6 dbus` to the build dependencies. Use `./scripts/bench-ci.sh --no-display` for size and search alone. CI always runs the full script.
+
+| Signal | How to read it |
+| --- | --- |
+| Binary size | Logical bytes for each executable and their sum. Use the installer dry run separately for download and installed file sizes. |
+| Search | [15 fixed queries](../examples/search.rs) over 1,000 synthetic entries. Each query gets 50 warmups, then 500 measurements of the top seven results. Compare p50 and p95 in nanoseconds. |
+| Warm activation | [Private X11 soak](../scripts/soak-x11.sh) on Xvfb. Time from starting the dispatcher to observing a window over 100 presentations. Values are microseconds and include polling. This measures neither first painted frame nor Wayland performance. |
+| Resident memory | Sample RSS, PSS, private dirty memory and peak RSS in KiB. Compare warmed PSS and private dirty memory. RSS also counts shared pages. |
+| Idle CPU | Count process CPU ticks over 15 seconds after dismissal. Zero ticks means no CPU activity recorded at that sampling resolution. |
+
+Existing soak assertions enforce successful launches, bounded memory growth, no descriptor growth and zero idle ticks. Search and opening timings are informational on shared runners. Compare the same toolchain, target, feature set, machine and session over repeated runs. For cold and warm Wayland presentation, use `./scripts/bench.sh activation` in a suitable Wayland session. Run the longer soaks before drawing conclusions about leaks.
+
+## Historical snapshots
+
+All dated results below belong to their recorded builds. Use them for context, and measure the current checkout before quoting a size, latency or RAM figure.
+
 ## Beta audit rerun, December 27, 2026
 
 These figures are bytes on disk. The December 22 “After” column and the Phase 4 package hashes below are historical.

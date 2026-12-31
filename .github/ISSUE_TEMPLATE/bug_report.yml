@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a reproducible problem with Lilt on Linux.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [troubleshooting](https://github.com/kodejeet/lilt/blob/main/docs/troubleshooting.md) first.
+        For vulnerabilities, follow the [security policy](https://github.com/kodejeet/lilt/security/policy) instead.
+  - type: input
+    id: build
+    attributes:
+      label: Lilt version and installation method
+      description: Include the output of `lilt --version` or the commit if known. For installation failures, give the command you used.
+      placeholder: "0.1.0, curl prebuilt, on demand"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Linux environment
+      description: Include distribution and version, CPU architecture, desktop or window manager and Wayland or X11.
+      placeholder: "Pop!_OS 26.04, x86-64, COSMIC, Wayland"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce it?
+      description: For launch problems compare running `lilt` in a graphical terminal with using the desktop shortcut. Mention resident mode if enabled.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What did you expect and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant output or screenshot
+      description: Share only the relevant lines. Redact private paths, app names, queries and credentials. Never upload full environment dumps or history databases.

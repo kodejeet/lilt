@@ -1,0 +1,28 @@
+# Check the shared lockfile for the four Linux installer targets, including probes.
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+yanked = "deny"
+# Maintenance notice only. Review the replacement before beta (SECURITY.md).
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "No maintained ttf-parser release. Check font coverage, latency and memory before switching parsers." },
+]
+
+[licenses]
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MIT", "Unicode-3.0"]
+
+[bans]
+# Review duplicate crates for size impact before requiring a version change.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

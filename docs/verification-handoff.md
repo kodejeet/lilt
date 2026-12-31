@@ -1,5 +1,7 @@
 # Lilt beta verification
 
+> Historical snapshot. See [current architecture](../ARCHITECTURE.md), [desktop reports](compatibility-matrix.md) and [benchmark methods](benchmarks.md#ci-benchmarks) for the current build.
+
 ## Audit follow-up · December 27, 2026
 
 The six development branches form a single stack from `main` at `f4773bd` to the audited Phase 6 commit `0bc840a`. Corrections live on `feat/compatibility-matrix`. Sections 1–3 below record the history through that audit. Earlier desktop observations, package hashes and logs belong to those builds. Use the current runners in section 7 for new evidence.

@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest an improvement to the Linux launcher.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the [current scope](https://github.com/kodejeet/lilt/blob/main/CONTRIBUTING.md) first.
+        Our 0.1.0 beta focuses on reliable, fast Linux application launching.
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Describe a real workflow, where it gets difficult and any workaround you use.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What should Lilt do?
+      description: Give one concrete example and how you would tell that it works.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Trade-offs or alternatives
+      description: Mention affected desktops, potential dependencies or performance costs if known.
