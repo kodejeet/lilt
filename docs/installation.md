@@ -2,7 +2,7 @@
 
 [Verify the installer](#verify-before-installing) · [Other methods](#other-methods) · [Update or roll back](#updates-and-rollback) · [Uninstall](#uninstall)
 
-Run as your regular user. The standalone installer selects a prebuilt x86-64 or ARM64 archive for glibc 2.34+ or musl. It includes SQLite. Rust is only needed for a local build.
+Run as your regular user. The standalone installer selects a prebuilt x86-64 or ARM64 archive for glibc 2.34+ or musl. It includes SQLite. Rust is only needed for a local build. [NixOS](#nixos) uses a Nix profile instead.
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bash
@@ -31,7 +31,15 @@ For terminal applications, your desktop may also need `xdg-terminal-exec`. For s
 
 ## Verify before installing
 
-Each [successful CI deployment](../.github/workflows/ci.yml) pins the source archive and four binary archives to a tested commit on `main`. The installer checks the selected SHA-256 before extraction. Bashka can inspect the script. Its review does not cover the compiled binaries.
+Each [release](https://github.com/kodejeet/lilt/releases) includes `install.sh`, the source, four portable archives, native packages and `SHA256SUMS`. The installer verifies the chosen archive before extraction. A checksum detects a changed file. It cannot authenticate a publisher who also controls the checksum.
+
+To check a download yourself, put the asset and `SHA256SUMS` from the same release in a fresh directory. Confirm that the expected filename reports `OK` before using it.
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+Bashka can inspect the script. Its review does not cover the compiled binaries.
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bashka
@@ -104,16 +112,22 @@ cd lilt
 
 See [development and packaging](development.md) for optimized builds, Nix and native packages.
 
+### NixOS
+
+The public installer detects NixOS and uses `nix profile install` with the locked flake inside the verified source archive. This may build locally. To preview, append `-s -- --dry-run` after `bash`. To update, rerun the public installer. To remove Lilt, use `nix --extra-experimental-features "nix-command flakes" profile remove lilt`.
+
+For a declarative setup, use `github:kodejeet/lilt/v0.1.0` as a flake input and select `packages.${system}.lilt`. Update your input and lock file through Nix. The standalone update, rollback and uninstall commands manage only per-user standalone installs.
+
 ## Updates and rollback
 
 For a standalone install, including curl or wget, run these commands from any directory.
 
 ```sh
-lilt --update --dry-run  # Check the published snapshot without installing it
+lilt --update --dry-run  # Check the latest release without installing it
 lilt --update            # Verify and install it, keeping settings, theme and history
 ```
 
-Lilt checks for updates only when asked. It reads the commit and SHA-256 from the [published installer](https://kodejeet.github.io/lilt/install) and verifies the matching binary archive. Use `lilt --update --from-source` to compile the same version locally. Older dispatchers may still compile their first update. Repeat the curl install command to skip that build. A running Lilt systemd user service restarts after an update. Restart a manually launched resident yourself.
+Lilt checks for updates only when asked. It reads the commit and SHA-256 from the [release manifest](https://kodejeet.github.io/lilt/latest) and verifies the matching binary archive. Use `lilt --update --from-source` to compile the same version locally. Older dispatchers may still compile their first update. Repeat the curl install command to skip that build. A running Lilt systemd user service restarts after an update. Restart a manually launched resident yourself.
 
 Pass the original destination options for custom layouts. Older builds without `--update` can repeat the install command. To roll back a curl or wget installation, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. For packaged installs, use your package manager, such as `brew upgrade kodejeet/tap/lilt` for Homebrew.
 

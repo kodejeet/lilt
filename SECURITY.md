@@ -1,6 +1,6 @@
 # Security policy
 
-Lilt is pre-beta. Report problems against the current `main` branch or a standalone build from it. Include the version or commit you tested. There are no maintained older release lines.
+Report problems against the latest [beta release](https://github.com/kodejeet/lilt/releases) or `main`. Include the version or commit you tested. There are no maintained older release lines.
 
 ## Report privately
 

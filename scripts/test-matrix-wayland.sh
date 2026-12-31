@@ -89,7 +89,15 @@ run_compositor() {
     local extra_docker=(--cap-add=SYS_NICE)
     if [[ $mode == dri ]]; then
         (( ${#dri_args[@]} > 0 )) || return 1
-        extra_docker+=("${dri_args[@]}")
+        # On hosted runners only the virtual DRM primary node supports
+        # Hyprland's dumb-buffer allocations. Never pass a physical card.
+        if [[ $id == hyprland && -n ${LILT_VGEM_NODE:-} ]]; then
+            [[ $LILT_VGEM_NODE =~ ^/dev/dri/card[0-9]+$ ]] || return 1
+            [[ $(readlink -f "/sys/class/drm/${LILT_VGEM_NODE##*/}") == */vgem/drm/card* ]] || return 1
+            extra_docker+=(--device "$LILT_VGEM_NODE:/dev/dri/renderD128:rw")
+        else
+            extra_docker+=("${dri_args[@]}")
+        fi
     fi
     matrix_run "$log" wayland "$id" timeout 90 docker run --rm --network none -i "${extra_docker[@]}" \
         -v "$portable:/bin-lilt:ro" \
@@ -197,26 +205,6 @@ start_sway_parent() {
     unset WAYLAND_DISPLAY
 }
 
-start_sway_gles2_parent() {
-    WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \
-        sway -c \"\$HOME/sway.conf\" >\"\$HOME/parent.log\" 2>&1 &
-    nested_parent=\$!
-    PARENT_WL=\"\" wait_for find_wayland || { echo 'parent gles2 sway failed'; cat \"\$HOME/parent.log\"; exit 1; }
-    sleep 0.5
-    export PARENT_WL=\"\$WAYLAND_DISPLAY\"
-    unset WAYLAND_DISPLAY
-}
-
-start_mutter_parent() {
-    XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CURRENT_DESKTOP=GNOME \
-        mutter --wayland --headless --virtual-monitor 1280x800 >\"\$HOME/parent.log\" 2>&1 &
-    nested_parent=\$!
-    PARENT_WL=\"\" wait_for find_wayland || { echo 'parent mutter failed'; cat \"\$HOME/parent.log\"; exit 1; }
-    sleep 1.0
-    export PARENT_WL=\"\$WAYLAND_DISPLAY\"
-    unset WAYLAND_DISPLAY
-}
-
 start_kwin_parent() {
     QT_QPA_PLATFORM=offscreen XDG_CURRENT_DESKTOP=KDE \
         kwin_wayland --virtual --width 1280 --height 800 --no-lockscreen --socket wayland-1 >\"\$HOME/parent.log\" 2>&1 &
@@ -255,15 +243,14 @@ case \"\$comp\" in
         wm=\$!
         ;;
     hyprland)
-        start_mutter_parent
+        start_kwin_parent
         export WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=Hyprland
         Hyprland -c \"\$HOME/hypr.lua\" >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
         ;;
     kwin)
-        start_mutter_parent
-        export QT_QPA_PLATFORM=wayland WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=KDE
-        kwin_wayland --no-lockscreen --width 1280 --height 800 --socket wayland-2 >\"\$HOME/wm.log\" 2>&1 &
+        export QT_QPA_PLATFORM=offscreen XDG_CURRENT_DESKTOP=KDE
+        kwin_wayland --virtual --no-lockscreen --width 1280 --height 800 --socket wayland-2 >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
         sleep 0.6
         ;;
@@ -279,8 +266,8 @@ case \"\$comp\" in
         wm=\$!
         ;;
     cosmic)
-        start_sway_gles2_parent
-        export LANG=C.UTF-8 WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=COSMIC
+        start_kwin_parent
+        export XDG_DATA_DIRS=/usr/local/share:/usr/share LANG=en_US.UTF-8 WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=COSMIC
         cosmic-comp --no-xwayland >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
         ;;
@@ -298,6 +285,7 @@ echo \"WAYLAND_DISPLAY=\$WAYLAND_DISPLAY\"
 # 1. Probe automatic role selection and forced xdg-shell fallback.
 LILT_TIMING=1 LILT_WAYLAND_SHELL=auto timeout 8 /bin-probe/lilt-ui >\"\$HOME/auto.out\" 2>\"\$HOME/auto.err\" || {
     echo 'AUTO_PROBE_FAILED'
+    tail -n 20 \"\$HOME/wm.log\" || true
     cat \"\$HOME/auto.err\"
     tail -n 30 \"\$HOME/wm.log\" || true
     exit 1

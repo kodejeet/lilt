@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="#quick-start">Install</a> ·
+  <a href="https://github.com/kodejeet/lilt/releases">Releases</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#compatibility">Wayland &amp; X11</a> ·
   <a href="./docs/benchmarks.md">Benchmarks</a> ·
@@ -23,13 +24,13 @@
 
 ## Quick start
 
-Install on x86-64 or ARM64 Linux without compiling. [Requirements](docs/installation.md#requirements) · [**VERIFY BEFORE INSTALLING**](docs/installation.md#verify-before-installing)
+Get the [0.1.0 beta](https://github.com/kodejeet/lilt/releases/tag/v0.1.0) for x86-64 or ARM64 Linux. [Requirements](docs/installation.md#requirements) · [**VERIFY BEFORE INSTALLING**](docs/installation.md#verify-before-installing)
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bash
 ```
 
-**Uninstall** and keep settings, theme, history and the rollback backup.
+On [NixOS](docs/installation.md#nixos), the installer uses Nix. For standalone installs, **uninstall** keeps settings, theme, history and the rollback backup.
 
 ```sh
 lilt --uninstall
@@ -41,7 +42,7 @@ lilt --uninstall
 lilt --uninstall --purge
 ```
 
-Run `lilt --update` to upgrade. [Preview changes or roll back](docs/installation.md#updates-and-rollback).
+Run `lilt --update` for the latest published release. [Preview changes or roll back](docs/installation.md#updates-and-rollback).
 
 <details>
 <summary><h3>Alternative methods to install</h3></summary>

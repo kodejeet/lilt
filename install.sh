@@ -629,20 +629,24 @@ check_startup_files() {
 
 # END CLI management
 
-# Pages stamps all pins together. Keep the source fields readable by older
-# dispatchers. A raw copy reads the published pins strictly as data.
+# Keep commit and digest for pre-beta updaters using GitHub commit archives.
+# New clients download the exact assets attached to the published release.
 download_source() {
     local commit=UNSTAMPED
     local digest=UNSTAMPED
+    local release=UNSTAMPED
+    local source_hash=UNSTAMPED
     local bundles="
 # BUNDLE_PINS
 "
     start_download
     if [[ $commit == UNSTAMPED ]]; then read_channel; fi
-    if (( from_source )) || [[ -n $src_override ]]; then
-        unpack_source "$commit" "$digest"
+    validate_release
+    report 'Release' "$release ($commit)"
+    if (( from_source || nix_profile )) || [[ -n $src_override ]]; then
+        unpack_source "$commit" "$source_hash"
     else
-        unpack_bundle "$commit" "$bundles"
+        unpack_bundle "$release" "$bundles"
     fi
 }
 
@@ -657,7 +661,7 @@ start_download() {
 fetch_https() {
     local url=$1 dest=$2
     if command -v curl >/dev/null; then
-        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -o "$dest" "$url"
+        curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -o "$dest" "$url"
     elif command -v wget >/dev/null; then
         wget --https-only --timeout=30 --tries=2 -nv -O "$dest" "$url"
     else
@@ -665,14 +669,24 @@ fetch_https() {
     fi
 }
 
-# The first two fields remain compatible with the original --update reader.
-read_channel() {
-    fetch_https https://kodejeet.github.io/lilt/install channel
-    commit=$(sed -n '/^download_source() {$/,/^}$/s/^    local commit=//p' channel)
-    digest=$(sed -n '/^download_source() {$/,/^}$/s/^    local digest=//p' channel)
-    bundles=$(sed -n '/^# lilt-bundle /p' channel)
-    [[ $commit =~ ^[0-9a-f]{40}$ && $digest =~ ^[0-9a-f]{64}$ ]] ||
+validate_release() {
+    [[ $release =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ &&
+       $commit =~ ^[0-9a-f]{40}$ && $source_hash =~ ^[0-9a-f]{64}$ ]] ||
         die 'Invalid Lilt update information. Kept the current installation.'
+}
+
+# Published releases only, including the current beta. Read data, never code.
+read_channel() {
+    local line
+    fetch_https https://kodejeet.github.io/lilt/latest channel
+    line=$(sed -n '/^# lilt-release /p' channel)
+    [[ $line =~ ^#\ lilt-release\ ([^[:space:]]+)\ ([0-9a-f]{40})\ ([0-9a-f]{64})$ ]] ||
+        die 'Invalid Lilt update information. Kept the current installation.'
+    release=${BASH_REMATCH[1]}
+    commit=${BASH_REMATCH[2]}
+    source_hash=${BASH_REMATCH[3]}
+    bundles=$(sed -n '/^# lilt-bundle /p' channel)
+    validate_release
 }
 
 display_bytes() {
@@ -683,7 +697,7 @@ display_bytes() {
 # Only a known target, digest and byte count come from the index. Never take
 # a download URL or an arbitrary shell command from a remote manifest.
 unpack_bundle() {
-    local revision=$1 index=$2 arch libc target marker label name hash bytes extra
+    local tag=$1 index=$2 arch libc target marker label name hash bytes extra
     local expected='' size='' tool
     arch=$(detect_host_arch)
     libc=$(detect_libc)
@@ -705,12 +719,12 @@ unpack_bundle() {
     for tool in tar gzip sha256sum readelf; do
         command -v "$tool" >/dev/null || die "Missing required command: $tool"
     done
-    fetch_https "https://kodejeet.github.io/lilt/builds/$revision/$target.tar.gz" bundle.tar.gz ||
+    fetch_https "https://github.com/kodejeet/lilt/releases/download/$tag/lilt-${tag#v}-linux-$target.tar.gz" bundle.tar.gz ||
         die 'Download failed. Retry with the latest installer or use --from-source.'
     printf '%s  bundle.tar.gz\n' "$expected" | sha256sum -c -
     [[ $(wc -c < bundle.tar.gz) == "$size" ]] || die 'Unexpected binary archive size.'
     mkdir bundle
-    tar -xzf bundle.tar.gz --strip-components=1 -C bundle
+    tar --no-same-owner --no-same-permissions -xzf bundle.tar.gz --strip-components=1 -C bundle
     cd bundle
     [[ -x bin/lilt && -x bin/lilt-ui && -f packaging/local.lilt.Launcher.desktop ]] ||
         die "Incomplete binary archive for $target."
@@ -723,11 +737,13 @@ unpack_source() {
     done
     echo 'Install size will be calculated after compilation.'
     printf 'Downloading Lilt source %s\n' "$commit"
-    fetch_https "https://github.com/kodejeet/lilt/archive/$commit.tar.gz" source.tar.gz
+    fetch_https "https://github.com/kodejeet/lilt/releases/download/$release/lilt-${release#v}.tar.gz" source.tar.gz
     printf '%s  source.tar.gz\n' "$digest" | sha256sum -c -
     report 'Source archive' "$(display_bytes "$(wc -c < source.tar.gz)")"
-    tar -xzf source.tar.gz
-    cd -- "lilt-$commit"
+    mkdir source
+    tar --no-same-owner --no-same-permissions -xzf source.tar.gz --strip-components=1 -C source
+    cd source
+    [[ -f Cargo.toml && -f Cargo.lock && -f install.sh ]] || die "Incomplete source archive."
     export LILT_BUILD_COMMIT=$commit
 }
 # END CLI management
@@ -931,14 +947,14 @@ uninstall_lilt() {
 # Read the same pin that controls standalone installs. Never execute the
 # downloaded metadata. Only a verified source tree can supply the installer.
 update_from_cli() {
-    local installed=$1 commit digest bundles fragment
+    local installed=$1 commit release source_hash bundles fragment
     shift
     (( EUID != 0 )) || die 'Run lilt --update as your regular desktop user.'
     check_startup_files 1 1
     start_download
     read_channel
     if [[ $installed == "$commit" ]]; then
-        echo "Lilt is up to date ($commit)."
+        echo "Lilt is up to date ($release, $commit)."
         return
     fi
     if ! grep -Fxq '# Lilt update format 1' channel; then
@@ -946,14 +962,14 @@ update_from_cli() {
         return
     fi
     if (( from_source )); then
-        if (( ! dry_run )); then unpack_source "$commit" "$digest"; fi
+        if (( ! dry_run )); then unpack_source "$commit" "$source_hash"; fi
     else
         local mode=install
         if (( dry_run )); then mode=preview; fi
-        unpack_bundle "$commit" "$bundles" "$mode"
+        unpack_bundle "$release" "$bundles" "$mode"
     fi
     if (( dry_run )); then
-        report 'Would verify and install' "$commit"
+        report 'Would verify and install' "$release ($commit)"
         return
     fi
     [[ -f uninstall.sh ]] && grep -Fxq '# Lilt update format 1' install.sh ||
@@ -967,7 +983,7 @@ update_from_cli() {
         systemctl --user try-restart lilt.service ||
             echo 'Restart the Lilt user service to load the update.' >&2
     fi
-    echo "Updated Lilt to $commit."
+    echo "Updated Lilt to $release ($commit)."
 }
 
 # The dispatcher passes its own resolved path separately from user options.
@@ -1066,7 +1082,13 @@ retired_icon() {
 }
 
 file_bytes() {
-    stat -c %s -- "$@" | awk '{sum += $1} END {printf "%.0f",sum}'
+    local sizes bytes sum=0
+    sizes=$(stat -c %s -- "$@") || return 1
+    while IFS= read -r bytes; do
+        [[ $bytes =~ ^[0-9]+$ ]] || return 1
+        sum=$((sum + bytes))
+    done <<< "$sizes"
+    printf '%s' "$sum"
 }
 
 # Estimate a dry run without writing staging files. SHA-256 fields are fixed
@@ -1219,13 +1241,28 @@ apply_install() {
     shortcut_hint
 }
 
+# Use the locked flake from the SHA-verified source on NixOS.
+install_nix_profile() {
+    command -v nix >/dev/null || die 'NixOS installation requires nix.'
+    [[ -f flake.lock && -f flake.nix ]] || die 'Missing locked Lilt flake.'
+    if (( dry_run )); then
+        report 'Would install' 'lilt into the current Nix profile'
+        return
+    fi
+    nix --extra-experimental-features 'nix-command flakes' profile install \
+        --no-update-lock-file "path:$PWD#lilt"
+    report 'Installed' 'lilt in the current Nix profile'
+    report 'Remove with' 'nix profile remove lilt'
+}
+
 main() {
+    local nix_profile=0
     parse_options "$@"
     resolve_paths
     validate_paths
     work=""
     reload=0
-    local here key src
+    local here key src arg
     here=$(dirname -- "${BASH_SOURCE[0]:-bash}")
     if [[ ${BASH_SOURCE[0]:-} == */install.sh || ${BASH_SOURCE[0]:-} == install.sh ]] &&
        [[ -f $here/uninstall.sh ]]; then
@@ -1236,7 +1273,17 @@ main() {
         [[ $(uname -s) == Linux ]] || die 'Lilt requires Linux.'
         if (( check_only )) && [[ -z $src_override ]]; then report_environment; return; fi
         if [[ -n $src_override ]]; then src_override=$(realpath -- "$src_override"); fi
+        if [[ $(detect_distro_family) == nixos ]] && (( ! uninstall && ! do_rollback )); then
+            for arg in "$@"; do
+                case $arg in
+                    --from-source|--dry-run) ;;
+                    *) die "Custom standalone options do not apply to Nix profiles. Use the Lilt flake." ;;
+                esac
+            done
+            nix_profile=1
+        fi
         download_source
+        if (( nix_profile )); then install_nix_profile; return; fi
     fi
     if (( uninstall )); then
         check_ownership

@@ -63,8 +63,8 @@ check_repository() {
     done
 
     local unsafe_hits
-    unsafe_hits=$(grep -rEnw 'unsafe' --include='*.rs' src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
-    if [[ $unsafe_hits == src/ui/draw.rs:* && $unsafe_hits != *$'\n'* && $unsafe_hits == *'unsafe { MmapOptions::'* ]]; then
+    unsafe_hits=$(grep -rEn '\bunsafe[[:space:]]*(\{|fn\b|impl\b|trait\b|extern\b)|allow\(unsafe_code\)' --include='*.rs' src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+    if [[ $(printf '%s\n' "$unsafe_hits" | sed -E 's/:[0-9]+:/:/') == $'src/ui/draw.rs:#[allow(unsafe_code)]\nsrc/ui/draw.rs:    unsafe { MmapOptions::new().len(length).map(file) }' ]]; then
         ok "unsafe-code boundary" "one audited mapping in src/ui/draw.rs"
     else
         bad "unsafe-code boundary" "unexpected unsafe usage or missing mapping"

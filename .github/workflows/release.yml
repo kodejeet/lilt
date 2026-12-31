@@ -1,0 +1,102 @@
+name: Publish Linux beta
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'kodejeet/lilt' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release Lilt v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require a successful release branch run at this exact commit
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source packaging/metadata.sh
+          version=$(lilt_version_from_cargo Cargo.toml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          test -s "docs/releases/$version.md"
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run=$(gh api -X GET "$api/workflows/ci.yml/runs" -f branch="release/$tag" \
+            -f head_sha="$GITHUB_SHA" -f event=push -f status=success --jq '.workflow_runs[0].id')
+          [[ $run =~ ^[0-9]+$ ]]
+          gh api "$api/runs/$run/jobs?per_page=100" | jq -e '
+            (.total_count == (.jobs | length)) and
+            (all(.jobs[]; .conclusion == "success")) and
+            ([.jobs[].name] | contains(["Verify desktop evidence and binary dependencies",
+              "Nix build and profile lifecycle", "Verify installer and release checksums"]))'
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.candidate.outputs.run }}
+          path: candidate
+      - run: ./scripts/verify-release.sh candidate
+      - name: Check uploaded assets before making the beta public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: ./scripts/publish-beta.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-site
+          path: candidate/site/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  pages:
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+
+  smoke:
+    needs: pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify the public channel, download and uninstall
+        run: |
+          export HOME="$RUNNER_TEMP/test-home"
+          mkdir -p "$HOME"
+          unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME
+          base=https://kodejeet.github.io/lilt
+          for attempt in {1..20}; do
+            if curl -qfsSL --proto '=https' "$base/install?ref=$GITHUB_SHA" -o installer &&
+               grep -Fxq "    local commit=$GITHUB_SHA" installer &&
+               curl -qfsSL --proto '=https' "$base/latest" | grep -Fq " $GITHUB_SHA "; then
+              break
+            fi
+            sleep 10
+          done
+          grep -Fx "    local commit=$GITHUB_SHA" installer
+          hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$(sed -n 's/^    local release=v//p' installer)" \
+            --jq '.assets[] | select(.name == "install.sh") | .digest')
+          echo "${hash#sha256:}  installer" | sha256sum -c -
+          bash installer
+          "$HOME/.local/bin/lilt" --update --dry-run | grep -F "$GITHUB_SHA)."
+          "$HOME/.local/bin/lilt" --uninstall --purge
+          test ! -e "$HOME/.local/bin/lilt"
+        env:
+          GH_TOKEN: ${{ github.token }}

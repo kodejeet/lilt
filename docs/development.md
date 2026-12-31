@@ -80,4 +80,4 @@ docker build -f packaging/portable.Dockerfile --target system --output type=loca
 
 None of the packages automatically modify desktop shortcuts, enable user services, or touch user configuration or SQLite launch history.
 
-Debian, RPM, Arch and Nix builds use system SQLite 3.45.3 or newer. The standalone installer and default source build bundle SQLite. CI builds and checks packages separately from the standalone downloads. Package recipes and CI test artifacts do not imply publication in a distro repository.
+Debian, RPM, Arch and Nix builds use system SQLite 3.45.3 or newer. The standalone installer and default source build bundle SQLite. CI builds and checks packages separately from the standalone downloads. Download binaries and `SHA256SUMS` from [Releases](https://github.com/kodejeet/lilt/releases). Package recipes and CI test artifacts do not imply publication in a distro repository.

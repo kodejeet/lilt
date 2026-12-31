@@ -240,7 +240,7 @@ elif cmd == "wait-gone":
         time.sleep(0.03)
     sys.exit(1)
 elif cmd == "wait-height":
-    target_h = int(sys.argv[2])
+    target_h = int(sys.argv[2]) + int(os.environ["SHADOW_EXTENT"])
     deadline = time.monotonic() + float(sys.argv[3])
     last = None
     while time.monotonic() < deadline:
@@ -259,6 +259,7 @@ elif cmd == "set-dpi":
     x11.XFlush(dpy)
 elif cmd == "wait-width":
     target_w = int(sys.argv[2])
+    target_w += round(int(os.environ["SHADOW_EXTENT"]) * target_w / 460)
     deadline = time.monotonic() + float(sys.argv[3])
     last = None
     while time.monotonic() < deadline:
@@ -311,7 +312,8 @@ elif cmd == "click-row":
     rx, ry, ww, hh = get_geom(w)
     slot = int(sys.argv[2])
     tx = rx + ww // 2
-    ty = ry + 42 + 1 + 7 + slot * 32 + 16
+    top = 12 if int(os.environ["SHADOW_EXTENT"]) else 0
+    ty = ry + top + 42 + 1 + 7 + slot * 32 + 16
     xtst.XTestFakeMotionEvent(dpy, -1, tx, ty, 0)
     x11.XFlush(dpy)
     time.sleep(0.05)
@@ -451,6 +453,14 @@ done
 timeout 5 "$bin/lilt"
 win=$(python3 "$driver" wait-window 5)
 echo "X11 window: $win"
+# The logical panel is 460x165. The composited visual adds a 16/16/12/20
+# ambient shadow. Require one exact geometry, then keep it across all steps.
+read -r _ _ _ width height <<< "$win"
+case "$width:$height" in
+    460:165) export SHADOW_EXTENT=0 ;;
+    492:197) export SHADOW_EXTENT=32 ;;
+    *) echo "Unexpected initial X11 geometry: $win" >&2; exit 1 ;;
+esac
 python3 "$driver" has-pixels
 timeout 5 "$bin/lilt"
 if ! python3 "$driver" has-xtst; then

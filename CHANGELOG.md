@@ -2,7 +2,7 @@
 
 All notable changes to Lilt are recorded here.
 
-## Unreleased (`0.1.0` pre-beta)
+## [0.1.0 Beta](https://github.com/kodejeet/lilt/releases/tag/v0.1.0)
 
 ### Added
 
@@ -13,7 +13,7 @@ All notable changes to Lilt are recorded here.
 
 - `--version` / `-V` flags on both `lilt` and `lilt-ui`.
 - Standalone installations now support `lilt --update`, offline `lilt --uninstall` and `lilt --uninstall --purge`. Use `--dry-run` to preview either operation. Ordinary removal keeps settings, theme, history and the rollback backup.
-- The [public installer](https://kodejeet.github.io/lilt/install) and updater use the same verified snapshot of `main` from GitHub Pages.
+- The [public installer](https://kodejeet.github.io/lilt/install) and updater use the same SHA-256-verified release assets.
 - [Configuration](docs/usage.md#configuration) now supports `blur=auto|off|external` and separate dark and light opacity. Saving and reopening applies changes in both on-demand and resident mode. The legacy `external_blur` key still works. An explicit `blur` setting takes priority.
 - Native `ubuntu-24.04-arm` (`aarch64`) build, test, and `--version` CI job.
 

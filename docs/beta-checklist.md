@@ -84,7 +84,7 @@ See [contributing](../CONTRIBUTING.md) for scope, [desktop reports](compatibilit
 - [x] Add `--version` and [CHANGELOG.md](../CHANGELOG.md) with known limitations (no git tag or GitHub Release created)
 - [x] Test fresh-install failure, upgrade, rollback, uninstall and protection of changed config, startup files and binaries.
 - [x] Reject missing or inconsistent matrix evidence. Verify both GNU and musl installer inputs with `readelf`.
-- [x] Verify standalone downloads separately from native package artifacts. The public installer tracks a tested snapshot of `main`.
+- [x] Verify standalone downloads separately from native package artifacts. The public installer tracks the latest verified release.
 - [x] Document supported GNOME/Wayland versions, optional dependencies and beta limitations (README compatibility table, Linux distribution packages, limitations and troubleshooting)
 
 ## Useful beta polish
@@ -108,4 +108,4 @@ See [contributing](../CONTRIBUTING.md) for scope, [desktop reports](compatibilit
 - A required desktop extension. Optional [GNOME integration](../integrations/gnome/README.md) stays separate.
 - Page Up/Down
 
-Package builds are test artifacts. A Pages snapshot is separate from a tagged release.
+Push the candidate to `release/v0.1.0`. After all checks pass, fast-forward `main` to the same commit with subject `Release Lilt v0.1.0 beta`. The [release workflow](../.github/workflows/release.yml) verifies the candidate and draft asset hashes before publishing the prerelease and updating Pages.

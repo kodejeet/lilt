@@ -28,6 +28,9 @@ rustPlatform.buildRustPackage {
 
   # Keep this explicit even without the Nixpkgs cargoUseSystemLibs hook.
   env.LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
+  preBuild = ''
+    pkg-config --atleast-version=3.45.3 sqlite3
+  '';
   buildInputs = [
     libxkbcommon
     sqlite
@@ -61,7 +64,9 @@ rustPlatform.buildRustPackage {
   ];
 
   postInstall = ''
-    patchelf --print-needed "$out/bin/lilt-ui" | grep -Fx libsqlite3.so.0
+    needed=$(patchelf --print-needed "$out/bin/lilt-ui")
+    echo "$needed"
+    echo "$needed" | grep -E '(^|/)libsqlite3[.]so([.]0)?$'
     install -Dm644 packaging/local.lilt.Launcher.desktop \
       "$out/share/applications/local.lilt.Launcher.desktop"
     cp -R packaging/icons "$out/share/"
