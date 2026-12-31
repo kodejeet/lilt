@@ -255,8 +255,7 @@ case \"\$comp\" in
         wm=\$!
         ;;
     hyprland)
-        # A software Mutter parent may only advertise linux-dmabuf v3.
-        if [ -e /dev/dri/renderD128 ]; then start_sway_gles2_parent; else start_mutter_parent; fi
+        start_kwin_parent
         export WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=Hyprland
         Hyprland -c \"\$HOME/hypr.lua\" >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
@@ -279,8 +278,8 @@ case \"\$comp\" in
         wm=\$!
         ;;
     cosmic)
-        start_sway_gles2_parent
-        export LANG=C.UTF-8 WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=COSMIC
+        start_kwin_parent
+        export XDG_DATA_DIRS=/usr/local/share:/usr/share LANG=en_US.UTF-8 WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=COSMIC
         cosmic-comp --no-xwayland >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
         ;;

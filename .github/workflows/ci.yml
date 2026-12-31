@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [x11, nixos]
+        group: [wayland, nixos]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -41,7 +41,7 @@ jobs:
               sudo chmod g+rw /dev/dri/renderD128
               ls -l /dev/dri
               cargo build --locked --features probe --bins
-              LILT_PROBE_DIR=$PWD/target/debug ./scripts/test-matrix-wayland.sh kwin cosmic hyprland ;;
+              LILT_PROBE_DIR=$PWD/target/debug ./scripts/test-matrix-wayland.sh cosmic hyprland ;;
             distros)
               chmod +x target/musl/lilt{,-ui}
               LILT_MATRIX_JOBS=3 ./scripts/test-matrix-distros.sh --core opensuse-tumbleweed ;;

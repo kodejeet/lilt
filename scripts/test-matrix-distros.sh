@@ -262,6 +262,13 @@ test -s "$out/share/icons/hicolor/128x128/apps/local.lilt.Launcher.png"
 grep -Fx "ExecStart=$out/bin/lilt-ui --resident" "$out/lib/systemd/user/lilt.service"
 "$out/bin/lilt" --help
 "$out/bin/lilt-ui" --help
+source ./install.sh
+dry_run=0
+install_nix_profile
+"$HOME/.nix-profile/bin/lilt" --version
+nix --extra-experimental-features "nix-command flakes" profile list
+nix --extra-experimental-features "nix-command flakes" profile remove lilt
+test ! -e "$HOME/.nix-profile/bin/lilt"
 echo "DISTRO_RESULT=PASS_FULL"
 '; then
             record "nixos" "NixOS" "nixos/nix:latest" "PASS" "nix build .#lilt (checkPhase, installPhase, autostart.desktop.example, --help) verified"
