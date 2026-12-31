@@ -198,7 +198,7 @@ start_sway_parent() {
 }
 
 start_sway_gles2_parent() {
-    WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \
+    WLR_RENDERER_ALLOW_SOFTWARE=1 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \
         sway -c \"\$HOME/sway.conf\" >\"\$HOME/parent.log\" 2>&1 &
     nested_parent=\$!
     PARENT_WL=\"\" wait_for find_wayland || { echo 'parent gles2 sway failed'; cat \"\$HOME/parent.log\"; exit 1; }
@@ -255,15 +255,15 @@ case \"\$comp\" in
         wm=\$!
         ;;
     hyprland)
-        start_mutter_parent
+        # A software Mutter parent may only advertise linux-dmabuf v3.
+        if [ -e /dev/dri/renderD128 ]; then start_sway_gles2_parent; else start_mutter_parent; fi
         export WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=Hyprland
         Hyprland -c \"\$HOME/hypr.lua\" >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
         ;;
     kwin)
-        start_mutter_parent
-        export QT_QPA_PLATFORM=wayland WAYLAND_DISPLAY=\"\$PARENT_WL\" XDG_CURRENT_DESKTOP=KDE
-        kwin_wayland --no-lockscreen --width 1280 --height 800 --socket wayland-2 >\"\$HOME/wm.log\" 2>&1 &
+        export QT_QPA_PLATFORM=offscreen XDG_CURRENT_DESKTOP=KDE
+        kwin_wayland --virtual --no-lockscreen --width 1280 --height 800 --socket wayland-2 >\"\$HOME/wm.log\" 2>&1 &
         wm=\$!
         sleep 0.6
         ;;
@@ -298,6 +298,7 @@ echo \"WAYLAND_DISPLAY=\$WAYLAND_DISPLAY\"
 # 1. Probe automatic role selection and forced xdg-shell fallback.
 LILT_TIMING=1 LILT_WAYLAND_SHELL=auto timeout 8 /bin-probe/lilt-ui >\"\$HOME/auto.out\" 2>\"\$HOME/auto.err\" || {
     echo 'AUTO_PROBE_FAILED'
+    tail -n 20 \"\$HOME/wm.log\" || true
     cat \"\$HOME/auto.err\"
     tail -n 30 \"\$HOME/wm.log\" || true
     exit 1

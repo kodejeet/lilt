@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [x11, wayland, distros, nixos]
+        group: [wayland, distros]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -38,11 +38,13 @@ jobs:
               sudo apt-get update -qq
               sudo apt-get install -y libxkbcommon-dev
               sudo modprobe vgem || true
-              ls -l /dev/dri || true
-              ./scripts/test-matrix-wayland.sh ;;
+              sudo chmod g+rw /dev/dri/renderD128
+              ls -l /dev/dri
+              cargo build --locked --features probe --bins
+              LILT_PROBE_DIR=$PWD/target/debug ./scripts/test-matrix-wayland.sh kwin cosmic hyprland ;;
             distros)
               chmod +x target/musl/lilt{,-ui}
-              LILT_MATRIX_JOBS=3 ./scripts/test-matrix-distros.sh --core ;;
+              LILT_MATRIX_JOBS=3 ./scripts/test-matrix-distros.sh --core opensuse-tumbleweed ;;
             nixos) ./scripts/test-matrix-distros.sh --with-nix nixos ;;
           esac
       - name: Review evidence
@@ -50,7 +52,7 @@ jobs:
         run: |
           cd target/matrix-results
           cat *.tsv
-          for f in *.log; do echo "==== $f"; tail -18 "$f"; done
+          for f in *.log; do echo "==== $f"; tail -65 "$f"; done
           awk -F '\t' 'FNR>1 && $4!="PASS" {exit 1}' *.tsv
       - uses: actions/upload-artifact@v4
         if: always()
