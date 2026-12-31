@@ -65,6 +65,22 @@ readelf() { echo "unparseable"; }
 reject binary_compatible "$root/lilt" "$arch" glibc 2.45
 readelf() { command readelf "$@"; return 1; }
 reject binary_compatible "$root/lilt" "$arch" glibc 2.45
+# Match Alpine ARM64 frame registration, while rejecting mixed libc builds.
+readelf() {
+    printf '%s\n' 'Class: ELF64 little endian' 'Type: DYN' 'Machine: AArch64' \
+        '[Requesting program interpreter: /lib/ld-musl-aarch64.so.1]' \
+        '(NEEDED) Shared library: [libc.musl-aarch64.so.1]' \
+        '(NEEDED) Shared library: [libgcc_s.so.1]' \
+        "File: $provider_fixture  Cnt: 1" "Name: $version_fixture  Flags: none"
+}
+provider_fixture=libgcc_s.so.1
+version_fixture=GLIBC_2.0
+binary_compatible "$root/lilt" aarch64 musl 1.2.6
+provider_fixture=libc.so.6
+reject binary_compatible "$root/lilt" aarch64 musl 1.2.6
+provider_fixture=libgcc_s.so.1
+version_fixture=GLIBC_2.34
+reject binary_compatible "$root/lilt" aarch64 musl 1.2.6
 echo "Installer ELF rejection checks passed"
 
 # Exercise host detection without relying on the test runner's distribution.

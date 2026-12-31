@@ -369,7 +369,20 @@ binary_compatible() {
     esac || { echo "$file: missing or incompatible ELF machine for $host_arch." >&2; return 1; }
 
     if [[ $libc_impl == musl && $info == *"Requesting program interpreter: /"*ld-musl-*.so.1\]* &&
-          $info == *"Shared library: [libc.musl-"* && $info != *GLIBC_* ]]; then
+          $info == *"Shared library: [libc.musl-$host_arch.so.1]"* &&
+          $info != *"Shared library: [libc.so.6]"* ]]; then
+        # Alpine ARM64's libgcc_s exports frame registration under GLIBC_2.0.
+        # Check each version's provider instead of accepting this name globally.
+        local provider=''
+        while IFS= read -r line; do
+            if [[ $line =~ File:[[:space:]]+([^[:space:]]+) ]]; then
+                provider=${BASH_REMATCH[1]}
+            elif [[ $line =~ Name:[[:space:]]+(GLIBC_[^[:space:]]+) ]]; then
+                [[ $host_arch == aarch64 && $provider == libgcc_s.so.1 &&
+                   ${BASH_REMATCH[1]} == GLIBC_2.0 ]] ||
+                    { echo "$file: unexpected glibc dependency via $provider" >&2; return 1; }
+            fi
+        done <<< "$info"
         return 0
     fi
     if [[ $libc_impl != glibc || $info != *"Requesting program interpreter: /"*ld-linux-*.so.*\]* ||

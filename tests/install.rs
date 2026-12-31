@@ -1279,9 +1279,13 @@ fn explicit_source_build_does_not_use_an_existing_binary_pair() {
         "#!/bin/sh\necho \"$@\" > \"$HOME/args\"\nexit 1\n",
     )
     .unwrap();
-    fs::write(fake.join("pkg-config"), "#!/bin/sh\nexit 0\n").unwrap();
+    // The fixture has a private PATH. Rustup toolchains outside /usr/bin
+    // must not affect whether the installer reaches the fake Cargo command.
     make_executable(&fake.join("cargo"));
-    make_executable(&fake.join("pkg-config"));
+    for tool in ["pkg-config", "rustc"] {
+        fs::write(fake.join(tool), "#!/bin/sh\nexit 0\n").unwrap();
+        make_executable(&fake.join(tool));
+    }
     let dry = f.run("install.sh", &["--from-source", "--dry-run"]);
     assert!(dry.status.success() && String::from_utf8_lossy(&dry.stdout).contains("Would build"));
     assert!(!f.home.join("args").exists());
@@ -1293,11 +1297,12 @@ fn explicit_source_build_does_not_use_an_existing_binary_pair() {
         .status
         .success()
     );
-    assert!(!f.run("install.sh", &["--from-source"]).status.success());
+    let build = f.run("install.sh", &["--from-source"]);
+    assert!(!build.status.success());
     assert!(
         fs::read_to_string(f.home.join("args"))
-            .unwrap()
-            .contains("--locked --release --bins")
+            .is_ok_and(|args| args.contains("--locked --release --bins")),
+        "{build:?}"
     );
     assert!(!f.binary().exists());
 }

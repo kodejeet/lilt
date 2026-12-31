@@ -15,11 +15,25 @@ for name in lilt lilt-ui; do
     fi
     case "$interp" in
         *musl*)
-            if printf '%s\n' "$versions" | grep -q 'GLIBC_'; then
-                echo "$file: musl binary unexpectedly references glibc symbols" >&2
-                exit 1
-            fi
-            echo "$file: musl ($interp), no DT_RELR, no glibc symbols"
+            # Alpine AArch64 libgcc_s uses GLIBC_2.0 for frame registration.
+            # This is a GCC ABI name, never allow it from a libc provider.
+            case "$tags" in
+                *'[libc.so.6]'*) echo "$file: unexpected glibc dependency" >&2; exit 1 ;;
+                *'[libc.musl-'*) ;;
+                *) echo "$file: missing musl dependency" >&2; exit 1 ;;
+            esac
+            printf '%s\n' "$versions" | awk -v file="$file" -v interp="$interp" '
+                /File:/ {for (i=1; i<NF; i++) if ($i == "File:") provider=$(i+1)}
+                /Name: GLIBC_/ {
+                    for (i=1; i<NF; i++) {
+                        if ($i != "Name:") continue
+                        if (interp == "/lib/ld-musl-aarch64.so.1" && provider == "libgcc_s.so.1" && $(i+1) == "GLIBC_2.0") continue
+                        print file ": unexpected " $(i+1) " from " provider > "/dev/stderr"
+                        exit 1
+                    }
+                }
+            '
+            echo "$file: musl ($interp), no DT_RELR, no glibc dependencies"
             ;;
         *)
             if printf '%s\n' "$versions" | grep -Eq 'GLIBC_(ABI_|PRIVATE)'; then
