@@ -4,7 +4,7 @@ Lilt is released under the MIT License; see [LICENSE](LICENSE).
 
 The `lilt` dispatcher is built from the Rust standard library. The `lilt-ui`
 binary statically includes code from the third-party Rust crates used by UI and
-resident builds, including bundled SQLite. All 77 locked third-party crates in
+resident builds, including bundled SQLite. All 93 locked third-party crates in
 `Cargo.lock` (normal, build and development dependencies, including platform-
 specific crates that may not be linked on Linux) are listed here so source builds
 and redistributed binaries carry the same notices. The versions match `Cargo.lock`.
@@ -36,6 +36,7 @@ See <https://www.sqlite.org/copyright.html>.
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Copyright (C) Jonas Schievink <jonasschievink@gmail.com><br>authors: Jonas Schievink <jonasschievink@gmail.com>; oyvindln <oyvindln@users.noreply.github.com> | https://github.com/oyvindln/adler2 |
 | `arrayref` | 0.3.9 | BSD-2-Clause | Copyright (c) 2015 David Roundy <roundyd@physics.oregonstate.edu><br>authors: David Roundy <roundyd@physics.oregonstate.edu> | https://github.com/droundy/arrayref |
 | `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | Copyright (c) Ulrik Sverdrup "bluss" 2015-2023<br>authors: bluss | https://github.com/bluss/arrayvec |
+| `autocfg` | 1.5.2 | Apache-2.0 OR MIT | Copyright (c) 2018 Josh Stone<br>authors: Josh Stone <cuviper@gmail.com> | https://github.com/cuviper/autocfg |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers<br>authors: The Rust Project Developers | https://github.com/bitflags/bitflags |
 | `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | Copyright (c) 2019 Daniel "Lokathor" Gee.<br>authors: Lokathor <zefria@gmail.com> | https://github.com/Lokathor/bytemuck |
 | `bytemuck_derive` | 1.12.1 | Zlib OR Apache-2.0 OR MIT | Copyright (c) 2019 Daniel "Lokathor" Gee.<br>authors: Lokathor <zefria@gmail.com> | https://github.com/Lokathor/bytemuck |
@@ -47,15 +48,20 @@ See <https://www.sqlite.org/copyright.html>.
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors<br>authors: Sam Rijs <srijs@airpost.net>; Alex Crichton <alex@alexcrichton.com> | https://github.com/srijs/rust-crc32fast |
 | `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 | Copyright (c) 2019 The Crossbeam Project Developers | https://github.com/crossbeam-rs/crossbeam |
 | `cursor-icon` | 1.2.0 | MIT OR Apache-2.0 OR Zlib | Copyright 2023 Kirill Chibisov; Copyright (c) 2023 Kirill Chibisov<br>authors: Kirill Chibisov <contact@kchibisov.com> | https://github.com/rust-windowing/cursor-icon |
+| `data-url` | 0.3.2 | MIT OR Apache-2.0 | Copyright (c) 2013-2025 The rust-url developers<br>authors: Simon Sapin <simon.sapin@exyr.org> | https://github.com/servo/rust-url |
 | `downcast-rs` | 1.2.1 | MIT OR Apache-2.0 | Copyright (c) 2020 Ashish Myles and contributors<br>authors: Ashish Myles <marcianx@gmail.com>; Runji Wang <wangrunji0408@163.com> | https://github.com/marcianx/downcast-rs |
 | `errno` | 0.3.15 | MIT OR Apache-2.0 | Copyright (c) 2014 Chris Wong<br>authors: Chris Wong <lambda.fairy@gmail.com>; Dan Gohman <dev@sunfishcode.online> | https://github.com/lambda-fairy/rust-errno |
+| `euclid` | 0.22.14 | MIT OR Apache-2.0 | Copyright (c) 2012-2013 Mozilla Foundation<br>authors: The Servo Project Developers | https://github.com/servo/euclid |
 | `fallible-iterator` | 0.3.0 | MIT OR Apache-2.0 | Copyright (c) 2015 The rust-openssl-verify Developers<br>authors: Steven Fackler <sfackler@gmail.com> | https://github.com/sfackler/rust-fallible-iterator |
 | `fallible-streaming-iterator` | 0.1.9 | MIT OR Apache-2.0 | Copyright (c) 2016 The fallible-streaming-iterator Developers<br>authors: Steven Fackler <sfackler@gmail.com> | https://github.com/sfackler/fallible-streaming-iterator |
 | `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | authors: The image-rs Developers | https://github.com/image-rs/fdeflate |
-| `gethostname` | 1.1.0 | Apache-2.0 | authors: Sebastian Wiesner <sebastian@swsnr.de> | https://codeberg.org/swsnr/gethostname.rs.git |
 | `find-msvc-tools` | 0.1.18 | MIT OR Apache-2.0 | Copyright (c) 2014 Alex Crichton | https://github.com/rust-lang/cc-rs |
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 | Copyright (c) 2014-2026 Alex Crichton<br>authors: Alex Crichton <alex@alexcrichton.com>; Josh Triplett <josh@joshtriplett.org> | https://github.com/rust-lang/flate2-rs |
+| `float-cmp` | 0.9.0 | MIT | Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd<br>authors: Mike Dilger <mike@mikedilger.com> | https://github.com/mikedilger/float-cmp |
+| `gethostname` | 1.1.0 | Apache-2.0 | authors: Sebastian Wiesner <sebastian@swsnr.de> | https://codeberg.org/swsnr/gethostname.rs.git |
 | `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 | — | https://github.com/hermit-os/hermit-rs |
+| `imagesize` | 0.15.0 | MIT | Copyright (c) 2017 Maiddog<br>authors: Maid Dog <maiddogsrl@gmail.com> | https://github.com/Roughsketch/imagesize |
+| `kurbo` | 0.13.1 | Apache-2.0 OR MIT | Copyright (c) 2018 Raph Levien | https://github.com/linebender/kurbo |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | Copyright (c) The Rust Project Developers | https://github.com/rust-lang/libc |
 | `libsqlite3-sys` | 0.41.0 | MIT | Copyright (c) 2014 The rusqlite developers<br>authors: The rusqlite developers | https://github.com/rusqlite/rusqlite |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | authors: Dan Gohman <dev@sunfishcode.online> | https://github.com/sunfishcode/linux-raw-sys |
@@ -64,20 +70,29 @@ See <https://www.sqlite.org/copyright.html>.
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 | Copyright [2015] [Dan Burkert]; Copyright (c) 2020 Yevhenii Reizner; Copyright (c) 2015 Dan Burkert<br>authors: Dan Burkert <dan@danburkert.com>; Yevhenii Reizner <razrfalcon@gmail.com>; The Contributors | https://github.com/RazrFalcon/memmap2-rs |
 | `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 | Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC; Copyright (c) 2017 Frommi; Copyright (c) 2017-2024 oyvindln; Copyright (c) 2020 Frommi<br>authors: Frommi <daniil.liferenko@gmail.com>; oyvindln <oyvindln@users.noreply.github.com>; Rich Geldreich richgel99@gmail.com | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC; Copyright (c) 2017 Frommi; Copyright (c) 2017-2024 oyvindln; Copyright (c) 2020 Frommi<br>authors: Frommi <daniil.liferenko@gmail.com>; oyvindln <oyvindln@users.noreply.github.com>; Rich Geldreich richgel99@gmail.com | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers<br>authors: The Rust Project Developers | https://github.com/rust-num/num-traits |
+| `pico-args` | 0.5.0 | MIT | Copyright (c) 2019 Yevhenii Reizner<br>authors: Yevhenii Reizner <razrfalcon@gmail.com> | https://github.com/RazrFalcon/pico-args |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT | — | https://github.com/taiki-e/pin-project-lite |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 | Copyright (c) 2014 Alex Crichton<br>authors: Alex Crichton <alex@alexcrichton.com> | https://github.com/rust-lang/pkg-config-rs |
 | `png` | 0.18.1 | MIT OR Apache-2.0 | Copyright (c) 2015 nwin<br>authors: The image-rs Developers | https://github.com/image-rs/image-png |
 | `polling` | 3.12.0 | Apache-2.0 OR MIT | authors: Stjepan Glavina <stjepang@gmail.com>; John Nunley <dev@notgull.net> | https://github.com/smol-rs/polling |
+| `polycool` | 0.4.0 | MIT OR Apache-2.0 | Copyright (c) 2018 Raph Levien | https://github.com/linebender/kurbo |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | authors: David Tolnay <dtolnay@gmail.com>; Alex Crichton <alex@alexcrichton.com> | https://github.com/dtolnay/proc-macro2 |
 | `quick-xml` | 0.41.0 | MIT | Copyright (c) 2016 Johann Tuffe | https://github.com/tafia/quick-xml |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | authors: David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/quote |
+| `resvg` | 0.50.0 | Apache-2.0 OR MIT | Copyright 2017 the Resvg Authors | https://github.com/linebender/resvg |
+| `rgb` | 0.8.53 | MIT | Copyright (c) 2019 Kornel<br>authors: Kornel Lesiński <kornel@geekhood.net>; James Forster <james.forsterer@gmail.com> | https://github.com/kornelski/rust-rgb |
+| `roxmltree` | 0.21.2 | MIT OR Apache-2.0 | Copyright (c) 2018 Yevhenii Reizner<br>authors: Yevhenii Reizner <razrfalcon@gmail.com> | https://github.com/RazrFalcon/roxmltree |
 | `rusqlite` | 0.44.0 | MIT | Copyright (c) 2014 The rusqlite developers<br>authors: The rusqlite developers | https://github.com/rusqlite/rusqlite |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | authors: Dan Gohman <dev@sunfishcode.online>; Jakub Konka <kubkon@jakubkonka.com> | https://github.com/bytecodealliance/rustix |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 | Copyright 2015 Nicholas Allegra (comex).; Copyright (c) 2015 Nicholas Allegra (comex).<br>authors: comex <comexk@gmail.com>; Fenhl <fenhl@fenhl.net>; Adrian Taylor <adetaylor@chromium.org>; Alex Touchet <alextouchet@outlook.com>; Daniel Parks <dp+git@oxidized.org>; Garrett Berg <googberg@gmail.com> | https://github.com/comex/rust-shlex |
 | `simd-adler32` | 0.3.10 | MIT | Copyright (c) [2021] [Marvin Countryman]<br>authors: Marvin Countryman <me@maar.vin> | https://github.com/mcountryman/simd-adler32 |
+| `simplecss` | 0.2.2 | Apache-2.0 OR MIT | Copyright (c) 2018 Reizner Evgeniy | https://github.com/linebender/simplecss |
+| `siphasher` | 1.0.3 | MIT OR Apache-2.0 | Copyright 2012-2015 The Rust Project Developers<br>authors: Frank Denis <github@pureftpd.org> | https://github.com/jedisct1/rust-siphash |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers<br>authors: The Servo Project Developers | https://github.com/smallvec/smallvec |
 | `smithay-client-toolkit` | 0.21.1 | MIT | Copyright (c) 2018 Victor Berger<br>authors: Elinor Berger <elinor@safaradeg.net>; i509VCB <mail@i509.me>; Ashley Wulber <ashley@system76.com> | https://github.com/smithay/client-toolkit |
 | `strict-num` | 0.1.1 | MIT | Copyright (c) 2022 Yevhenii Reizner<br>authors: Yevhenii Reizner <razrfalcon@gmail.com> | https://github.com/RazrFalcon/strict-num |
+| `svgtypes` | 0.16.2 | Apache-2.0 OR MIT | Copyright (c) 2018 Yevhenii Reizner | https://github.com/linebender/svgtypes |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 | authors: David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/syn |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | authors: David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | authors: David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/thiserror |
@@ -89,6 +104,7 @@ See <https://www.sqlite.org/copyright.html>.
 | `ttf-parser` | 0.25.1 | MIT OR Apache-2.0 | Copyright (c) 2018 Yevhenii Reizner<br>authors: Caleb Maclennan <caleb@alerque.com>; Laurenz Stampfl <laurenz.stampfl@gmail.com>; Yevhenii Reizner <razrfalcon@gmail.com>; خالد حسني (Khaled Hosny) <khaled@aliftype.com> | https://github.com/harfbuzz/ttf-parser |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Copyright © 1991-2023 Unicode, Inc.<br>authors: David Tolnay <dtolnay@gmail.com> | https://github.com/dtolnay/unicode-ident |
 | `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | Copyright (c) 2015 The Rust Project Developers; Copyright © 1991-2023 Unicode, Inc.<br>authors: kwantam <kwantam@gmail.com>; Manish Goregaokar <manishsmail@gmail.com> | https://github.com/unicode-rs/unicode-normalization |
+| `usvg` | 0.50.0 | Apache-2.0 OR MIT | Copyright 2017 the Resvg Authors | https://github.com/linebender/resvg |
 | `vcpkg` | 0.2.15 | MIT OR Apache-2.0 | Copyright (c) 2017 Jim McGrath<br>authors: Jim McGrath <jimmc2@gmail.com> | https://github.com/mcgoo/vcpkg-rs |
 | `wayland-backend` | 0.3.17 | MIT | Copyright (c) 2015 Elinor Berger<br>authors: Elinor Berger <elinor@safaradeg.net> | https://github.com/smithay/wayland-rs |
 | `wayland-client` | 0.31.15 | MIT | Copyright (c) 2015 Elinor Berger<br>authors: Elinor Berger <elinor@safaradeg.net> | https://github.com/smithay/wayland-rs |

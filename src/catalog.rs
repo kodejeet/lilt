@@ -721,7 +721,8 @@ fn launch_exec_direct(
         .map_err(|error| format!("Could not start gio launch or {}: {error}", argv[0]))
 }
 
-fn executable_path(name: &str) -> Option<PathBuf> {
+/// Locate an optional desktop helper without starting it.
+pub fn executable_path(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let is_exec = |path: &Path| {
         fs::metadata(path)
@@ -732,10 +733,7 @@ fn executable_path(name: &str) -> Option<PathBuf> {
         let path = PathBuf::from(name);
         return is_exec(&path).then_some(path);
     }
-    env::var_os("PATH")
-        .map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
+    env::split_paths(&env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|path| is_exec(path))
 }

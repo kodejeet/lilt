@@ -83,6 +83,7 @@ mod app;
 mod draw;
 mod helper;
 mod icons;
+pub(crate) use icons::render_svg_child;
 mod service;
 mod shell;
 #[cfg(feature = "x11")]

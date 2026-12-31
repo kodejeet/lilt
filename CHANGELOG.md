@@ -6,6 +6,8 @@ All notable changes to Lilt are recorded here. No tagged release or published bi
 
 ### Added
 
+- SVG and SVGZ icon fallback for desktops without `rsvg-convert`, including COSMIC light and dark theme lookup. Failed vector conversions can use PNGs from an inherited theme.
+
 - `--version` / `-V` flags on both `lilt` and `lilt-ui`.
 - Standalone installations now support `lilt --update`, offline `lilt --uninstall` and `lilt --uninstall --purge`. Use `--dry-run` to preview either operation. Ordinary removal keeps settings, theme, history and the rollback backup.
 - The [public installer](https://kodejeet.github.io/lilt/install) and updater use the same verified snapshot of `main` from GitHub Pages.

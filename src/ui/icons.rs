@@ -1,6 +1,6 @@
 //! Resolve desktop icons and decode only the small bitmaps the launcher shows.
 //! Raster icons are cached as premultiplied RGBA; SVG files are converted by
-//! the system rsvg-convert on first use on a bounded queue of short-lived
+//! rsvg-convert or a private child of lilt-ui on a bounded queue of short-lived
 //! worker threads so a cold panel never waits for a subprocess before its first
 //! frame and many SVGs cannot spawn an unbounded number of converters.
 use calloop::channel::Sender;
@@ -184,6 +184,9 @@ pub struct IconEvent {
 enum Entry {
     Pending(Arc<Source>, usize),
     Ready(Arc<Source>, Icon),
+    // Retry the preferred vector on the next presentation, even if a
+    // replacement preserved its directory timestamps.
+    Fallback(Icon),
     Missing,
 }
 
@@ -191,7 +194,7 @@ impl Entry {
     fn bytes(&self) -> usize {
         match self {
             Self::Pending(_, bytes) => *bytes,
-            Self::Ready(_, icon) => icon.pixels.len(),
+            Self::Ready(_, icon) | Self::Fallback(icon) => icon.pixels.len(),
             Self::Missing => 0,
         }
     }
@@ -252,7 +255,7 @@ impl Cache {
         self.entries.retain(|_, entry| {
             let keep = match entry {
                 Entry::Pending(source, _) | Entry::Ready(source, _) => source.unchanged(),
-                Entry::Missing => false,
+                Entry::Missing | Entry::Fallback(_) => false,
             };
             if !keep {
                 self.bytes -= entry.bytes();
@@ -268,7 +271,7 @@ impl Cache {
             self.load(description, size, &key);
         }
         match self.entries.get(&key) {
-            Some(Entry::Ready(_, icon)) => Some(icon),
+            Some(Entry::Ready(_, icon) | Entry::Fallback(icon)) => Some(icon),
             _ => None,
         }
     }
@@ -317,7 +320,8 @@ impl Cache {
                     }),
                 };
                 if !submit_svg_task(task) {
-                    self.insert(key.clone(), Entry::Missing);
+                    let entry = self.png_fallback(key);
+                    self.insert(key.clone(), entry);
                 }
             }
             Resolved::None => {
@@ -337,15 +341,24 @@ impl Cache {
         if !Arc::ptr_eq(source, &event.source) {
             return false;
         }
-        let available = event.icon.is_some();
-        self.insert(
-            event.key,
-            match event.icon {
-                Some(icon) => Entry::Ready(event.source, icon),
-                None => Entry::Missing,
-            },
-        );
+        let entry = match event.icon {
+            Some(icon) => Entry::Ready(event.source, icon),
+            None => self.png_fallback(&event.key),
+        };
+        let available = !matches!(entry, Entry::Missing);
+        self.insert(event.key, entry);
         available
+    }
+
+    // A broken SVG in a preferred theme must not mask a usable inherited
+    // PNG. Never restart vector conversion recursively on failure.
+    fn png_fallback(&mut self, (name, size): &(String, u32)) -> Entry {
+        if let Some(paths) = &mut self.paths
+            && let Resolved::Icon(_, icon) = paths.find(name, *size, &["png"])
+        {
+            return Entry::Fallback(icon);
+        }
+        Entry::Missing
     }
 
     fn insert(&mut self, key: (String, u32), entry: Entry) {
@@ -364,7 +377,7 @@ impl Cache {
 
 const SIZES: &[&str] = &[
     "32x32@2x", "64x64", "48x48", "48x48@2x", "96x96", "128x128", "256x256", "32x32", "24x24@2x",
-    "22x22@2x", "scalable",
+    "22x22@2x", "scalable", "24x24", "22x22", "16x16", "512x512",
 ];
 const CONTEXTS: &[&str] = &[
     "apps",
@@ -431,6 +444,23 @@ fn configured_theme_with(
     if has("KDE") {
         return Some(read("kdeglobals", "[Icons]", "Theme").unwrap_or_else(|| "breeze".into()));
     }
+    if has("COSMIC") {
+        let cosmic = config.join("cosmic");
+        let light = limited::read_to_string_limited(
+            &cosmic.join("com.system76.CosmicTheme.Mode/v1/is_dark"),
+            64,
+        )
+        .is_ok_and(|value| value.trim() == "false");
+        let variant = if light { "Light" } else { "Dark" };
+        for version in ["v2", "v1"] {
+            let path = cosmic.join(format!(
+                "com.system76.CosmicTheme.{variant}/{version}/icon_theme"
+            ));
+            if let Some(name) = clean(limited::read_to_string_limited(&path, 1024).ok()) {
+                return Some(name);
+            }
+        }
+    }
     if has("GNOME")
         && let Some(theme) = clean(gnome())
     {
@@ -461,6 +491,7 @@ fn configured_theme_with(
     ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"]
         .into_iter()
         .find_map(|file| read(file, "[Settings]", "gtk-icon-theme-name"))
+        .or_else(|| has("COSMIC").then(|| "Cosmic".into()))
 }
 
 fn active_theme() -> Option<String> {
@@ -485,9 +516,15 @@ fn active_theme() -> Option<String> {
 fn theme_chain(roots: &[PathBuf], active: Option<&str>) -> Vec<String> {
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(theme) = active {
+    if let Some(theme) =
+        active.filter(|name| valid_theme(name) && roots.iter().any(|root| root.join(name).is_dir()))
+    {
         visit_theme(theme, roots, &mut chain, &mut seen, 0);
     } else {
+        // A minimal COSMIC session may ship Pop without the Cosmic overlay.
+        if active == Some("Cosmic") {
+            visit_theme("Pop", roots, &mut chain, &mut seen, 0);
+        }
         for seed in ["Yaru", "Adwaita", "breeze"] {
             visit_theme(seed, roots, &mut chain, &mut seen, 0);
         }
@@ -576,10 +613,24 @@ impl IconPaths {
     }
 
     fn resolve(&mut self, description: &str, size: u32) -> Resolved {
+        self.find(description, size, &["png", "svg", "svgz"])
+    }
+
+    fn find<const N: usize>(
+        &mut self,
+        description: &str,
+        size: u32,
+        extensions: &[&str; N],
+    ) -> Resolved {
         if description.contains('/') {
             return Resolved::None;
         }
-        let files = ["png", "svg", "svgz"].map(|ext| format!("{description}.{ext}"));
+        // Some desktop files include the format suffix even for themed names.
+        let name = match description.rsplit_once('.') {
+            Some((base, "png" | "svg" | "svgz")) if !base.is_empty() => base,
+            _ => description,
+        };
+        let files = extensions.map(|ext| format!("{name}.{ext}"));
         let mut offset = 0;
         for group in self.groups.iter().chain([&self.roots]) {
             for file in &files {
@@ -1017,18 +1068,76 @@ fn rasterize_svg(path: &Path, size: u32) -> Option<Icon> {
     if size == 0 || size > MAX_ICON_REQUEST {
         return None;
     }
-    let bytes = svg_png(path, size)?;
-    decode_png_scaled_limited(&bytes, size)
+    if let Some(program) = lilt::catalog::executable_path("rsvg-convert") {
+        let bytes = svg_png_from(
+            program.as_os_str(),
+            path,
+            size,
+            MAX_SVG_OUTPUT_BYTES,
+            SVG_TIMEOUT,
+        )?;
+        return decode_png_scaled_limited(&bytes, size);
+    }
+    // Keep SVG parsing out of the UI process even without librsvg. Reuse
+    // the running binary (also during upgrades) and skip PNG re-encoding.
+    let expected = size as usize * size as usize * 4;
+    let pixels = super::helper::capture(
+        Command::new("/proc/self/exe")
+            .arg("--render-svg")
+            .arg(size.to_string())
+            .arg(path),
+        expected,
+        SVG_TIMEOUT,
+    )?;
+    (pixels.len() == expected).then_some(Icon {
+        width: size,
+        height: size,
+        pixels,
+    })
 }
 
-fn svg_png(path: &Path, size: u32) -> Option<Vec<u8>> {
-    svg_png_from(
-        OsStr::new("rsvg-convert"),
-        path,
-        size,
-        MAX_SVG_OUTPUT_BYTES,
-        SVG_TIMEOUT,
-    )
+/// Render a single vector icon into bounded premultiplied RGBA on stdout.
+/// No font scan, external resources, network, or recursively embedded images.
+pub(crate) fn render_svg_child(size: &OsStr, path: &OsStr) -> Option<()> {
+    use resvg::usvg;
+    use std::io::Write;
+    let size: u32 = size.to_str()?.parse().ok()?;
+    let path = Path::new(path);
+    if !(1..=MAX_ICON_REQUEST).contains(&size) || !path.is_file() {
+        return None;
+    }
+    let mut bytes = limited::read_file_limited(path, MAX_SVG_INPUT_BYTES).ok()?;
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut xml = Vec::new();
+        limited::read_reader_limited(
+            flate2::read::GzDecoder::new(&bytes[..]),
+            MAX_SVG_INPUT_BYTES,
+            &mut xml,
+        )
+        .ok()?;
+        bytes = xml;
+    }
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(|_, _, _| None),
+        },
+        max_depth: 64,
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_str(std::str::from_utf8(&bytes).ok()?, &options).ok()?;
+    let mut pixmap = Pixmap::new(size, size)?;
+    let side = size as f32;
+    let w = tree.size().width();
+    let h = tree.size().height();
+    let scale = side / w.max(h);
+    let transform = tiny_skia::Transform::from_scale(scale, scale)
+        .post_translate((side - w * scale) * 0.5, (side - h * scale) * 0.5);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    if !pixmap.pixels().iter().any(|pixel| pixel.alpha() != 0) {
+        return None;
+    }
+    std::io::stdout().lock().write_all(pixmap.data()).ok()
 }
 
 fn svg_png_from(
@@ -1441,7 +1550,7 @@ mod tests {
                 Duration::from_millis(100),
             )
             .is_none(),
-            "missing rsvg-convert must fall back to no icon"
+            "a missing external converter must not produce PNG bytes"
         );
 
         let large = root.join("large.svg");
@@ -1793,6 +1902,69 @@ mod tests {
         header[20..24].copy_from_slice(&height.to_be_bytes());
         assert!(decode_png_limited(&header).is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cosmic_theme_respects_mode_and_rejects_invalid_names() {
+        let root = temp_dir("cosmic");
+        let cosmic = root.join("cosmic");
+        let mode = cosmic.join("com.system76.CosmicTheme.Mode/v1/is_dark");
+        let dark = cosmic.join("com.system76.CosmicTheme.Dark/v2/icon_theme");
+        let light = cosmic.join("com.system76.CosmicTheme.Light/v1/icon_theme");
+        let theme = || configured_theme(&root, "COSMIC:Wayland", || panic!());
+        assert_eq!(theme().as_deref(), Some("Cosmic"));
+        let themes = theme_chain(std::slice::from_ref(&root), theme().as_deref());
+        assert_eq!(themes[0], "Pop");
+        assert!(themes.iter().any(|t| t == "Adwaita"));
+        for path in [&mode, &dark, &light] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&dark, r#""Papirus-Dark""#).unwrap();
+        fs::write(&light, r#""Pop""#).unwrap();
+        assert_eq!(theme().as_deref(), Some("Papirus-Dark"));
+        fs::write(&mode, "false\n").unwrap();
+        assert_eq!(theme().as_deref(), Some("Pop"));
+        fs::write(&light, "../other").unwrap();
+        assert_eq!(theme().as_deref(), Some("Cosmic"));
+        assert_eq!(configured_theme(&root, "niri", || panic!()), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_svg_uses_inherited_png_until_the_next_presentation() {
+        let root = temp_dir("failed-vector");
+        let svg = root.join("Child/scalable/apps/Alacritty.svg");
+        let png = root.join("hicolor/24x24/apps/Alacritty.png");
+        for path in [&svg, &png] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&svg, "malformed").unwrap();
+        let mut image = Pixmap::new(24, 24).unwrap();
+        image.fill(tiny_skia::Color::from_rgba8(34, 64, 126, 255));
+        image.save_png(&png).unwrap();
+        let (sender, _rx) = calloop::channel::channel();
+        let mut cache = Cache::new(sender);
+        let mut paths = IconPaths::new(vec![root.clone()], &["Child".into(), "hicolor".into()]);
+        let key = ("Alacritty.svg".to_string(), 27);
+        let Resolved::Svg(source) = paths.resolve(&key.0, key.1) else {
+            panic!()
+        };
+        assert_eq!(source.path, svg);
+        cache.paths = Some(paths);
+        let source = Arc::new(source);
+        cache.insert(key.clone(), Entry::Pending(source.clone(), 27 * 27 * 4));
+        assert!(cache.complete(IconEvent {
+            key: key.clone(),
+            source,
+            icon: None
+        }));
+        let icon = cache.get(Some(&key.0), key.1).unwrap();
+        assert_eq!(&icon.pixels[..4], &[34, 64, 126, 255]);
+        assert_eq!(cache.bytes, 27 * 27 * 4);
+        cache.refresh(false);
+        assert_eq!(cache.bytes, 0);
+        assert!(!cache.entries.contains_key(&key));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

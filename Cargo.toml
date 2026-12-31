@@ -8,12 +8,14 @@ publish = false
 
 [features]
 default = ["ui", "x11"]
-ui = ["dep:calloop", "dep:memmap2", "dep:png", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser", "dep:xkbcommon"]
+ui = ["dep:resvg", "dep:flate2", "dep:calloop", "dep:memmap2", "dep:png", "dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ttf-parser", "dep:xkbcommon"]
 x11 = ["ui", "dep:x11rb"]
 # The instrumented launcher has its own D-Bus name and never launches apps.
 probe = ["ui"]
 
 [dependencies]
+resvg = { version = "0.50", default-features = false, optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 calloop = { version = "0.14.5", default-features = false, optional = true }
 memmap2 = { version = "0.9", optional = true }
 png = { version = "0.18", default-features = false, optional = true }

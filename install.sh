@@ -445,7 +445,11 @@ report_environment() {
     command -v gio >/dev/null 2>&1 || missing_opt+=("gio")
     command -v gdbus >/dev/null 2>&1 || missing_opt+=("gdbus")
     command -v fc-match >/dev/null 2>&1 || missing_opt+=("fc-match")
-    command -v rsvg-convert >/dev/null 2>&1 || missing_opt+=("rsvg-convert")
+    if command -v rsvg-convert >/dev/null 2>&1; then
+        printf 'SVG icons:       rsvg-convert\n'
+    else
+        printf 'SVG icons:       built-in vector renderer (text and embedded images require rsvg-convert)\n'
+    fi
     if (( ${#missing_req[@]} > 0 )); then
         printf 'Missing required runtime libraries: %s\n' "${missing_req[*]}" >&2
         printf 'Hint: %s\n' "$(hint_for_family "$family")" >&2
