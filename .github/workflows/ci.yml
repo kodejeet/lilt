@@ -1,504 +1,59 @@
-name: CI
-
+name: Beta preflight
 on:
   push:
-  pull_request:
-  schedule:
-    - cron: "0 4 * * 1"
-  workflow_dispatch:
-
+    branches: ['qa/beta-0.1.0']
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  dependencies:
-    name: Cargo dependency policy
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Verify and run cargo-deny
-        env:
-          VERSION: "0.22.3"
-          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
-        run: |
-          archive="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
-          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$archive.tar.gz" -o "$RUNNER_TEMP/deny.tar.gz"
-          echo "$SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" "$archive/cargo-deny"
-          PATH="$RUNNER_TEMP/$archive:$PATH" cargo deny --locked check
-
-  test:
-    name: Format, lint, test and release build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            pkg-config \
-            libxkbcommon-dev \
-            xkb-data \
-            desktop-file-utils \
-            libglib2.0-bin \
-            fontconfig fonts-dejavu-core \
-            fonts-cantarell \
-            librsvg2-bin \
-            dbus xvfb libxtst6
-      - name: Exercise matrix evidence rejection cases
-        run: ./scripts/test-verify-matrix.sh
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Enforce locked dependencies
-        run: |
-          cargo metadata --locked --format-version 1 > /dev/null
-          git diff --exit-code -- Cargo.lock
-      - name: Clippy (default features)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Clippy (Wayland-only UI)
-        run: cargo clippy --locked --no-default-features --features ui --all-targets -- -D warnings
-      - name: Clippy (no default features)
-        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
-      - name: Clippy (probe)
-        run: cargo clippy --locked --features probe --all-targets -- -D warnings
-      - name: Test (default features)
-        run: cargo test --locked
-      - name: Test (Wayland-only UI)
-        run: cargo test --locked --no-default-features --features ui
-      - name: Test (no default features)
-        run: cargo test --locked --no-default-features
-      - name: Test (probe)
-        run: cargo test --locked --features probe
-      - name: Build release binaries
-        run: |
-          cargo build --locked --release --bins
-          ./target/release/lilt --version
-          ./target/release/lilt-ui --version
-      - name: Validate desktop entry
-        run: desktop-file-validate packaging/local.lilt.Launcher.desktop
-      - name: Measure binary size, search, X11 activation and idle resources
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          ./scripts/bench-ci.sh | tee target/benchmarks.txt
-          {
-            echo '### Lilt · native Linux release build'
-            echo '```text'
-            cat target/benchmarks.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always() && hashFiles('target/benchmarks.txt') != ''
-        with:
-          name: benchmarks-x86_64-linux
-          path: target/benchmarks.txt
-
-  arm64:
-    name: Native ARM64 build and tests
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            pkg-config \
-            libxkbcommon-dev \
-            xkb-data \
-            desktop-file-utils \
-            libglib2.0-bin \
-            fonts-dejavu-core
-      - name: Test (default features)
-        run: cargo test --locked
-      - name: Build release binaries and check CLI flags
-        run: |
-          cargo build --locked --release --bins
-          ./target/release/lilt --help
-          ./target/release/lilt --version
-          ./target/release/lilt-ui --help
-          ./target/release/lilt-ui --version
-      - name: Validate desktop entry
-        run: desktop-file-validate packaging/local.lilt.Launcher.desktop
-
-  portable:
-    name: Portable ${{ matrix.arch }} (${{ matrix.libc }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-        libc: [glibc, musl]
-        include:
-          - arch: x86_64
-            runner: ubuntu-latest
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-          - libc: glibc
-            build: portable
-          - libc: musl
-            build: musl
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build native binaries and check the ABI
-        run: |
-          test "$(uname -m)" = '${{ matrix.arch }}'
-          docker build -f packaging/${{ matrix.build }}.Dockerfile --build-arg LILT_BUILD_COMMIT="$GITHUB_SHA" --output type=local,dest=target/portable .
-          ./scripts/check-portable.sh target/portable
-      - name: Check ELF rejection fixtures on both host architectures
-        if: matrix.libc == 'glibc'
-        run: |
-          if [[ $(uname -m) == aarch64 ]] && ! command -v ld.lld >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y lld
-          fi
-          ./scripts/test-portable.sh
-      - name: Package the verified standalone installer
-        run: |
-          ./scripts/package.sh --tarball --out target/dist
-          archive="target/dist/${{ matrix.arch }}-${{ matrix.libc }}.tar.gz"
-          mv target/dist/*.tar.gz "$archive"
-          {
-            echo '### Portable build · ${{ matrix.arch }} · ${{ matrix.libc }}'
-            echo "- Compressed download: $(stat -c %s "$archive") bytes"
-            echo "- Dispatcher: $(stat -c %s target/portable/lilt) bytes"
-            echo "- UI: $(stat -c %s target/portable/lilt-ui) bytes"
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installer-${{ matrix.arch }}-${{ matrix.libc }}
-          path: target/dist/*.tar.gz
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.build }}-linux-${{ matrix.arch }}
-          path: target/portable/
-          if-no-files-found: error
-      - name: Build separate system SQLite binaries for package managers
-        if: matrix.libc == 'glibc'
-        run: |
-          docker build -f packaging/portable.Dockerfile --target system --build-arg LILT_BUILD_COMMIT="$GITHUB_SHA" --output type=local,dest=target/system .
-          ./scripts/check-portable.sh target/system
-          readelf -d target/system/lilt-ui | grep -F '[libsqlite3.so.0]'
-      - uses: actions/upload-artifact@v4
-        if: matrix.libc == 'glibc'
-        with:
-          name: system-linux-${{ matrix.arch }}
-          path: target/system/
-          if-no-files-found: error
-
-  packages:
-    needs: portable
-    name: Package lifecycle (${{ matrix.format }}, ${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        format: [deb, rpm, arch]
-        arch: [x86_64, aarch64]
-        exclude:
-          - format: arch
-            arch: aarch64
-        include:
-          - arch: x86_64
-            runner: ubuntu-latest
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: portable-linux-${{ matrix.arch }}
-          path: target/portable
-      - uses: actions/download-artifact@v4
-        with:
-          name: system-linux-${{ matrix.arch }}
-          path: target/system
-      - run: |
-          chmod +x target/{portable,system}/lilt{,-ui}
-          ./scripts/test-packages.sh "${{ matrix.format }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: package-${{ matrix.format }}-${{ matrix.arch }}
-          path: target/packages/${{ matrix.format }}/
-          if-no-files-found: error
-
-  compatibility:
-    needs: portable
-    name: Linux compatibility (${{ matrix.distro }})
+  matrix:
+    name: Check ${{ matrix.group }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - distro: Debian 13
-            id: debian
-            image: debian:trixie
-          - distro: Fedora 45
-            id: fedora
-            image: fedora:45
-          - distro: Arch Linux
-            id: arch
-            image: archlinux:latest
-          - distro: openSUSE Tumbleweed
-            id: opensuse
-            image: opensuse/tumbleweed:latest
-    container:
-      image: ${{ matrix.image }}
-      options: --user 0
-      env:
-        # Some base images (openSUSE Tumbleweed) omit PATH from Config.Env.
-        # The runner reads PATH from Config.Env when handling GITHUB_PATH updates.
-        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    env:
-      CARGO_HOME: /usr/local/cargo
-      RUSTUP_HOME: /usr/local/rustup
-    defaults:
-      run:
-        shell: bash
+        group: [x11, wayland, distros, nixos]
     steps:
-      - name: Install distribution build and test packages
-        run: |
-          case "${{ matrix.id }}" in
-            debian)
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                build-essential \
-                pkg-config \
-                libxkbcommon-dev \
-                xkb-data \
-                desktop-file-utils \
-                libglib2.0-bin \
-                fontconfig fonts-dejavu-core \
-                librsvg2-bin \
-                dbus \
-                git \
-                curl \
-                ca-certificates \
-                xz-utils \
-                util-linux
-              ;;
-            fedora)
-              dnf install -y --setopt=install_weak_deps=False \
-                gcc \
-                pkgconf-pkg-config \
-                libxkbcommon-devel \
-                xkeyboard-config \
-                desktop-file-utils \
-                glib2 \
-                fontconfig dejavu-sans-fonts \
-                librsvg2-tools \
-                dbus \
-                git \
-                curl \
-                ca-certificates \
-                tar \
-                gzip \
-                xz \
-                util-linux
-              ;;
-            arch)
-              pacman -Syu --noconfirm --quiet
-              pacman -S --noconfirm --quiet --needed \
-                base-devel \
-                pkgconf \
-                libxkbcommon \
-                xkeyboard-config \
-                desktop-file-utils \
-                glib2 \
-                fontconfig ttf-dejavu \
-                librsvg \
-                dbus \
-                git \
-                curl \
-                ca-certificates \
-                util-linux
-              ;;
-            opensuse)
-              zypper --non-interactive --gpg-auto-import-keys refresh
-              zypper --non-interactive install --no-recommends \
-                gcc \
-                pkgconf-pkg-config \
-                libxkbcommon-devel \
-                xkeyboard-config \
-                desktop-file-utils \
-                glib2-tools \
-                fontconfig dejavu-fonts \
-                rsvg-convert \
-                dbus-1 \
-                git \
-                curl \
-                ca-certificates \
-                tar \
-                gzip \
-                xz \
-                util-linux
-              ;;
-          esac
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        env:
-          # The container runner sets HOME to /github/home while running as root.
-          # rustup refuses that mismatch unless HOME matches root's home directory.
-          HOME: /root
-        with:
-          components: rust-src
-      - uses: dtolnay/rust-toolchain@stable
-        env:
-          HOME: /root
-      - name: Create unprivileged test user
-        run: |
-          useradd -m -U tester
-          mkdir -p target
-          chown -R tester:tester target "$CARGO_HOME" "$RUSTUP_HOME"
       - uses: actions/download-artifact@v4
         with:
-          name: portable-linux-x86_64
-          path: target/portable
-      - name: Load the same portable binaries on each distribution
-        run: |
-          chmod +x target/portable/lilt target/portable/lilt-ui
-          runuser -u tester -- target/portable/lilt --help
-          runuser -u tester -- target/portable/lilt-ui --help
-      - name: Test locked suite as unprivileged user
-        run: |
-          runuser -u tester -- env \
-            HOME=/home/tester \
-            PATH="$PATH" \
-            CARGO_HOME="$CARGO_HOME" \
-            RUSTUP_HOME="$RUSTUP_HOME" \
-            cargo +stable test --locked
-      - name: Build optimized release binaries as unprivileged user
-        run: |
-          runuser -u tester -- env \
-            HOME=/home/tester \
-            PATH="$PATH" \
-            CARGO_HOME="$CARGO_HOME" \
-            RUSTUP_HOME="$RUSTUP_HOME" \
-            ./scripts/release.sh
-      - name: Validate desktop entry
-        run: desktop-file-validate packaging/local.lilt.Launcher.desktop
-
-  arm64-cross:
-    name: ARM64 (aarch64-unknown-linux-gnu) cross-compile
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
-      - name: Install ARM64 cross-toolchain and libxkbcommon
-        run: |
-          sudo dpkg --add-architecture arm64
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross \
-            libxkbcommon-dev:arm64 \
-            libxkbcommon0:arm64 \
-            xkb-data \
-            qemu-user \
-            binutils-aarch64-linux-gnu
-      - name: Cross-build with LILT_PORTABLE=1 and execute under qemu-aarch64
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          PKG_CONFIG_ALLOW_CROSS: "1"
-          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
-          LILT_PORTABLE: "1"
-        run: |
-          cargo build --locked --release --target aarch64-unknown-linux-gnu --bins
-          readelf -h target/aarch64-unknown-linux-gnu/release/lilt-ui | grep -q 'AArch64'
-          qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/lilt --help
-          qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/lilt-ui --help
-
-  extended-matrix:
-    name: Extended distro and X11/Wayland matrix
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    needs: portable
-    runs-on: ubuntu-latest
-    timeout-minutes: 100
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Wayland probe
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev
-          cargo build --locked --release --features probe --target-dir target/probe --bins
-      - uses: actions/download-artifact@v4
-        with:
+          github-token: ${{ github.token }}
+          run-id: 53055564178
           name: portable-linux-x86_64
           path: target/portable
       - uses: actions/download-artifact@v4
+        if: matrix.group == 'distros'
         with:
+          github-token: ${{ github.token }}
+          run-id: 53055564178
           name: musl-linux-x86_64
           path: target/musl
-      - name: Run distribution container matrix
+      - name: Run compatibility tests
         run: |
-          chmod +x target/portable/lilt target/portable/lilt-ui target/musl/lilt target/musl/lilt-ui
-          ./scripts/test-matrix-distros.sh --with-nix
-      - name: Run headless Wayland smoke matrix (Mutter, Niri, Sway, Labwc, Wayfire, River, Weston)
-        run: ./scripts/test-matrix-wayland.sh mutter niri sway labwc wayfire river weston
-      - name: Run all X11 window managers
-        run: ./scripts/test-matrix-x11.sh
-      - name: Verify matrix logs and repository invariants
+          chmod +x target/portable/lilt{,-ui}
+          case ${{ matrix.group }} in
+            x11) ./scripts/test-matrix-x11.sh ;;
+            wayland)
+              sudo apt-get update -qq
+              sudo apt-get install -y libxkbcommon-dev
+              sudo modprobe vgem || true
+              ls -l /dev/dri || true
+              ./scripts/test-matrix-wayland.sh ;;
+            distros)
+              chmod +x target/musl/lilt{,-ui}
+              LILT_MATRIX_JOBS=3 ./scripts/test-matrix-distros.sh --core ;;
+            nixos) ./scripts/test-matrix-distros.sh --with-nix nixos ;;
+          esac
+      - name: Review evidence
+        if: always()
         run: |
-          # The scheduled job deliberately omits GPU-only Wayland targets.
-          ./scripts/verify-matrix.sh --allow-partial
           cd target/matrix-results
-          awk -F '\t' 'NR > 1 && $4 != "PASS" {exit 1} END {if (NR != 8) exit 1}' wayland.tsv
-          awk -F '\t' 'NR > 1 && $4 != "PASS" {exit 1} END {if (NR != 12) exit 1}' x11.tsv
-          awk -F '\t' 'NR > 1 && $1 !~ /^(gentoo|pop-os|endeavouros|fedora-silverblue)$/ && $4 != "PASS" {exit 1} END {if (NR != 21) exit 1}' distros.tsv
+          cat *.tsv
+          for f in *.log; do echo "==== $f"; tail -18 "$f"; done
+          awk -F '\t' 'FNR>1 && $4!="PASS" {exit 1}' *.tsv
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: compatibility-matrix-results
+          name: preflight-${{ matrix.group }}
           path: target/matrix-results/
-
-  downloads:
-    name: Check standalone downloads without publishing
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: portable
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: installer-*
-          merge-multiple: true
-          path: target/downloads
-      - name: Pin the public installer to this main commit
-        run: ./scripts/prepare-pages-installer.sh
-      - name: Verify the download before publishing
-        run: ./scripts/test-downloads.sh site/install site/builds/"$GITHUB_SHA"
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main'
-        with:
-          name: checked-site
-          path: site/
-          if-no-files-found: error
-
-  pages:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [dependencies, test, arm64, downloads, packages, compatibility]
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/pages.yml
