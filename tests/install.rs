@@ -105,9 +105,9 @@ impl Fixture {
         }
     }
 
-    fn run(&self, script: &str, args: &[&str]) -> Output {
-        Command::new(self.repo.join(script))
-            .args(args)
+    fn command(&self, script: &str) -> Command {
+        let mut command = Command::new(self.repo.join(script));
+        command
             .env_clear()
             .env("HOME", &self.home)
             .env("TMPDIR", &self.root)
@@ -117,9 +117,12 @@ impl Fixture {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.root.join("fakebin").display()),
             )
-            .env("LC_ALL", "C")
-            .output()
-            .unwrap()
+            .env("LC_ALL", "C");
+        command
+    }
+
+    fn run(&self, script: &str, args: &[&str]) -> Output {
+        self.command(script).args(args).output().unwrap()
     }
 
     fn binary(&self) -> PathBuf {
@@ -196,6 +199,70 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn niri_shortcut_and_standalone_check_use_the_installed_dispatcher() {
+    let f = Fixture::new("niri");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    let bin = f.home.join("local tools");
+    let config = f.config.join("niri/config.kdl");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let original = "binds { Alt+Space { spawn \"other\"; } }\n";
+    fs::write(&config, original).unwrap();
+    let output = f
+        .command("install.sh")
+        .arg("--bin-dir")
+        .arg(&bin)
+        .env("XDG_CURRENT_DESKTOP", "niri")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let binding = format!(r#"Alt+Space {{ spawn "{}/lilt"; }}"#, bin.display());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&binding));
+    assert!(!f.unit().exists());
+
+    // Reproduce a piped --check from outside the source tree.
+    let check = || {
+        let output = f
+            .command("/bin/bash")
+            .current_dir(&f.home)
+            .args(["-s", "--", "--check", "--bin-dir"])
+            .arg(&bin)
+            .stdin(fs::File::open(f.repo.join("install.sh")).unwrap())
+            .env("XDG_CURRENT_DESKTOP", "Niri:wlroots")
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_DISPLAY", "wayland-1")
+            .env("DISPLAY", ":1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report = check();
+    assert!(report.contains("Niri:wlroots (wayland)") && report.contains("wayland-1"));
+    assert!(report.contains(&binding) && report.contains("Absent (optional)"));
+    assert!(report.contains(&Fixture::digest(&bin.join("lilt-ui"))));
+    fs::remove_file(bin.join("lilt-ui")).unwrap();
+    let report = check();
+    assert!(
+        report
+            .lines()
+            .any(|s| s.contains("Missing") && s.ends_with("/lilt-ui"))
+    );
+    assert!(!report.contains(&binding));
+    assert!(!bin.join("lilt-ui").exists());
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+}
+
+#[test]
 fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
     let fixture = Fixture::new("lifecycle");
     if fs::metadata(&fixture.root).unwrap().uid() == 0 {
@@ -214,6 +281,7 @@ fn clean_install_upgrade_and_uninstall_preserve_modified_files() {
         String::from_utf8_lossy(&output.stderr)
     );
     fixture.assert_installed("v1", "v1-ui");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("config.kdl"));
     assert_eq!(
         fs::read_to_string(fixture.settings()).unwrap(),
         packaged_config

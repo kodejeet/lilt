@@ -15,7 +15,7 @@ Usage: ./install.sh [OPTIONS]
   --with-service     Install the systemd user unit without enabling it
   --with-autostart   Install an XDG autostart entry
   --source DIR       Require a specific prebuilt lilt and lilt-ui pair
-  --check            Check the host and any explicit --source without installing
+  --check            Inspect session, installation and any --source without changes
   --dry-run          Preview the operation without writing files
   --rollback         Restore the last upgrade, keeping settings and history
   --uninstall        Remove Lilt, its icons and managed startup files
@@ -291,6 +291,13 @@ detect_distro_family() {
 # Prints "<impl> <version>" (e.g. "glibc 2.39", "musl unknown", "unknown unknown").
 detect_libc() {
     local out="" first=""
+    # Some minimal glibc installations omit ldd. Query the running libc
+    # directly when possible, without parsing distribution release numbers.
+    if out=$(getconf GNU_LIBC_VERSION 2>/dev/null) &&
+       [[ $out =~ ^glibc[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
+        echo "glibc ${BASH_REMATCH[1]}"
+        return
+    fi
     if command -v ldd >/dev/null 2>&1; then
         out=$(ldd --version 2>&1 || true)
         if [[ ${out,,} == *musl* ]]; then
@@ -302,7 +309,8 @@ detect_libc() {
             return
         fi
         IFS= read -r first <<< "$out" || true
-        if [[ $first =~ ([0-9]+\.[0-9]+) ]]; then
+        if [[ ${first,,} == *glibc* || ${first,,} == *'gnu libc'* ]] &&
+           [[ $first =~ ([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
             echo "glibc ${BASH_REMATCH[1]}"
             return
         fi
@@ -368,16 +376,21 @@ binary_compatible() {
     (( seen )) || { echo "$file: missing glibc version information." >&2; return 1; }
 }
 
+xkbcommon_in_cache() {
+    # Drain the entire cache. With pipefail, grep -q can leave ldconfig
+    # writing to a closed pipe and turn a match into a false negative.
+    ldconfig -p 2>/dev/null | grep -E '^[[:space:]]*libxkbcommon\.so\.0[[:space:]]' >/dev/null
+}
+
 has_libxkbcommon() {
-    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libxkbcommon\.so\.0'; then
-        return 0
-    fi
-    local p
-    for p in /usr/lib/libxkbcommon.so.0 /usr/lib64/libxkbcommon.so.0 \
-             /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 \
-             /usr/lib/aarch64-linux-gnu/libxkbcommon.so.0 \
-             /lib/x86_64-linux-gnu/libxkbcommon.so.0; do
-        [[ -e $p ]] && return 0
+    if command -v ldconfig >/dev/null && xkbcommon_in_cache; then return 0; fi
+    local dir
+    local -a dirs
+    IFS=':;' read -r -a dirs <<< "${LD_LIBRARY_PATH:-}"
+    for dir in "${dirs[@]}" /lib /usr/lib /usr/lib64 /usr/local/lib \
+               /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu \
+               /lib/x86_64-linux-gnu /lib/aarch64-linux-gnu; do
+        [[ $dir == /* && -f $dir/libxkbcommon.so.0 ]] && return 0
     done
     return 1
 }
@@ -415,8 +428,48 @@ hint_for_family() {
     esac
 }
 
+desktop_session() {
+    printf '%s' "${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-${DESKTOP_SESSION:-unknown}}}"
+}
+
+shortcut_hint() {
+    local session
+    session=$(desktop_session)
+    printf 'Shortcut command: %s\n' "$binary"
+    if [[ :${session,,}: == *:niri:* && $binary != *['"\']* ]]; then
+        echo 'Niri: add this inside the existing binds block in config.kdl if Alt+Space is free:'
+        printf '    Alt+Space { spawn "%s"; }\n' "$binary"
+    else
+        echo 'Assign Alt+Space to this command in your desktop or window manager settings.'
+    fi
+    echo 'Lilt leaves your shortcuts unchanged. No service is required for on-demand use.'
+}
+
+# Inspect the chosen destination without running its binaries or requiring a checkout.
+report_installation() {
+    local path digest
+    printf 'Session:         %s (%s)\n' "$(desktop_session)" "${XDG_SESSION_TYPE:-unknown}"
+    printf 'Wayland display: %s\n' "${WAYLAND_DISPLAY:-unset}"
+    printf 'X11 display:     %s\n' "${DISPLAY:-unset}"
+    printf 'Backend request: %s (Wayland shell: %s)\n' "${LILT_BACKEND:-auto}" "${LILT_WAYLAND_SHELL:-auto}"
+    printf 'lilt on PATH:    %s\n' "$(type -P lilt || echo 'not found')"
+    for path in "$binary" "$ui_binary"; do
+        if [[ ! -f $path ]]; then
+            report 'Missing' "$path"
+        elif [[ ! -x $path ]]; then
+            report 'Not executable' "$path"
+        else
+            report 'Executable' "$path"
+            if command -v sha256sum >/dev/null && digest=$(sha256sum < "$path"); then
+                report 'SHA-256' "${digest%% *}"
+            fi
+        fi
+    done
+    if [[ -x $binary && -x $ui_binary ]]; then shortcut_hint; fi
+}
+
 report_environment() {
-    local host_arch libc_info libc_impl libc_ver family svc
+    local host_arch libc_info libc_impl libc_ver family svc path status
     local missing_req=() missing_opt=()
     host_arch=$(detect_host_arch)
     libc_info=$(detect_libc)
@@ -436,10 +489,14 @@ report_environment() {
     printf 'Bin directory:   %s\n' "$bin_dir"
     printf 'Desktop entry:   %s\n' "$desktop"
     printf 'App icons:       %s (%s sizes)\n' "$icon_root" "${#icon_keys[@]}"
-    printf 'Systemd unit:    %s\n' "$unit"
-    printf 'Autostart entry: %s\n' "$autostart_file"
     printf 'User config:     %s\n' "$settings"
     printf 'Launch history:  %s\n' "$history_db"
+    for path in "$unit" "$autostart_file"; do
+        status='Absent (optional)'
+        if [[ -f $path ]]; then status='Present (optional)'; fi
+        report "$status" "$path"
+    done
+    if (( check_only )); then report_installation; fi
 
     has_libxkbcommon || missing_req+=("libxkbcommon.so.0")
     command -v gio >/dev/null 2>&1 || missing_opt+=("gio")
@@ -1009,7 +1066,7 @@ apply_install() {
     if (( ! with_autostart )) && [[ -f $autostart_file ]]; then report 'Kept' "$autostart_file"; fi
     if (( with_service && ! do_rollback )); then echo 'Service enablement is unchanged.'; fi
     reload_user_units
-    printf 'Shortcut command: %s\n' "$binary"
+    shortcut_hint
 }
 
 main() {
