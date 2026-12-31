@@ -77,9 +77,9 @@ fi
 dri_args=()
 if (( daemon_dri )) || [[ -e /dev/dri/renderD128 ]]; then
     # The Docker daemon and CLI may have different device namespaces.
-    dri_gid=$(docker run --rm --network none --device /dev/dri/renderD128:/dev/dri/renderD128:rw \
+    dri_gid=$(docker run --rm --network none --device "${LILT_VGEM_NODE:-/dev/dri/renderD128}":/dev/dri/renderD128:rw \
         "$img" stat -c %g /dev/dri/renderD128)
-    dri_args=(--device /dev/dri/renderD128:/dev/dri/renderD128:rw --group-add "$dri_gid")
+    dri_args=(--device "${LILT_VGEM_NODE:-/dev/dri/renderD128}":/dev/dri/renderD128:rw --group-add "$dri_gid")
 fi
 
 run_compositor() {
