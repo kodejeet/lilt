@@ -9,6 +9,7 @@ source packaging/metadata.sh
 
 out_dir="$PWD/target/dist"
 bin_dir="$PWD/target/portable"
+system_dir="$PWD/target/system"
 arch=$(lilt_normalize_arch "$(uname -m)")
 do_tarball=0
 do_deb=0
@@ -27,7 +28,8 @@ Usage: ./scripts/package.sh [OPTIONS]
   --deb           Build Debian/Ubuntu .deb package (requires dpkg-deb)
   --rpm           Build Fedora/RHEL/openSUSE .rpm package (requires rpmbuild)
   --checksums     Generate SHA256SUMS for artifacts in --out
-  --bin-dir DIR   Directory containing built lilt and lilt-ui (default: target/portable)
+  --bin-dir DIR   Bundled SQLite binaries for the tarball (default: target/portable)
+  --system-bin-dir DIR  Shared SQLite binaries for deb/rpm (default: target/system)
   --out DIR       Output directory (default: target/dist)
   --arch ARCH     Target architecture label (default: host uname -m)
   --version VER   Override version from Cargo.toml
@@ -51,6 +53,7 @@ while (( $# > 0 )); do
         --rpm) do_rpm=1 ;;
         --checksums) do_checksums=1 ;;
         --bin-dir) bin_dir=$2; shift ;;
+        --system-bin-dir) system_dir=$2; shift ;;
         --out) out_dir=$2; shift ;;
         --arch) arch=$(lilt_normalize_arch "$2"); shift ;;
         --version) LILT_VERSION=$2; shift ;;
@@ -70,14 +73,25 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/lilt-pkg.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 require_bins() {
+    local linkage=$1 dynamic
     if [[ ! -x "$bin_dir/lilt" || ! -x "$bin_dir/lilt-ui" ]]; then
         echo "Missing binaries in $bin_dir (expected executable lilt and lilt-ui)" >&2
+        exit 1
+    fi
+    dynamic=$(LC_ALL=C readelf -d "$bin_dir/lilt-ui")
+    if [[ $linkage == shared ]]; then
+        [[ $dynamic == *'[libsqlite3.so.0]'* ]] || {
+            echo "Expected system SQLite in $bin_dir. Build with LIBSQLITE3_SYS_USE_PKG_CONFIG=1." >&2
+            exit 1
+        }
+    elif [[ $dynamic == *libsqlite3.so* ]]; then
+        echo "Portable downloads require bundled SQLite." >&2
         exit 1
     fi
 }
 
 build_tarball() {
-    require_bins
+    require_bins bundled
     local stem="${LILT_NAME}-${LILT_VERSION}-linux-${arch}"
     local stage="$work/$stem"
     local archive="$out_dir/${stem}.tar.gz"
@@ -125,7 +139,8 @@ build_source_tarball() {
 }
 
 build_deb() {
-    require_bins
+    local bin_dir=$system_dir
+    require_bins shared
     command -v dpkg-deb >/dev/null || { echo "Missing dpkg-deb" >&2; exit 2; }
     local deb_arch
     deb_arch=$(lilt_deb_arch "$arch")
@@ -178,7 +193,8 @@ EOF
 }
 
 build_rpm() {
-    require_bins
+    local bin_dir=$system_dir
+    require_bins shared
     if ! command -v rpmbuild >/dev/null; then
         echo "Missing rpmbuild (install rpm/rpm-build or run inside a Fedora/openSUSE container)" >&2
         exit 2

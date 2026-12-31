@@ -1,10 +1,13 @@
 # Changelog
 
-All notable changes to Lilt are recorded here. No tagged release or published binary artifacts exist yet.
+All notable changes to Lilt are recorded here.
 
 ## Unreleased (`0.1.0` pre-beta)
 
 ### Added
+
+- Verified x86-64 and ARM64 downloads for glibc and musl, with installation sizes and an explicit `--from-source` option. The default source build allows three Cargo jobs.
+- Standalone builds include SQLite. Native packages use system SQLite. Upgrades migrate the app icon from 13 sizes to eight and preserve the originals for rollback.
 
 - SVG and SVGZ icon fallback for desktops without `rsvg-convert`, including COSMIC light and dark theme lookup. Failed vector conversions can use PNGs from an inherited theme.
 

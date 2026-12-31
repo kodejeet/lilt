@@ -9,7 +9,7 @@ use std::{
 
 const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 
-const SIZES: [u16; 13] = [16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512];
+const SIZES: [u16; 8] = [16, 24, 32, 48, 64, 96, 128, 256];
 
 fn icon(size: u16) -> String {
     format!("icons/hicolor/{size}x{size}/apps/local.lilt.Launcher.png")
@@ -869,6 +869,15 @@ fn installer_reports_automatic_fallback_and_rejects_an_invalid_explicit_source()
     );
 }
 
+fn bundle_record(hash: &str, size: u64) -> String {
+    let libc = if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "glibc"
+    };
+    format!("# lilt-bundle {}-{libc} {hash} {size}", env::consts::ARCH)
+}
+
 #[test]
 fn installer_checks_download_before_extracting_from_pipe_or_reviewed_copy() {
     let f = Fixture::new("download");
@@ -876,21 +885,34 @@ fn installer_checks_download_before_extracting_from_pipe_or_reviewed_copy() {
         return;
     }
     let curl = f.root.join("fakebin/curl");
-    fs::write(&curl, "#!/bin/sh\necho corrupt > source.tar.gz\n").unwrap();
+    fs::write(
+        &curl,
+        "#!/bin/sh\necho corrupt > source.tar.gz\necho corrupt > bundle.tar.gz\n",
+    )
+    .unwrap();
     make_executable(&curl);
     let tar = f.root.join("fakebin/tar");
     fs::write(&tar, "#!/bin/sh\ntouch \"$HOME/extracted\"\n").unwrap();
     make_executable(&tar);
     let reviewed = f.root.join("reviewed-installer");
-    copy(&f.repo.join("install.sh"), &reviewed);
+    let template = fs::read_to_string(f.repo.join("install.sh")).unwrap();
+    let injected = template
+        .replace("commit=UNSTAMPED", &format!("commit={}", "a".repeat(40)))
+        .replace("digest=UNSTAMPED", &format!("digest={}", "0".repeat(64)))
+        .replace("# BUNDLE_PINS", &bundle_record(&"0".repeat(64), 8));
+    fs::write(&reviewed, injected).unwrap();
     let tmp = f.root.join("tmp");
     fs::create_dir(&tmp).unwrap();
-    for pipe in [true, false] {
+    for (pipe, from_source) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut bash = Command::new("bash");
         if pipe {
-            bash.stdin(fs::File::open(&reviewed).unwrap());
+            bash.args(["-s", "--"])
+                .stdin(fs::File::open(&reviewed).unwrap());
         } else {
             bash.arg(&reviewed);
+        }
+        if from_source {
+            bash.arg("--from-source");
         }
         // A standalone installer must ignore even a valid checkout in $PWD.
         let output = bash
@@ -905,7 +927,11 @@ fn installer_checks_download_before_extracting_from_pipe_or_reviewed_copy() {
             .output()
             .unwrap();
         assert!(!output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("source.tar.gz: FAILED"));
+        let archive = if from_source { "source" } else { "bundle" };
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("{archive}.tar.gz: FAILED")),
+            "{output:?}"
+        );
         assert!(!f.home.join("extracted").exists() && !f.binary().exists());
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     }
@@ -1083,6 +1109,7 @@ fn dispatcher_updates_only_verified_snapshots_and_keeps_user_data() {
     let tarball = f.home.join("archive");
     write_binary(&f.repo.join("target/release/lilt"), "v2");
     write_binary(&f.repo.join("target/release/lilt-ui"), "v2-ui");
+    fs::rename(f.repo.join("target/release"), f.repo.join("bin")).unwrap();
     let template = fs::read_to_string(f.repo.join("install.sh")).unwrap();
     fs::rename(&f.repo, f.root.join(&name)).unwrap();
     assert!(
@@ -1104,6 +1131,7 @@ fn dispatcher_updates_only_verified_snapshots_and_keeps_user_data() {
 set -eu
 case ${!#} in
     https://kodejeet.github.io/lilt/install) cp "$HOME/channel" channel ;;
+    https://kodejeet.github.io/lilt/builds/*/*.tar.gz) cp "$HOME/archive" bundle.tar.gz ;;
     https://github.com/kodejeet/lilt/archive/*.tar.gz) cp "$HOME/archive" source.tar.gz ;;
     *) exit 1 ;;
 esac
@@ -1119,6 +1147,8 @@ esac
                 contents.push_str(&format!("    local commit={commit}"));
             } else if line.starts_with("    local digest=") {
                 contents.push_str(&format!("    local digest={hash}"));
+            } else if line == "# BUNDLE_PINS" {
+                contents.push_str(&bundle_record(hash, fs::metadata(&tarball).unwrap().len()));
             } else {
                 contents.push_str(line);
             }
@@ -1136,6 +1166,9 @@ esac
     assert!(String::from_utf8_lossy(&malformed.stderr).contains("Invalid Lilt update"));
     publish(&"0".repeat(64));
     let bad = cli(&["--update"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("bundle.tar.gz: FAILED"));
+    let bad = cli(&["--update", "--from-source"]);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stdout).contains("source.tar.gz: FAILED"));
     publish(&Fixture::digest(&tarball));
@@ -1176,4 +1209,95 @@ esac
         fs::read_to_string(state.join("history.sqlite3")).unwrap(),
         "history"
     );
+}
+
+#[test]
+fn old_icon_sizes_are_owned_backed_up_and_restored() {
+    let f = Fixture::new("thirteen-icons");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    assert!(f.run("install.sh", &[]).status.success());
+    let mut manifest = f
+        .desktop_text()
+        .split("X-Lilt-Icon-")
+        .next()
+        .unwrap()
+        .to_owned();
+    let retired = [22, 36, 72, 192, 512];
+    for size in [16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512] {
+        let path = f.data.join(icon(size));
+        if retired.contains(&size) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "old").unwrap();
+        }
+        manifest.push_str(&format!(
+            "X-Lilt-Icon-{size}-SHA256={}\n",
+            Fixture::digest(&path)
+        ));
+    }
+    fs::write(f.desktop(), &manifest).unwrap();
+    let big = f.data.join(icon(512));
+    fs::write(&big, "modified").unwrap();
+    assert!(!f.run("install.sh", &[]).status.success());
+    assert_eq!(fs::read_to_string(&big).unwrap(), "modified");
+    fs::write(&big, "old").unwrap();
+    let preview = f.run("install.sh", &["--dry-run"]);
+    assert!(preview.status.success() && big.exists());
+    let result = f.run("install.sh", &[]);
+    assert!(result.status.success(), "{result:?}");
+    let preview_text = String::from_utf8_lossy(&preview.stdout);
+    let size = preview_text
+        .lines()
+        .find(|l| l.contains("Install size"))
+        .unwrap();
+    assert!(String::from_utf8_lossy(&result.stdout).contains(size));
+    assert_eq!(f.desktop_text().matches("X-Lilt-Icon-").count(), 8);
+    assert!(retired.iter().all(|&s| !f.data.join(icon(s)).exists()));
+    assert!(f.run("install.sh", &["--rollback"]).status.success());
+    assert_eq!(f.desktop_text(), manifest);
+    assert!(retired.iter().all(|&s| f.data.join(icon(s)).exists()));
+    assert!(f.run("uninstall.sh", &["--purge"]).status.success());
+    assert!(retired.iter().all(|&s| !f.data.join(icon(s)).exists()));
+}
+
+#[test]
+fn explicit_source_build_does_not_use_an_existing_binary_pair() {
+    let f = Fixture::new("force-build");
+    if fs::metadata(&f.root).unwrap().uid() == 0 {
+        return;
+    }
+    fs::create_dir(f.repo.join("src")).unwrap();
+    for file in ["Cargo.toml", "Cargo.lock", "build.rs"] {
+        fs::write(f.repo.join(file), "").unwrap();
+    }
+    write_binary(&f.repo.join("target/release/lilt"), "old");
+    write_binary(&f.repo.join("target/release/lilt-ui"), "old-ui");
+    let fake = f.root.join("fakebin");
+    fs::write(
+        fake.join("cargo"),
+        "#!/bin/sh\necho \"$@\" > \"$HOME/args\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::write(fake.join("pkg-config"), "#!/bin/sh\nexit 0\n").unwrap();
+    make_executable(&fake.join("cargo"));
+    make_executable(&fake.join("pkg-config"));
+    let dry = f.run("install.sh", &["--from-source", "--dry-run"]);
+    assert!(dry.status.success() && String::from_utf8_lossy(&dry.stdout).contains("Would build"));
+    assert!(!f.home.join("args").exists());
+    assert!(
+        !f.run(
+            "install.sh",
+            &["--from-source", "--source", "target/release"]
+        )
+        .status
+        .success()
+    );
+    assert!(!f.run("install.sh", &["--from-source"]).status.success());
+    assert!(
+        fs::read_to_string(f.home.join("args"))
+            .unwrap()
+            .contains("--locked --release --bins")
+    );
+    assert!(!f.binary().exists());
 }

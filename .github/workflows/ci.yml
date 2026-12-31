@@ -96,41 +96,94 @@ jobs:
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
 
   portable:
-    name: Portable x86-64 release (glibc 2.34)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: Portable ${{ matrix.arch }} (${{ matrix.libc }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        libc: [glibc, musl]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - libc: glibc
+            build: portable
+          - libc: musl
+            build: musl
     steps:
       - uses: actions/checkout@v4
-      - name: Build and load both binaries on the baseline system
-        run: docker build -f packaging/portable.Dockerfile --output type=local,dest=target/portable .
-      - name: Recheck the exported ABI and exercise the rejection cases
+      - name: Build native binaries and check the ABI
         run: |
-          ./scripts/check-portable.sh
+          test "$(uname -m)" = '${{ matrix.arch }}'
+          docker build -f packaging/${{ matrix.build }}.Dockerfile --build-arg LILT_BUILD_COMMIT="$GITHUB_SHA" --output type=local,dest=target/portable .
+          ./scripts/check-portable.sh target/portable
           ./scripts/test-portable.sh
+      - name: Package the verified standalone installer
+        run: |
+          ./scripts/package.sh --tarball --out target/dist
+          mv target/dist/*.tar.gz target/dist/${{ matrix.arch }}-${{ matrix.libc }}.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: portable-linux-x86_64
+          name: installer-${{ matrix.arch }}-${{ matrix.libc }}
+          path: target/dist/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.build }}-linux-${{ matrix.arch }}
           path: target/portable/
+          if-no-files-found: error
+      - name: Build separate system SQLite binaries for package managers
+        if: matrix.libc == 'glibc'
+        run: |
+          docker build -f packaging/portable.Dockerfile --target system --build-arg LILT_BUILD_COMMIT="$GITHUB_SHA" --output type=local,dest=target/system .
+          ./scripts/check-portable.sh target/system
+          readelf -d target/system/lilt-ui | grep -F '[libsqlite3.so.0]'
+      - uses: actions/upload-artifact@v4
+        if: matrix.libc == 'glibc'
+        with:
+          name: system-linux-${{ matrix.arch }}
+          path: target/system/
           if-no-files-found: error
 
   packages:
     needs: portable
-    name: Package lifecycle (${{ matrix.format }})
-    runs-on: ubuntu-latest
+    name: Package lifecycle (${{ matrix.format }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         format: [deb, rpm, arch]
+        arch: [x86_64, aarch64]
+        exclude:
+          - format: arch
+            arch: aarch64
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: portable-linux-x86_64
+          name: portable-linux-${{ matrix.arch }}
           path: target/portable
+      - uses: actions/download-artifact@v4
+        with:
+          name: system-linux-${{ matrix.arch }}
+          path: target/system
       - run: |
-          chmod +x target/portable/lilt target/portable/lilt-ui
+          chmod +x target/{portable,system}/lilt{,-ui}
           ./scripts/test-packages.sh "${{ matrix.format }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.format }}-${{ matrix.arch }}
+          path: target/packages/${{ matrix.format }}/
+          if-no-files-found: error
 
   compatibility:
     needs: portable
@@ -290,22 +343,6 @@ jobs:
       - name: Validate desktop entry
         run: desktop-file-validate packaging/local.lilt.Launcher.desktop
 
-  musl:
-    name: Portable x86-64 musl build (Alpine)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build and verify musl binaries without glibc symbols
-        run: |
-          docker build -f packaging/musl.Dockerfile --output type=local,dest=target/musl .
-          ./scripts/check-portable.sh target/musl
-      - uses: actions/upload-artifact@v4
-        with:
-          name: musl-linux-x86_64
-          path: target/musl/
-          if-no-files-found: error
-
   arm64-cross:
     name: ARM64 (aarch64-unknown-linux-gnu) cross-compile
     runs-on: ubuntu-latest
@@ -343,7 +380,7 @@ jobs:
   extended-matrix:
     name: Extended distro and X11/Wayland matrix
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    needs: [portable, musl]
+    needs: portable
     runs-on: ubuntu-latest
     timeout-minutes: 100
     steps:
@@ -385,3 +422,35 @@ jobs:
         with:
           name: compatibility-matrix-results
           path: target/matrix-results/
+
+  downloads:
+    name: Check standalone downloads without publishing
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: portable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: target/downloads
+      - name: Pin the public installer to this main commit
+        run: ./scripts/prepare-pages-installer.sh
+      - name: Verify the download before publishing
+        run: ./scripts/test-downloads.sh site/install site/builds/"$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: checked-site
+          path: site/
+          if-no-files-found: error
+
+  pages:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [test, arm64, downloads, packages, compatibility]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml

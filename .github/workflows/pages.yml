@@ -1,9 +1,7 @@
 name: Deploy Pages
 
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -22,15 +20,13 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Pin the public installer to this main commit
-        run: ./scripts/prepare-pages-installer.sh
-      - name: Verify the download before publishing
-        run: bash site/install --dry-run
+      - uses: actions/download-artifact@v4
+        with:
+          name: checked-site
+          path: site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
-          include-hidden-files: true
       - id: deployment
         uses: actions/deploy-pages@v4

@@ -13,6 +13,7 @@ pkgbase = lilt
 	makedepends = pkgconf
 	depends = glibc
 	depends = libxkbcommon
+	depends = sqlite>=3.45.3
 	optdepends = glib2: launch applications via gio/gdbus
 	optdepends = fontconfig: automatic font discovery
 	optdepends = librsvg: render SVG application icons

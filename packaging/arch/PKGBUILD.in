@@ -6,7 +6,7 @@ pkgdesc='Lightweight native Rust application launcher for Wayland and X11'
 arch=('x86_64' 'aarch64')
 url='https://github.com/kodejeet/lilt'
 license=('MIT')
-depends=('glibc' 'libxkbcommon')
+depends=('glibc' 'libxkbcommon' 'sqlite>=3.45.3')
 optdepends=(
   'glib2: launch applications via gio/gdbus'
   'fontconfig: automatic font discovery'
@@ -18,9 +18,7 @@ optdepends=(
 )
 makedepends=('cargo' 'pkgconf')
 checkdepends=('fontconfig' 'ttf-dejavu' 'glib2')
-# Disable makepkg's GCC -flto=auto flag so bundled libsqlite3-sys links cleanly
-# with rustc's lld linker (Cargo still enables fat LTO for Rust code), and skip
-# the empty -debug package because release binaries are stripped by Cargo.
+# Cargo handles LTO and strips release symbols itself.
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('@SOURCE_SHA256@')
@@ -28,6 +26,7 @@ sha256sums=('@SOURCE_SHA256@')
 # Optional build flag: pass LILT_WAYLAND_ONLY=1 to omit the x11rb backend.
 build() {
   cd "${srcdir}/${pkgname}-${pkgver}"
+  export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
   export CARGO_TARGET_DIR="${srcdir}/target"
   if [[ -n "${LILT_WAYLAND_ONLY:-}" ]]; then
     cargo build --locked --release --no-default-features --features ui --bins
@@ -38,6 +37,7 @@ build() {
 
 check() {
   cd "${srcdir}/${pkgname}-${pkgver}"
+  export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
   export CARGO_TARGET_DIR="${srcdir}/target"
   if [[ -n "${LILT_WAYLAND_ONLY:-}" ]]; then
     cargo test --locked --no-default-features --features ui

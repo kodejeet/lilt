@@ -23,16 +23,28 @@
 
 ## Quick start
 
-On Linux, install [stable Rust](https://rustup.rs/) and the [build dependencies](#linux-distribution-packages) for your distribution. On Ubuntu or Debian, run `sudo apt install build-essential pkg-config binutils libxkbcommon-dev xkb-data`.
+Install as your regular user on x86-64 or ARM64 Linux. The installer selects a prebuilt glibc or musl package. You need Bash, binutils (`readelf`), tar, gzip, standard Linux utilities and [runtime libraries](#linux-distribution-packages). Rust is optional.
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bash
 ```
 
+**Uninstall** and keep your settings, theme, history and rollback backup.
+
+```sh
+~/.local/bin/lilt --uninstall
+```
+
+**Purge instead** to remove Lilt and its saved data in one step.
+
+```sh
+~/.local/bin/lilt --uninstall --purge
+```
+
 <details>
 <summary><h3><strong>VERIFY BEFORE INSTALLING</strong></h3></summary>
 
-Each successful [Pages deployment](.github/workflows/pages.yml) publishes a copy of [install.sh](install.sh) pinned to that exact `main` commit and its source archive’s SHA-256. Review the published script with Bashka and follow its prompts.
+Each [Pages deployment](.github/workflows/pages.yml) pins the source archive and four binary archives to a tested commit on `main`. The installer checks the selected SHA-256 before extraction. Bashka can inspect the script. Its review does not cover the compiled binaries.
 
 ```sh
 curl -fsSL https://kodejeet.github.io/lilt/install | bashka
@@ -59,7 +71,11 @@ rm -f -- "$script"
 
 </details>
 
-Run as your regular user. The [installer](install.sh) checks the SHA-256 of a pinned source archive before unpacking it, builds both binaries with Cargo and lists each file it installs. The first build takes a few minutes.
+The installer shows the compressed download size and the total bytes it will install. It reports an upgrade backup separately. To preview the file list and sizes without changing your installation, run the following command. It downloads and verifies a temporary copy.
+
+```sh
+curl -fsSL https://kodejeet.github.io/lilt/install | bash -s -- --dry-run
+```
 
 <details>
 <summary><h3>Alternative methods to install</h3></summary>
@@ -84,6 +100,16 @@ Use the same prerequisites as the curl installer. This works without curl.
 wget -nv -O- https://kodejeet.github.io/lilt/install | bash
 ```
 
+#### Build from source
+
+Install [stable Rust](https://rustup.rs/) and your distribution’s [build dependencies](#linux-distribution-packages). Use this option if you want to compile locally or your glibc predates 2.34. A failed binary download will never trigger a source build automatically.
+
+```sh
+curl -fsSL https://kodejeet.github.io/lilt/install | bash -s -- --from-source
+```
+
+Lilt defaults to three parallel Cargo jobs. On a low-memory machine, use `CARGO_BUILD_JOBS=1` before `bash` on the right side of the pipe.
+
 #### Build from a checkout
 
 To build the current `main` with stable Rust, run the following commands.
@@ -91,7 +117,7 @@ To build the current `main` with stable Rust, run the following commands.
 ```sh
 git clone https://github.com/kodejeet/lilt.git
 cd lilt
-./install.sh
+./install.sh --from-source
 ```
 
 For the smaller nightly build, see [Build and test](#build-and-test). For Nix and native package recipes, see [Packaging](#packaging-and-per-user-installation).
@@ -127,7 +153,7 @@ lilt --update --dry-run  # Check the published snapshot without installing it
 lilt --update            # Verify and install it, keeping settings, theme and history
 ```
 
-Lilt checks for updates only when asked. It reads the commit and SHA-256 from the [published installer](https://kodejeet.github.io/lilt/install), verifies the source archive, then installs that build of `main`. Updating needs the same build tools as a fresh source install. A running Lilt systemd user service restarts after an update. Restart a manually launched resident yourself.
+Lilt checks for updates only when asked. It reads the commit and SHA-256 from the [published installer](https://kodejeet.github.io/lilt/install) and verifies the matching binary archive. Use `lilt --update --from-source` to compile the same version locally. Older dispatchers may still compile their first update. Repeat the curl install command to skip that build. A running Lilt systemd user service restarts after an update. Restart a manually launched resident yourself.
 
 Pass the original destination options for custom layouts. Older builds without `--update` can repeat the install command. To roll back a curl or wget installation, append `-s -- --rollback` after `bash`. See [Uninstall](#uninstall) for removal. For packaged installs, use your package manager, such as `brew upgrade kodejeet/tap/lilt` for Homebrew.
 
@@ -149,7 +175,7 @@ Lilt checks both executables for the correct architecture, dynamic loader, libc 
 
 The installer stages files before replacing them. A failed install restores previous files and removes new ones. Settings, the selected theme and SQLite history survive upgrades, rollback and ordinary removal.
 
-The Breakout icon ships in 13 PNG sizes from 16 to 512 pixels. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
+The Breakout icon ships in eight PNG sizes (16, 24, 32, 48, 64, 96, 128 and 256 pixels). Upgrades retire old sizes after verifying their hashes. Rollback restores them. Your desktop looks up `local.lilt.Launcher` in the standard `hicolor` theme. A per-user install puts the files under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/`. If you use a custom prefix, include its `share` directory in `XDG_DATA_DIRS` so the desktop can discover both the app and its icons.
 
 The previous upgrade snapshot lives under `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/install-backup`. Rollback requires the original destination paths and a matching checksum manifest. Legacy snapshots without that manifest are refused. Package-owned files, changed binaries and edited desktop entries are protected. Spaces in binary paths are supported. For `--with-service`, choose a binary directory without apostrophes because systemd rejects them in executable paths.
 
@@ -211,7 +237,7 @@ By default (`LILT_BACKEND=auto`), Lilt prefers native Wayland when available and
 
 ## Compatibility
 
-**0.1.0 development tree · x86-64 Linux · Wayland & X11**
+**0.1.0 development tree · x86-64 and ARM64 Linux · Wayland & X11**
 
 The table combines earlier live desktop checks with isolated reruns. See the [verification handoff](docs/verification-handoff.md) for the scope of the latest tests.
 
@@ -245,7 +271,7 @@ The portable pair uses the same code on every distribution. Native musl builds u
 | Icons | Reads the active COSMIC, GNOME, KDE or GTK icon theme and follows inherited themes down to `hicolor`. Set `LILT_ICON_THEME` to override the theme name. The resident picks up replaced icons the next time you open the launcher, even if the icon name stays the same. |
 | Backend | Automatically prefers native Wayland when `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` is reachable, falling back to X11 when Wayland is absent or unreachable; override with `LILT_BACKEND=auto|wayland|x11` and `LILT_WAYLAND_SHELL=auto|layer|xdg`. |
 
-**Runtime requirements.** Install `libxkbcommon.so.0`, a supported UI font such as Cantarell, DejaVu Sans, Noto Sans, or Liberation Sans, and optionally `gio`/`gdbus` (GLib/GIO), Fontconfig (`fc-match`), and `rsvg-convert` for full SVG support. Without it, Lilt renders vector icons using its built-in renderer. When `gio` is absent, Lilt falls back to parsing desktop-entry `Exec=` directly without a shell (`Terminal=true` tries `xdg-terminal-exec` then `$TERMINAL -e`). D-Bus-activatable entries use `gdbus` to keep the activation call connected; Lilt falls back to `gio launch` if `gdbus` or a session bus is unavailable. Set `LILT_FONT` to override the primary font. Immutable root-owned font files are mapped read-only; user-owned or writable `LILT_FONT` files and mapping failures use the bounded read path. When the primary font lacks a character, Lilt checks up to six read-only system fallback fonts from the common DejaVu, Noto, Droid, Noto CJK, WenQuanYi, FreeSans and Liberation paths (each up to 32 MiB); install a CJK font package such as Noto Sans CJK for CJK app names. Successful launches are recorded in a bundled-SQLite history at `$LILT_HISTORY` or `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3`; no system SQLite library is required. Resident mode needs a D-Bus session bus. On systemd systems the optional login unit sets `MALLOC_ARENA_MAX=2` for Lilt itself and strips that variable from helpers; on non-systemd systems use `./install.sh --with-autostart` or see [packaging/init/README.md](packaging/init/README.md). See [Linux distribution packages](#linux-distribution-packages) for package names.
+**Runtime requirements.** Install `libxkbcommon.so.0`, a supported UI font such as Cantarell, DejaVu Sans, Noto Sans, or Liberation Sans, and optionally `gio`/`gdbus` (GLib/GIO), Fontconfig (`fc-match`), and `rsvg-convert` for full SVG support. Without it, Lilt renders vector icons using its built-in renderer. When `gio` is absent, Lilt falls back to parsing desktop-entry `Exec=` directly without a shell (`Terminal=true` tries `xdg-terminal-exec` then `$TERMINAL -e`). D-Bus-activatable entries use `gdbus` to keep the activation call connected; Lilt falls back to `gio launch` if `gdbus` or a session bus is unavailable. Set `LILT_FONT` to override the primary font. Immutable root-owned font files are mapped read-only; user-owned or writable `LILT_FONT` files and mapping failures use the bounded read path. When the primary font lacks a character, Lilt checks up to six read-only system fallback fonts from the common DejaVu, Noto, Droid, Noto CJK, WenQuanYi, FreeSans and Liberation paths (each up to 32 MiB); install a CJK font package such as Noto Sans CJK for CJK app names. Successful launches are recorded in a SQLite database at `$LILT_HISTORY` or `${XDG_STATE_HOME:-$HOME/.local/state}/lilt/history.sqlite3`. Standalone builds bundle SQLite. Debian, RPM, Arch and Nix packages use SQLite 3.45.3 or newer from the package manager. Resident mode needs a D-Bus session bus. On systemd systems the optional login unit sets `MALLOC_ARENA_MAX=2` for Lilt itself and strips that variable from helpers; on non-systemd systems use `./install.sh --with-autostart` or see [packaging/init/README.md](packaging/init/README.md). See [Linux distribution packages](#linux-distribution-packages) for package names.
 
 ### Linux distribution packages
 
@@ -340,20 +366,22 @@ On an existing glibc 2.34 build system with the release dependencies and binutil
 
 ## Packaging and per-user installation
 
-Build reproducible artifacts from the portable binary pair (see [Portable x86-64 build](#portable-x86-64-build)) with shared metadata in [packaging/metadata.sh](packaging/metadata.sh):
+Use `target/portable` for the bundled SQLite tarball and `target/system` for Debian and RPM packages. Build the two pairs separately on the [same glibc baseline](#portable-x86-64-build). The packaging script checks SQLite linkage before creating either format.
 
 ```sh
+docker build -f packaging/portable.Dockerfile --output type=local,dest=target/portable .
+docker build -f packaging/portable.Dockerfile --target system --output type=local,dest=target/system .
 ./scripts/package.sh --tarball --source-tar --deb --checksums --out target/dist
-./scripts/package.sh --rpm --bin-dir target/portable --out target/dist   # requires rpmbuild
+./scripts/package.sh --rpm --checksums --out target/dist   # requires rpmbuild
 (cd target/dist && sha256sum -c SHA256SUMS)
 ```
 
 | Format | Definition / artifact | Notes |
 | --- | --- | --- |
 | Portable tarball | `lilt-<ver>-linux-<arch>.tar.gz` | Bundles `bin/{lilt,lilt-ui}`, `install.sh`, `uninstall.sh`, `scripts/paths.sh`, shared `packaging/` metadata, `LICENSE`, and `THIRD_PARTY_NOTICES.md`. |
-| Debian / Ubuntu `.deb` | `lilt_<ver>-<rel>_amd64.deb` | Installs to `/usr/bin/`, `/usr/share/applications/`, `/usr/lib/systemd/user/lilt.service` (`ExecStart=/usr/bin/lilt-ui --resident`), and `/usr/share/doc/lilt/`. Depends only on `libc6 (>= 2.34)` and `libxkbcommon0`. |
-| Fedora / RHEL / openSUSE `.rpm` | [packaging/rpm/lilt.spec](packaging/rpm/lilt.spec) | Supports both `--define "lilt_prebuilt 1"` repackaging and source builds; requires `libxkbcommon.so.0()(64bit)`. |
-| Arch Linux / AUR | [PKGBUILD.in](packaging/arch/PKGBUILD.in), [.SRCINFO.in](packaging/arch/.SRCINFO.in) | `./scripts/package.sh --source-tar` generates both recipes alongside the source archive with its exact SHA-256. Run `makepkg` in that directory. |
+| Debian / Ubuntu `.deb` | `lilt_<ver>-<rel>_amd64.deb` | Installs to `/usr/bin/`, `/usr/share/applications/`, `/usr/lib/systemd/user/lilt.service` (`ExecStart=/usr/bin/lilt-ui --resident`), and `/usr/share/doc/lilt/`. Depends on `libc6 (>= 2.34)`, `libxkbcommon0` and `libsqlite3-0 (>= 3.45.3)`. |
+| Fedora / RHEL / openSUSE `.rpm` | [packaging/rpm/lilt.spec](packaging/rpm/lilt.spec) | Supports both `--define "lilt_prebuilt 1"` repackaging and source builds. Requires libxkbcommon and SQLite 3.45.3 or newer. |
+| Arch Linux / AUR | [PKGBUILD.in](packaging/arch/PKGBUILD.in), [.SRCINFO.in](packaging/arch/.SRCINFO.in) | `./scripts/package.sh --source-tar` generates both recipes alongside the source archive with its exact SHA-256. Run `makepkg` there for a source build with system SQLite. CI also tests the compiled Arch package. |
 | NixOS / Nix | [flake.nix](flake.nix), [flake.lock](flake.lock), [packaging/nix/package.nix](packaging/nix/package.nix) | Verified in `nixos/nix`: exposes `packages.<system>.lilt` (links Nix store `sqlite` per Nixpkgs' `cargoUseSystemLibs`), `packages.<system>.lilt-wayland-only`, `apps.<system>.default`, and `devShells.<system>.default`. |
 | Checksums | `target/dist/SHA256SUMS` | Sorted SHA-256 digests for all artifacts in `--out`. |
 

@@ -17,7 +17,7 @@ License:        MIT
 URL:            https://github.com/kodejeet/lilt
 
 %if 0%{?lilt_prebuilt}
-# Prebuilt portable binary pair (glibc >= 2.34, no DT_RELR).
+# Prebuilt system SQLite binary pair (glibc >= 2.34, no DT_RELR).
 Source0:        lilt
 Source1:        lilt-ui
 Source2:        local.lilt.Launcher.desktop
@@ -33,16 +33,20 @@ BuildRequires:  cargo
 BuildRequires:  gcc
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  pkgconfig(sqlite3) >= 3.45.3
 %endif
 
 Requires:       libxkbcommon.so.0()(64bit)
+Requires:       libsqlite3.so.0()(64bit)
 %if 0%{?suse_version}
+Requires:       libsqlite3-0 >= 3.45.3
 Recommends:     glib2-tools
 Recommends:     fontconfig
 Recommends:     dejavu-fonts
 Recommends:     rsvg-convert
 Recommends:     dbus-1
 %else
+Requires:       sqlite-libs >= 3.45.3
 Recommends:     glib2
 Recommends:     fontconfig
 Recommends:     dejavu-sans-fonts
@@ -65,7 +69,7 @@ frecency history, and minimal runtime dependencies.
 %if 0%{?lilt_prebuilt}
 # Prebuilt binaries supplied via Source0/Source1.
 %else
-cargo build --locked --release --bins
+LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo build --locked --release --bins
 %endif
 
 %install

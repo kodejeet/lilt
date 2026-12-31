@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   pkg-config,
+  patchelf,
   libxkbcommon,
   sqlite,
   waylandOnly ? false,
@@ -22,10 +23,11 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
+    patchelf
   ];
 
-  # Nixpkgs' cargoUseSystemLibs hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1, so
-  # provide sqlite here to link cleanly against the Nix store's libsqlite3.
+  # Keep this explicit even without the Nixpkgs cargoUseSystemLibs hook.
+  env.LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
   buildInputs = [
     libxkbcommon
     sqlite
@@ -43,6 +45,9 @@ rustPlatform.buildRustPackage {
     "--skip=offline_dispatcher_uninstall"
     "--skip=dispatcher_updates_only_verified_snapshots_and_keeps_user_data"
     "--skip=installer_migrates_legacy_icons_and_protects_user_files"
+    "--skip=old_icon_sizes_are_owned_backed_up_and_restored"
+    "--skip=explicit_source_build_does_not_use_an_existing_binary_pair"
+    "--skip=niri_shortcut_and_standalone_check_use_the_installed_dispatcher"
     "--skip=installer_service_shutdown_and_explicit_purge"
     "--skip=installer_purge_preflights_links_and_edited_files_before_service_changes"
     "--skip=installer_reports_automatic_fallback_and_rejects_an_invalid_explicit_source"
@@ -56,6 +61,7 @@ rustPlatform.buildRustPackage {
   ];
 
   postInstall = ''
+    patchelf --print-needed "$out/bin/lilt-ui" | grep -Fx libsqlite3.so.0
     install -Dm644 packaging/local.lilt.Launcher.desktop \
       "$out/share/applications/local.lilt.Launcher.desktop"
     cp -R packaging/icons "$out/share/"

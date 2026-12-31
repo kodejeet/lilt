@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Lilt update format 1
 # Run from a checkout, a portable bundle, or a standalone download.
-# The standalone path verifies a source archive and builds with Cargo.
+# Standalone installs use verified binaries unless --from-source is requested.
 # All changes to the installation are made in this file.
 # BEGIN CLI management
 set -euo pipefail
@@ -14,6 +14,7 @@ Usage: ./install.sh [OPTIONS]
 
   --with-service     Install the systemd user unit without enabling it
   --with-autostart   Install an XDG autostart entry
+  --from-source      Build with Cargo using locked dependencies
   --source DIR       Require a specific prebuilt lilt and lilt-ui pair
   --check            Inspect session, installation and any --source without changes
   --dry-run          Preview the operation without writing files
@@ -47,6 +48,7 @@ parse_options() {
     do_rollback=0
     uninstall=0
     purge=0
+    from_source=0
     src_override=""
     LILT_PREFIX_EXPLICIT=0
     LILT_PREFIX=""
@@ -71,6 +73,7 @@ parse_options() {
             --data-dir) LILT_DATA_DIR=$2; shift ;;
             --config-dir) LILT_CONFIG_DIR=$2; shift ;;
             --systemd-dir) LILT_SYSTEMD_DIR=$2; shift ;;
+            --from-source) from_source=1 ;;
             --source) src_override=$2; shift ;;
             --check) check_only=1 ;;
             --dry-run) dry_run=1 ;;
@@ -80,6 +83,9 @@ parse_options() {
         esac
         shift
     done
+    if (( from_source )) && { (( uninstall || do_rollback || check_only )) || [[ -n $src_override ]]; }; then
+        die "Do not combine --from-source with --source, --check, --uninstall or --rollback."
+    fi
     if (( purge && ! uninstall )); then
         die "Use ./uninstall.sh --purge to remove Lilt and its user data."
     fi
@@ -119,12 +125,14 @@ resolve_paths() {
     ui_binary=$bin_dir/lilt-ui
     desktop=$data/applications/local.lilt.Launcher.desktop
     icon_root=$data/icons/hicolor
-    icon_keys=()
+    icon_keys=(icon16 icon24 icon32 icon48 icon64 icon96 icon128 icon256)
+    # Preserve manifest order for upgrades and rollbacks from 13-size installs.
+    all_icons=()
     declare -gA paths=() icon_digests=()
     local size key
     for size in 16 22 24 32 36 48 64 72 96 128 192 256 512; do
         key=icon$size
-        icon_keys+=("$key")
+        all_icons+=("$key")
         paths[$key]=$icon_root/${size}x${size}/apps/local.lilt.Launcher.png
     done
     settings=$config/lilt/config
@@ -148,7 +156,7 @@ validate_paths() {
         exit 1
     fi
     local key parent
-    for key in "${icon_keys[@]}"; do
+    for key in "${all_icons[@]}"; do
         parent=${paths[$key]%/*}
         if [[ -L $icon_root || -L ${parent%/*} || -L $parent ]]; then
             die "Refusing to manage icons through a symlink: $parent"
@@ -166,7 +174,7 @@ validate_paths() {
 check_package_owner() {
     local key path owners
     local -a existing=()
-    for key in binary ui_binary desktop unit autostart "${icon_keys[@]}"; do
+    for key in binary ui_binary desktop unit autostart "${all_icons[@]}"; do
         path=${paths[$key]}
         if [[ -e $path ]]; then existing+=("$path"); fi
     done
@@ -222,7 +230,7 @@ check_ownership() {
             exit 1
         fi
     fi
-    for key in "${icon_keys[@]}"; do
+    for key in "${all_icons[@]}"; do
         [[ -f ${paths[$key]} ]] || continue
         digest=$(sha256sum < "${paths[$key]}")
         [[ ${digest%% *} == "${icon_digests[$key]:-}" ]] ||
@@ -246,6 +254,7 @@ check_ownership() {
 
 # END CLI management
 
+# BEGIN CLI management
 detect_host_arch() {
     case "$(uname -m)" in
         x86_64|amd64) echo "x86_64" ;;
@@ -253,6 +262,8 @@ detect_host_arch() {
         *) uname -m ;;
     esac
 }
+
+# END CLI management
 
 detect_distro_family() {
     if [[ ! -r /etc/os-release ]]; then
@@ -289,6 +300,7 @@ detect_distro_family() {
 }
 
 # Prints "<impl> <version>" (e.g. "glibc 2.39", "musl unknown", "unknown unknown").
+# BEGIN CLI management
 detect_libc() {
     local out="" first=""
     # Some minimal glibc installations omit ldd. Query the running libc
@@ -321,6 +333,8 @@ detect_libc() {
         echo "unknown unknown"
     fi
 }
+
+# END CLI management
 
 version_le() {
     local re='^([0-9]{1,6})\.([0-9]{1,6})(\.([0-9]{1,6}))?$'
@@ -519,6 +533,10 @@ report_environment() {
 # BEGIN CLI management
 render_desktop() {
     local line key legacy=${3:-0}
+    local -a rendered_icons=("${icon_keys[@]}")
+    if (( ${#icon_digests[@]} > ${#icon_keys[@]} )); then
+        rendered_icons=("${all_icons[@]}")
+    fi
     while IFS= read -r line; do
         if [[ $line == Exec=* ]]; then printf 'Exec="%s"\n' "$binary"
         elif (( legacy )) && [[ $line == Icon=* ]]; then echo 'Icon=system-search-symbolic'
@@ -527,7 +545,7 @@ render_desktop() {
     done < packaging/local.lilt.Launcher.desktop
     printf 'X-Lilt-SHA256=%s\nX-Lilt-UI-SHA256=%s\n' "$1" "$2"
     if (( ! legacy )); then
-        for key in "${icon_keys[@]}"; do
+        for key in "${rendered_icons[@]}"; do
             [[ -n ${icon_digests[$key]:-} ]] || return 1
             printf 'X-Lilt-Icon-%s-SHA256=%s\n' "${key#icon}" "${icon_digests[$key]}"
         done
@@ -598,13 +616,21 @@ check_startup_files() {
 
 # END CLI management
 
-# Download only the pinned application source and packaging data. No second
-# installer is run. Keep the temporary build separate from any local checkout.
+# Pages stamps all pins together. Keep the source fields readable by older
+# dispatchers. A raw copy reads the published pins strictly as data.
 download_source() {
-    local commit=da4a8e8a91347beac20e1682562453ef16efaeb6
-    local digest=a67b55c69cb2cde0543d92acbd724c3a271d4e074d920c8a14caa8417aae3ef9
+    local commit=UNSTAMPED
+    local digest=UNSTAMPED
+    local bundles="
+# BUNDLE_PINS
+"
     start_download
-    unpack_source "$commit" "$digest"
+    if [[ $commit == UNSTAMPED ]]; then read_channel; fi
+    if (( from_source )) || [[ -n $src_override ]]; then
+        unpack_source "$commit" "$digest"
+    else
+        unpack_bundle "$commit" "$bundles"
+    fi
 }
 
 # BEGIN CLI management
@@ -626,14 +652,67 @@ fetch_https() {
     fi
 }
 
+# The first two fields remain compatible with the original --update reader.
+read_channel() {
+    fetch_https https://kodejeet.github.io/lilt/install channel
+    commit=$(sed -n '/^download_source() {$/,/^}$/s/^    local commit=//p' channel)
+    digest=$(sed -n '/^download_source() {$/,/^}$/s/^    local digest=//p' channel)
+    bundles=$(sed -n '/^# lilt-bundle /p' channel)
+    [[ $commit =~ ^[0-9a-f]{40}$ && $digest =~ ^[0-9a-f]{64}$ ]] ||
+        die 'Invalid Lilt update information. Kept the current installation.'
+}
+
+display_bytes() {
+    local hundredths=$(( ($1 + 5000) / 10000 ))
+    printf '%d.%02d MB (%d bytes)' "$((hundredths / 100))" "$((hundredths % 100))" "$1"
+}
+
+# Only a known target, digest and byte count come from the index. Never take
+# a download URL or an arbitrary shell command from a remote manifest.
+unpack_bundle() {
+    local revision=$1 index=$2 arch libc target marker label name hash bytes extra
+    local expected='' size='' tool
+    arch=$(detect_host_arch)
+    libc=$(detect_libc)
+    target="$arch-${libc%% *}"
+    case "$target" in
+        x86_64-glibc|x86_64-musl|aarch64-glibc|aarch64-musl) ;;
+        *) die "No binary for $target. Try the installer with --from-source." ;;
+    esac
+    while read -r marker label name hash bytes extra; do
+        [[ $marker == '#' && $label == lilt-bundle && $name == "$target" ]] || continue
+        [[ -z $expected && -z $extra && $hash =~ ^[0-9a-f]{64}$ && $bytes =~ ^[1-9][0-9]{0,8}$ ]] ||
+            die "Invalid binary metadata for $target."
+        expected=$hash
+        size=$bytes
+    done <<< "$index"
+    [[ -n $expected ]] || die "No verified binary for $target. Use --from-source to compile explicitly."
+    report "Download ($target)" "$(display_bytes "$size")"
+    if [[ ${3:-} == preview ]]; then return; fi
+    for tool in tar gzip sha256sum readelf; do
+        command -v "$tool" >/dev/null || die "Missing required command: $tool"
+    done
+    fetch_https "https://kodejeet.github.io/lilt/builds/$revision/$target.tar.gz" bundle.tar.gz ||
+        die 'Download failed. Retry with the latest installer or use --from-source.'
+    printf '%s  bundle.tar.gz\n' "$expected" | sha256sum -c -
+    [[ $(wc -c < bundle.tar.gz) == "$size" ]] || die 'Unexpected binary archive size.'
+    mkdir bundle
+    tar -xzf bundle.tar.gz --strip-components=1 -C bundle
+    cd bundle
+    [[ -x bin/lilt && -x bin/lilt-ui && -f packaging/local.lilt.Launcher.desktop ]] ||
+        die "Incomplete binary archive for $target."
+}
+
 unpack_source() {
     local tool commit=$1 digest=$2
     for tool in tar gzip sha256sum; do
         command -v "$tool" >/dev/null || die "Missing required command: $tool"
     done
+    echo 'Install size will be calculated after compilation.'
     printf 'Downloading Lilt source %s\n' "$commit"
     fetch_https "https://github.com/kodejeet/lilt/archive/$commit.tar.gz" source.tar.gz
     printf '%s  source.tar.gz\n' "$digest" | sha256sum -c -
+    report 'Source archive' "$(display_bytes "$(wc -c < source.tar.gz)")"
     tar -xzf source.tar.gz
     cd -- "lilt-$commit"
     export LILT_BUILD_COMMIT=$commit
@@ -668,7 +747,9 @@ select_source() {
         check_pair "$src_dir" || die "Cannot use the requested --source. Rebuild the pair or choose a different directory."
         return
     fi
-    for candidate in "$PWD/bin" "$PWD/target/release" "$PWD/target/portable"; do
+    local -a candidates=("$PWD/bin" "$PWD/target/release" "$PWD/target/portable")
+    if (( from_source )); then candidates=(); fi
+    for candidate in "${candidates[@]}"; do
         [[ -e $candidate/lilt || -e $candidate/lilt-ui ]] || continue
         if ! reason=$(check_pair "$candidate" 2>&1); then
             report 'Skipping' "$candidate" >&2
@@ -690,7 +771,9 @@ select_source() {
     [[ -f Cargo.toml && -d src ]] || die "No compatible pair found. Supply --source DIR or use a complete Lilt checkout."
     src_dir=$PWD/target/release
     if (( dry_run )); then
+        would_build=1
         report 'Would build' "$src_dir"
+        report 'Install size' 'Available after compilation'
     else
         build_source
         check_pair "$src_dir" || die "The new build is incompatible with this host."
@@ -768,7 +851,7 @@ plan_purge() {
         [[ ! -L $path ]] || die "Refusing to purge through a symlink: $path"
     done
     if [[ -d $backup_dir ]]; then
-        for key in binary ui_binary desktop unit autostart manifest "${icon_keys[@]}"; do
+        for key in binary ui_binary desktop unit autostart manifest "${all_icons[@]}"; do
             purge_files+=("$backup_dir/$key")
         done
     fi
@@ -800,7 +883,7 @@ uninstall_lilt() {
     for path in "$autostart_file" "$binary" "$ui_binary" "$desktop"; do
         remove_file "$path"
     done
-    for key in "${icon_keys[@]}"; do
+    for key in "${all_icons[@]}"; do
         [[ -f ${paths[$key]} ]] || continue
         remove_file "${paths[$key]}"
         icons_removed=1
@@ -835,16 +918,12 @@ uninstall_lilt() {
 # Read the same pin that controls standalone installs. Never execute the
 # downloaded metadata. Only a verified source tree can supply the installer.
 update_from_cli() {
-    local installed=$1 commit digest fragment
+    local installed=$1 commit digest bundles fragment
     shift
     (( EUID != 0 )) || die 'Run lilt --update as your regular desktop user.'
     check_startup_files 1 1
     start_download
-    fetch_https https://kodejeet.github.io/lilt/install channel
-    commit=$(sed -n '/^download_source() {$/,/^}$/s/^    local commit=//p' channel)
-    digest=$(sed -n '/^download_source() {$/,/^}$/s/^    local digest=//p' channel)
-    [[ $commit =~ ^[0-9a-f]{40}$ && $digest =~ ^[0-9a-f]{64}$ ]] ||
-        die 'Invalid Lilt update information. Kept the current installation.'
+    read_channel
     if [[ $installed == "$commit" ]]; then
         echo "Lilt is up to date ($commit)."
         return
@@ -853,12 +932,17 @@ update_from_cli() {
         echo 'No compatible update published yet. Kept the current installation.'
         return
     fi
+    if (( from_source )); then
+        if (( ! dry_run )); then unpack_source "$commit" "$digest"; fi
+    else
+        local mode=install
+        if (( dry_run )); then mode=preview; fi
+        unpack_bundle "$commit" "$bundles" "$mode"
+    fi
     if (( dry_run )); then
         report 'Would verify and install' "$commit"
         return
     fi
-    unpack_source "$commit" "$digest"
-    # A new installer can still point to a pre-updater snapshot during release.
     [[ -f uninstall.sh ]] && grep -Fxq '# Lilt update format 1' install.sh ||
         die 'The published snapshot predates self-update. Kept the current installation.'
     if [[ -f $unit ]]; then set -- "$@" --with-service; fi
@@ -884,7 +968,7 @@ manage_from_cli() {
         parse_options "$@"
         if (( uninstall || do_rollback || check_only || with_service || with_autostart )) ||
            [[ -n $src_override ]]; then
-            die 'Use lilt --update with only --dry-run or destination options.'
+            die 'Use lilt --update with --dry-run, --from-source or destination options.'
         fi
     fi
     if [[ -z $LILT_PREFIX && -z $LILT_BIN_DIR && $executable != "$HOME/.local/bin/lilt" &&
@@ -961,6 +1045,44 @@ stock_settings() {
     esac
 }
 
+retired_icon() {
+    case "$1" in
+        icon22|icon36|icon72|icon192|icon512) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+file_bytes() {
+    stat -c %s -- "$@" | awk '{sum += $1} END {printf "%.0f",sum}'
+}
+
+# Estimate a dry run without writing staging files. SHA-256 fields are fixed
+# width, so the final desktop entry size is known without hashing any input.
+preview_size() (
+    local key placeholder total extras
+    local -a files=("$src_lilt" "$src_ui")
+    printf -v placeholder '%064d' 0
+    icon_digests=()
+    for key in "${icon_keys[@]}"; do
+        files+=("packaging/icons/hicolor/${paths[$key]#"$icon_root/"}")
+        icon_digests[$key]=$placeholder
+    done
+    total=$(file_bytes "${files[@]}")
+    extras=$({
+        render_desktop "$placeholder" "$placeholder"
+        if (( with_service )); then render_unit; fi
+        if (( with_autostart )); then render_autostart; fi
+        if [[ ! -e $settings ]] || stock_settings; then
+            if [[ -f $settings ]] && grep -Fxq 'blur=external' "$settings"; then
+                sed 's/^# blur=auto$/blur=external/' packaging/config
+            else
+                cat packaging/config
+            fi
+        fi
+    } | wc -c)
+    report 'Install size' "$(display_bytes "$((total + extras))")"
+)
+
 apply_install() {
     local dest key tmp digest ui_digest
     # These are also read by the EXIT trap after the function returns.
@@ -989,6 +1111,9 @@ apply_install() {
         if [[ ! -e $settings ]] || stock_settings; then keys+=(settings); fi
     fi
 
+    # Ownership of old icons has already been checked. Back them up before
+    # retiring them and build the new desktop manifest from scratch.
+    icon_digests=()
     for key in "${keys[@]}"; do
         dest=${paths[$key]}
         mkdir -p -- "${dest%/*}"
@@ -996,7 +1121,11 @@ apply_install() {
             previous[$key]=$(mktemp -- "$dest.old.XXXXXX")
             cp -p -- "$dest" "${previous[$key]}"
         fi
-        if (( do_rollback )) && [[ ! -e $backup_dir/$key ]]; then continue; fi
+        if (( do_rollback )); then
+            [[ -e $backup_dir/$key ]] || continue
+        elif retired_icon "$key"; then
+            continue
+        fi
         staged[$key]=$(mktemp -- "$dest.new.XXXXXX")
         tmp=${staged[$key]}
         if (( do_rollback )); then
@@ -1028,6 +1157,14 @@ apply_install() {
         esac
     done
 
+    # Include the rendered desktop entry, configuration and any startup files.
+    # Sizes are logical file bytes. Backups are kept outside the app payload.
+    local total
+    total=$(file_bytes "${staged[@]}")
+    report 'Install size' "$(display_bytes "$total") in ${#staged[@]} files"
+    if [[ -n $snapshot ]]; then
+        report 'Rollback backup' "$(display_bytes "$(file_bytes "$snapshot"/*)")"
+    fi
     for key in "${keys[@]}"; do
         changed+=("$key")
         if [[ -n ${staged[$key]:-} ]]; then
@@ -1115,7 +1252,7 @@ main() {
 
     # All paths come from validated command-line options, never from a manifest.
     # Stage icons before rendering the desktop entry that records their digests.
-    keys=(binary ui_binary "${icon_keys[@]}" desktop)
+    keys=(binary ui_binary "${all_icons[@]}" desktop)
 
     if (( do_rollback )); then
         if [[ ! -f $backup_dir/manifest || -L $backup_dir || -L $backup_dir/manifest ]]; then
@@ -1168,6 +1305,7 @@ main() {
                 [[ -s $src ]] || die "Missing app icon: $src"
             done
         fi
+        would_build=0
         select_source
         src_lilt="$src_dir/lilt"
         src_ui="$src_dir/lilt-ui"
@@ -1176,8 +1314,11 @@ main() {
     fi
     if (( dry_run )); then
         report_environment
+        if (( ! would_build )); then preview_size; fi
         for key in "${keys[@]}"; do
-            if [[ -e ${paths[$key]} ]]; then
+            if retired_icon "$key"; then
+                if [[ -e ${paths[$key]} ]]; then report 'Would remove' "${paths[$key]}"; fi
+            elif [[ -e ${paths[$key]} ]]; then
                 report 'Would replace' "${paths[$key]}"
             else
                 report 'Would install' "${paths[$key]}"

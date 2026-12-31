@@ -17,12 +17,23 @@ diff -qr --no-dereference "$work/expected" "$work/actual/lilt-$commit"
 
 digest=$(sha256sum < "$work/source.tar.gz")
 digest=${digest%% *}
-sed -E \
-    -e "s/^    local commit=[0-9a-f]{40}$/    local commit=$commit/" \
-    -e "s/^    local digest=[0-9a-f]{64}$/    local digest=$digest/" \
-    install.sh > site/install
+# Deploy binaries and their immutable checksums in the same Pages snapshot.
+# An old installer must fail closed if its corresponding build has expired.
+dest="site/builds/$commit"
+mkdir -p "$dest"
+for target in {x86_64,aarch64}-{glibc,musl}; do
+    file="target/downloads/$target.tar.gz"
+    test -s "$file"
+    hash=$(sha256sum < "$file")
+    printf '# lilt-bundle %s %s %s\n' "$target" "${hash%% *}" "$(stat -c %s "$file")" >> "$work/pins"
+    install -m 0644 "$file" "$dest/"
+done
 
-# Fail the deployment if the source pin format ever changes.
+sed -e "s/^    local commit=UNSTAMPED$/    local commit=$commit/" \
+    -e "s/^    local digest=UNSTAMPED$/    local digest=$digest/" \
+    -e "/^# BUNDLE_PINS$/r $work/pins" -e '/^# BUNDLE_PINS$/d' \
+    install.sh > site/install
 grep -Fx "    local commit=$commit" site/install
 grep -Fx "    local digest=$digest" site/install
+[[ $(grep -c '^# lilt-bundle ' site/install) == 4 ]]
 bash -n site/install

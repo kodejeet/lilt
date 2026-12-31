@@ -24,10 +24,10 @@ LILT_MIN_GLIBC="2.34"
 
 # Per-family runtime dependency metadata (used only by package generators and
 # diagnostic hints in install.sh; runtime behavior remains capability-driven).
-LILT_DEB_DEPENDS="libc6 (>= 2.34), libxkbcommon0"
+LILT_DEB_DEPENDS="libc6 (>= 2.34), libxkbcommon0, libsqlite3-0 (>= 3.45.3)"
 LILT_DEB_RECOMMENDS="libglib2.0-bin, fontconfig, fonts-dejavu-core | fonts-cantarell, librsvg2-bin, dbus, xdg-terminal-exec"
-LILT_RPM_REQUIRES="libxkbcommon.so.0()(64bit)"
-LILT_ARCH_DEPENDS="glibc libxkbcommon"
+LILT_RPM_REQUIRES="libxkbcommon.so.0()(64bit) libsqlite3.so.0()(64bit)"
+LILT_ARCH_DEPENDS="glibc libxkbcommon sqlite>=3.45.3"
 
 if [[ -f Cargo.toml ]]; then
     LILT_VERSION=$(lilt_version_from_cargo Cargo.toml)

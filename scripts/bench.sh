@@ -51,7 +51,7 @@ case ${1:-} in
         fi
         check_ownership
         files=("$binary" "$ui_binary" "$desktop")
-        for key in "${icon_keys[@]}"; do
+        for key in "${all_icons[@]}"; do
             if [[ -f ${paths[$key]} ]]; then files+=("${paths[$key]}"); fi
         done
         if [[ -f $settings ]]; then files+=("$settings"); fi
