@@ -120,6 +120,13 @@ jobs:
           test "$(uname -m)" = '${{ matrix.arch }}'
           docker build -f packaging/${{ matrix.build }}.Dockerfile --build-arg LILT_BUILD_COMMIT="$GITHUB_SHA" --output type=local,dest=target/portable .
           ./scripts/check-portable.sh target/portable
+      - name: Check ELF rejection fixtures on both host architectures
+        if: matrix.libc == 'glibc'
+        run: |
+          if [[ $(uname -m) == aarch64 ]] && ! command -v ld.lld >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
           ./scripts/test-portable.sh
       - name: Package the verified standalone installer
         run: |

@@ -10,7 +10,18 @@ EOF
 cc -Wl,-z,nopack-relative-relocs "$root/main.c" -o "$root/lilt"
 cp "$root/lilt" "$root/lilt-ui"
 ./scripts/check-portable.sh "$root"
-cc -Wl,-z,pack-relative-relocs "$root/main.c" -o "$root/lilt-ui"
+# GNU ld ignores -z pack-relative-relocs on AArch64. Use LLD to build
+# the negative fixture and prove it actually contains packed relocations.
+if [ "$(uname -m)" = aarch64 ]; then
+    cc -fuse-ld=lld -fPIE -pie -Wl,--pack-dyn-relocs=relr "$root/main.c" -o "$root/packed"
+else
+    cc -fPIE -pie -Wl,-z,pack-relative-relocs "$root/main.c" -o "$root/packed"
+fi
+readelf -dW "$root/packed" | grep -q '(RELR)' || {
+    echo "Linker did not produce a DT_RELR test fixture" >&2
+    exit 1
+}
+cp "$root/packed" "$root/lilt-ui"
 if ./scripts/check-portable.sh "$root" > "$root/result" 2>&1; then
     echo "accepted packed relative relocations" >&2
     exit 1
@@ -55,8 +66,7 @@ for bad in 2 2.34.rc 2.34.1.0 2.34x '' unknown; do
 done
 reject version_le 2.34.1 2.34
 version_le 2.9 2.10
-cc -fPIE -pie -Wl,-z,pack-relative-relocs "$root/main.c" -L"$root" -lnew -o "$root/lilt-ui"
-reject binary_compatible "$root/lilt-ui" "$arch" glibc 2.45
+reject binary_compatible "$root/packed" "$arch" glibc 2.45
 grep -q DT_RELR "$root/rejection"
 mkdir "$root/empty"
 PATH="$root/empty" reject binary_compatible "$root/lilt" "$arch" glibc 2.45
