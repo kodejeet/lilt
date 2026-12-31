@@ -255,7 +255,7 @@ if want "nixos"; then
 mkdir /tmp/lilt
 cd /tmp/lilt
 cp -a /src/{.cargo,Cargo.*,build.rs,flake.*,src,scripts,packaging,tests,examples,*.sh,*.md,LICENSE} .
-out=$(nix --extra-experimental-features "nix-command flakes" build .#lilt --no-update-lock-file --no-link --print-out-paths)
+out=$(nix --extra-experimental-features "nix-command flakes" build -L .#lilt --no-update-lock-file --no-link --print-out-paths)
 test -f "$out/share/doc/lilt/autostart.desktop.example"
 test -f "$out/share/applications/local.lilt.Launcher.desktop"
 test -s "$out/share/icons/hicolor/128x128/apps/local.lilt.Launcher.png"

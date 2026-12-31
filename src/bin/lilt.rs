@@ -23,7 +23,7 @@ fn usage() {
         "{USAGE}
   --resident   Start hidden and keep the application index in memory
   --version    Print the version and exit
-  --update     Install the latest pinned standalone build
+  --update     Install the latest published Lilt release
   --from-source  With --update, build locally with Cargo
   --uninstall  Remove Lilt offline and keep settings, theme and history
   --purge      With --uninstall, also remove user data and the rollback backup

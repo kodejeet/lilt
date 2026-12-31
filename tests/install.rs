@@ -898,6 +898,11 @@ fn installer_checks_download_before_extracting_from_pipe_or_reviewed_copy() {
     let template = fs::read_to_string(f.repo.join("install.sh")).unwrap();
     let injected = template
         .replace("commit=UNSTAMPED", &format!("commit={}", "a".repeat(40)))
+        .replace("release=UNSTAMPED", "release=v0.1.0")
+        .replace(
+            "source_hash=UNSTAMPED",
+            &format!("source_hash={}", "0".repeat(64)),
+        )
         .replace("digest=UNSTAMPED", &format!("digest={}", "0".repeat(64)))
         .replace("# BUNDLE_PINS", &bundle_record(&"0".repeat(64), 8));
     fs::write(&reviewed, injected).unwrap();
@@ -1110,7 +1115,6 @@ fn dispatcher_updates_only_verified_snapshots_and_keeps_user_data() {
     write_binary(&f.repo.join("target/release/lilt"), "v2");
     write_binary(&f.repo.join("target/release/lilt-ui"), "v2-ui");
     fs::rename(f.repo.join("target/release"), f.repo.join("bin")).unwrap();
-    let template = fs::read_to_string(f.repo.join("install.sh")).unwrap();
     fs::rename(&f.repo, f.root.join(&name)).unwrap();
     assert!(
         Command::new("tar")
@@ -1130,9 +1134,9 @@ fn dispatcher_updates_only_verified_snapshots_and_keeps_user_data() {
         r#"#!/bin/bash
 set -eu
 case ${!#} in
-    https://kodejeet.github.io/lilt/install) cp "$HOME/channel" channel ;;
-    https://kodejeet.github.io/lilt/builds/*/*.tar.gz) cp "$HOME/archive" bundle.tar.gz ;;
-    https://github.com/kodejeet/lilt/archive/*.tar.gz) cp "$HOME/archive" source.tar.gz ;;
+    https://kodejeet.github.io/lilt/latest) cp "$HOME/channel" channel ;;
+    https://github.com/kodejeet/lilt/releases/download/v0.1.0/lilt-0.1.0-linux-*.tar.gz) cp "$HOME/archive" bundle.tar.gz ;;
+    https://github.com/kodejeet/lilt/releases/download/v0.1.0/lilt-0.1.0.tar.gz) cp "$HOME/archive" source.tar.gz ;;
     *) exit 1 ;;
 esac
 "#,
@@ -1142,18 +1146,10 @@ esac
     let channel = f.home.join("channel");
     let publish = |hash: &str| {
         let mut contents = String::from("touch \"$HOME/metadata-executed\"\n");
-        for line in template.lines() {
-            if line.starts_with("    local commit=") {
-                contents.push_str(&format!("    local commit={commit}"));
-            } else if line.starts_with("    local digest=") {
-                contents.push_str(&format!("    local digest={hash}"));
-            } else if line == "# BUNDLE_PINS" {
-                contents.push_str(&bundle_record(hash, fs::metadata(&tarball).unwrap().len()));
-            } else {
-                contents.push_str(line);
-            }
-            contents.push('\n');
-        }
+        contents.push_str(&format!(
+            "# Lilt update format 1\n# lilt-release v0.1.0 {commit} {hash}\n{}\n",
+            bundle_record(hash, fs::metadata(&tarball).unwrap().len())
+        ));
         fs::write(&channel, contents).unwrap();
     };
     let cli = |args: &[&str]| f.run(binary.to_str().unwrap(), args);
@@ -1173,6 +1169,17 @@ esac
     assert!(String::from_utf8_lossy(&bad.stdout).contains("source.tar.gz: FAILED"));
     publish(&Fixture::digest(&tarball));
     let valid = fs::read_to_string(&channel).unwrap();
+    for malformed in [
+        valid.replace("v0.1.0", "../../other"),
+        valid.replace("v0.1.0", "v0.1.0;touch$IFS$HOME/metadata-executed"),
+        valid.repeat(2),
+        format!("{valid}{}\n", bundle_record(&"0".repeat(64), 1)),
+    ] {
+        fs::write(&channel, malformed).unwrap();
+        assert!(!cli(&["--update"]).status.success());
+        assert_eq!(Fixture::digest(&binary), original);
+        assert!(!f.home.join("metadata-executed").exists());
+    }
     fs::write(&channel, valid.replace("# Lilt update format 1", "")).unwrap();
     let old = cli(&["--update"]);
     assert!(old.status.success() && String::from_utf8_lossy(&old.stdout).contains("No compatible"));
