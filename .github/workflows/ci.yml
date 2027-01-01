@@ -6,10 +6,10 @@ permissions:
   contents: read
   actions: read
 jobs:
-  gentoo:
-    name: Gentoo with the desktop runtime
+  silverblue:
+    name: Silverblue 45 with the documented binutils prerequisite
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,16 +21,17 @@ jobs:
           run-id: 53058843314
           name: portable-linux-x86_64
           path: target/portable
-      - name: Install libxkbcommon and run the graphical binary
+      - name: Verify a user installation with a read-only system
         run: |
           chmod +x target/portable/lilt{,-ui}
-          docker run --rm -i -v "$PWD:/src:ro" gentoo/stage3:latest bash -e <<'SH'
-          cat /etc/gentoo-release
-          emerge-webrsync > /tmp/sync.log 2>&1 || { tail -35 /tmp/sync.log; exit 1; }
-          emerge --getbinpkgonly --oneshot --nodeps x11-libs/libxkbcommon || emerge --oneshot --nodeps x11-libs/libxkbcommon
-          useradd -m tester
+          docker run --rm -v "$PWD/target:/out" fedora:45 bash -eu -c 'dnf -qy install binutils && cp /usr/bin/readelf /out/'
+          docker run --rm -i --read-only --tmpfs /tmp:exec,mode=1777 --user 1000:1000 \
+            -e HOME=/tmp/home -v "$PWD:/src:ro" -v "$PWD/target/readelf:/usr/bin/readelf:ro" \
+            quay.io/fedora-ostree-desktops/silverblue:45 bash -eux <<'TEST'
+          mkdir -p /tmp/home
+          cat /etc/os-release
+          readelf --version
           cd /src
-          runuser -u tester -- bash -eux <<'TEST'
           ./install.sh --source /src/target/portable
           "$HOME/.local/bin/lilt" --version
           "$HOME/.local/bin/lilt-ui" --version
@@ -39,4 +40,3 @@ jobs:
           "$HOME/.local/bin/lilt" --uninstall --purge
           test ! -e "$HOME/.local/bin/lilt"
           TEST
-          SH
