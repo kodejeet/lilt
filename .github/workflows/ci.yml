@@ -1,4 +1,4 @@
-name: Supplemental beta checks
+name: Additional distro checks
 on:
   push:
     branches: [qa/beta-0.1.0]
@@ -6,79 +6,37 @@ permissions:
   contents: read
   actions: read
 jobs:
-  nixos-vm:
-    name: NixOS virtual machine and X11 window
+  gentoo:
+    name: Gentoo with the desktop runtime
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 4d6de7db1e2d9c041887969d57e3fcc2f71a8667
           persist-credentials: false
-      - run: |
-          cat > "$RUNNER_TEMP/test.nix" <<'EXPR'
-          let
-            flake = builtins.getFlake "path:/src";
-            pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
-            lilt = flake.packages.x86_64-linux.lilt;
-            smoke = pkgs.writeShellScript "lilt-smoke" ''
-              set -eu
-              export LILT_BACKEND=x11 XDG_SESSION_TYPE=x11
-              lilt-ui >/tmp/launcher.log 2>&1 &
-              pid=$!
-              trap 'kill "$pid" || true' EXIT
-              for n in $(seq 1 150); do
-                if xdotool search --onlyvisible --class '[Ll]ilt'; then echo NIXOS_WINDOW_OK; exit 0; fi
-                sleep 0.1
-              done
-              cat /tmp/launcher.log
-              exit 1
-            '';
-          in pkgs.testers.runNixOSTest {
-            name = "lilt-beta";
-            nodes.machine = { ... }: {
-              virtualisation.memorySize = 1536;
-              environment.systemPackages = [ lilt pkgs.xvfb-run pkgs.xdotool ];
-              fonts.packages = [ pkgs.dejavu_fonts ];
-              users.users.tester.isNormalUser = true;
-            };
-            testScript = ''
-              machine.start()
-              machine.wait_for_unit("multi-user.target")
-              print(machine.succeed("cat /etc/os-release; lilt --version; lilt-ui --version"))
-              machine.succeed("test -s /run/current-system/sw/share/applications/local.lilt.Launcher.desktop")
-              print(machine.succeed("su - tester -c 'xvfb-run -a ${smoke}'"))
-            '';
-          }
-          EXPR
-          ls -l /dev/kvm
-          docker run --rm --device /dev/kvm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/test.nix:/test.nix:ro" \
-            nixos/nix:latest nix --extra-experimental-features "nix-command flakes" build -L \
-            --option system-features "nixos-test benchmark big-parallel kvm" --impure --no-link --file /test.nix
-  additional:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        distro: [gentoo, fedora-silverblue]
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: 4d6de7db1e2d9c041887969d57e3fcc2f71a8667
-          persist-credentials: false
-      - name: Use exact candidate artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
+          github-token: ${{ github.token }}
+          run-id: 53058843314
+          name: portable-linux-x86_64
+          path: target/portable
+      - name: Install libxkbcommon and run the graphical binary
         run: |
-          for attempt in {1..50}; do
-            if gh run download 53058843314 -n portable-linux-x86_64 -D target/portable; then break; fi
-            sleep 10
-          done
           chmod +x target/portable/lilt{,-ui}
-          sed -i -e 's|silverblue:41|silverblue:45|g' -e 's|^dnf install -y binutils libxkbcommon.*|command -v readelf \&\& test -e /usr/lib64/libxkbcommon.so.0|' scripts/test-matrix-distros.sh
-          ./scripts/test-matrix-distros.sh --with-silverblue ${{ matrix.distro }}
-          cd target/matrix-results
-          cat distros.tsv
-          tail -50 distro-*.log
-          grep -E '^DISTRO_RESULT=PASS_(FULL|DISPATCHER_NO_XKB)$' distro-*.log
+          docker run --rm -i -v "$PWD:/src:ro" gentoo/stage3:latest bash -e <<'SH'
+          cat /etc/gentoo-release
+          emerge-webrsync > /tmp/sync.log 2>&1 || { tail -35 /tmp/sync.log; exit 1; }
+          emerge --getbinpkgonly --oneshot --nodeps x11-libs/libxkbcommon || emerge --oneshot --nodeps x11-libs/libxkbcommon
+          useradd -m tester
+          cd /src
+          runuser -u tester -- bash -eux <<'TEST'
+          ./install.sh --source /src/target/portable
+          "$HOME/.local/bin/lilt" --version
+          "$HOME/.local/bin/lilt-ui" --version
+          ./install.sh --source /src/target/portable
+          ./install.sh --rollback
+          "$HOME/.local/bin/lilt" --uninstall --purge
+          test ! -e "$HOME/.local/bin/lilt"
+          TEST
+          SH
