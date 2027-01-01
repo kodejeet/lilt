@@ -24,12 +24,24 @@ jobs:
       - name: Verify a user installation with a read-only system
         run: |
           chmod +x target/portable/lilt{,-ui}
-          docker run --rm -v "$PWD/target:/out" fedora:45 bash -eu -c 'dnf -qy install binutils && cp /usr/bin/readelf /out/'
+          mkdir target/tools
+          docker run --rm -i -v "$PWD/target/tools:/out" fedora:45 bash -eu <<'PREP'
+          dnf -qy install binutils
+          cp /usr/bin/readelf /out/reader
+          ldd /usr/bin/readelf
+          for lib in $(ldd /usr/bin/readelf | awk '$2=="=>" && $3 ~ /^\// {print $3}'); do
+            cp -L "$lib" /out/
+          done
+          cp -L /lib64/ld-linux-x86-64.so.2 /out/
+          PREP
+          printf '%s\n' '#!/bin/bash' 'exec /src/target/tools/ld-linux-x86-64.so.2 --library-path /src/target/tools /src/target/tools/reader "$@"' > target/tools/readelf
+          chmod +x target/tools/readelf
           docker run --rm -i --read-only --tmpfs /tmp:exec,mode=1777 --user 1000:1000 \
-            -e HOME=/tmp/home -v "$PWD:/src:ro" -v "$PWD/target/readelf:/usr/bin/readelf:ro" \
+            -e HOME=/tmp/home -v "$PWD:/src:ro" \
             quay.io/fedora-ostree-desktops/silverblue:45 bash -eux <<'TEST'
           mkdir -p /tmp/home
           cat /etc/os-release
+          export PATH="/src/target/tools:$PATH"
           readelf --version
           cd /src
           ./install.sh --source /src/target/portable
