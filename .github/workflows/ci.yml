@@ -1,4 +1,4 @@
-name: Additional distro checks
+name: Published beta downloads and upgrade
 on:
   push:
     branches: [qa/beta-0.1.0]
@@ -6,49 +6,53 @@ permissions:
   contents: read
   actions: read
 jobs:
-  silverblue:
-    name: Silverblue 45 with the documented binutils prerequisite
+  verify:
+    name: Verify all public downloads and upgrade a pre-beta installation
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4d6de7db1e2d9c041887969d57e3fcc2f71a8667
+          ref: 50ec8216dfe7253f459173eb3f8fa60c84f31b32
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 53058843314
+          run-id: 53055564178
           name: portable-linux-x86_64
           path: target/portable
-      - name: Verify a user installation with a read-only system
+      - name: Download every public release asset without authentication
         run: |
+          mkdir verified
+          cd verified
+          base="https://github.com/kodejeet/lilt/releases/download/v0.1.0"
+          curl -qfsSL --proto '=https' --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 12
+          while read -r hash file; do
+            [[ "$hash" =~ ^[0-9a-f]{64}$ && "$file" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9._-]+$ ]]
+            curl -qfsSL --proto '=https' --retry 3 "$base/$file" -o "$file"
+          done < SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+          sha256sum SHA256SUMS
+      - name: Upgrade from the last pre-beta client and confirm the published version
+        run: |
+          export HOME="$RUNNER_TEMP/test-home"
+          mkdir "$HOME"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
           chmod +x target/portable/lilt{,-ui}
-          mkdir target/tools
-          docker run --rm -i -v "$PWD/target/tools:/out" fedora:45 bash -eu <<'PREP'
-          dnf -qy install binutils
-          cp /usr/bin/readelf /out/reader
-          ldd /usr/bin/readelf
-          for lib in $(ldd /usr/bin/readelf | awk '$2=="=>" && $3 ~ /^\// {print $3}'); do
-            cp -L "$lib" /out/
+          ./install.sh --source "$PWD/target/portable"
+          echo "# preserve-me" >> "$HOME/.config/lilt/config"
+          cd verified
+          for attempt in {1..30}; do
+            if curl -qfsSL --proto '=https' https://kodejeet.github.io/lilt/install -o published &&
+               cmp -s published install.sh; then break; fi
+            sleep 10
           done
-          cp -L /lib64/ld-linux-x86-64.so.2 /out/
-          PREP
-          printf '%s\n' '#!/bin/bash' 'exec /src/target/tools/ld-linux-x86-64.so.2 --library-path /src/target/tools /src/target/tools/reader "$@"' > target/tools/readelf
-          chmod +x target/tools/readelf
-          docker run --rm -i --read-only --tmpfs /tmp:exec,mode=1777 --user 1000:1000 \
-            -e HOME=/tmp/home -v "$PWD:/src:ro" \
-            quay.io/fedora-ostree-desktops/silverblue:45 bash -eux <<'TEST'
-          mkdir -p /tmp/home
-          cat /etc/os-release
-          export PATH="/src/target/tools:$PATH"
-          readelf --version
-          cd /src
-          ./install.sh --source /src/target/portable
-          "$HOME/.local/bin/lilt" --version
-          "$HOME/.local/bin/lilt-ui" --version
-          ./install.sh --source /src/target/portable
-          ./install.sh --rollback
+          cmp published install.sh
+          "$HOME/.local/bin/lilt" --update | tee updated
+          grep -F 'Updated Lilt to 4d6de7db1e2d9c041887969d57e3fcc2f71a8667.' updated
+          grep -Fx '# preserve-me' "$HOME/.config/lilt/config"
+          "$HOME/.local/bin/lilt" --update --dry-run | grep -F "up to date (v0.1.0, 4d6de7db1e2d9c041887969d57e3fcc2f71a8667)"
           "$HOME/.local/bin/lilt" --uninstall --purge
           test ! -e "$HOME/.local/bin/lilt"
-          TEST
+          test ! -e "$HOME/.config/lilt/config"
